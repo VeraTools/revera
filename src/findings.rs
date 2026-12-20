@@ -285,15 +285,15 @@ fn lines_overlap(a: &Finding, b: &Finding) -> bool {
 fn titles_similar(a: &str, b: &str) -> bool {
     // Repeated words must not give one scout extra votes or make the
     // decision depend on which scout finished first.
-    fn words(title: &str) -> std::collections::HashSet<&str> {
+    fn words(title: &str) -> impl Iterator<Item = &str> {
         title
             .split(|c: char| !c.is_alphanumeric())
             .filter(|w| !w.is_empty())
-            .collect()
     }
     let (a, b) = (a.to_lowercase(), b.to_lowercase());
-    let (a, b) = (words(&a), words(&b));
-    let total = a.len().max(b.len());
+    let total = words(&a).count().max(words(&b).count());
+    let a: std::collections::HashSet<_> = words(&a).collect();
+    let b = words(&b).collect();
     total > 0 && a.intersection(&b).count() * 5 >= total * 3
 }
 

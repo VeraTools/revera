@@ -857,8 +857,8 @@ Check the [trigger migration](#triggers-review-modes-and-mentions) and
 ### From 0.12.6 to 0.13.0
 
 The image ships Vera 2.6.0. Existing retrieval settings keep their model.
-When you enable retrieval for the first time in the dashboard, it selects
-Blink Code. Switching an existing repository from Potion Code to Blink Code
+When the dashboard creates a new `vera` block, it selects Blink Code.
+Switching an existing repository from Potion Code to Blink Code
 rebuilds its index on the next fresh review.
 
 ### From 0.12.2 to 0.12.6

@@ -79,6 +79,15 @@ fn repeated_words_do_not_merge_distinct_defects_in_one_scout_order() {
 }
 
 #[test]
+fn repeating_an_unshared_word_cannot_raise_similarity() {
+    let mut a = finding("cache.rs", "lock", 10, Severity::Medium);
+    a.title = "Cache update fails with lock contention".into();
+    let mut b = finding("cache.rs", "path", 10, Severity::High);
+    b.title = "Cache update fails with invalid path path".into();
+    assert_eq!(collapse(vec![a, b]).len(), 2);
+}
+
+#[test]
 fn no_collapse_different_files() {
     let a = finding("a.rs", "k1", 10, Severity::Low);
     let b = finding("b.rs", "k1", 10, Severity::Low);

@@ -2,7 +2,7 @@
 
 ## Build and test
 
-Use stable Rust and build the embedded dashboard first. Set `REVERA_TEST_VERA` to the absolute path of a Vera binary to run the integration tests with local mock endpoints. Without one, those tests skip the real CLI.
+Use stable Rust and build the embedded dashboard first. Integration tests use local mock endpoints and run the Vera binary named by `REVERA_TEST_VERA` (absolute path) or found on `PATH`. If neither is available, they skip the real CLI.
 
 ```sh
 (cd web && npm ci && npm run check && npm run build)

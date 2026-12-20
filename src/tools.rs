@@ -524,7 +524,10 @@ impl ToolBox {
             return Err("path escapes repo root".into());
         }
         let relative = canon.strip_prefix(&self.repo_root).unwrap();
-        if self.is_excluded(&relative.to_string_lossy()) {
+        let relative = relative.to_string_lossy();
+        #[cfg(windows)]
+        let relative = relative.replace('\\', "/");
+        if self.is_excluded(&relative) {
             return Err("resolved path is excluded by the repository content policy".into());
         }
         Ok(canon)

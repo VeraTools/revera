@@ -33,7 +33,7 @@ def fail(msg):
 if not isinstance(m, dict):
     fail("not a JSON object")
 v = m.get("version")
-if isinstance(v, str) and v.lstrip("v") != version.lstrip("v"):
+if "version" in m and (not isinstance(v, str) or v.removeprefix("v") != version.removeprefix("v")):
     fail(f"version {v} does not match requested {version}")
 assets = m.get("assets", m)
 if isinstance(assets, dict):

@@ -600,6 +600,12 @@ async fn blink_is_distinct_from_local_and_requires_cli_support() {
     );
     // The fake executable returns no JSON. Only inspect what was requested.
     assert!(blink.ensure_index().await.is_err());
+    let index = repo.path().join(".vera");
+    std::fs::create_dir_all(&index).unwrap();
+    std::fs::write(index.join("existing"), b"usable").unwrap();
+    let err = blink.ensure_index().await.unwrap_err();
+    assert!(err.to_string().contains("existing index preserved"));
+    assert!(index.join("existing").is_file());
     assert!(blink.search("--api", None, None, None, 3).await.is_err());
     let calls = std::fs::read_to_string(log).unwrap();
     assert!(calls.contains("index --blink-code . --json"), "{calls}");

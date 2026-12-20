@@ -41,8 +41,9 @@ install_ok() {
     fi
 }
 install_rejected() {
-    if VERA_DOWNLOAD_BASE="file://$rel" "$HERE/install-vera.sh" 9.9.9 "$rel/bin" >/dev/null 2>&1; then
-        echo "FAIL: $1 was accepted" >&2
+    local out
+    if out=$(VERA_DOWNLOAD_BASE="file://$rel" "$HERE/install-vera.sh" 9.9.9 "$rel/bin" 2>&1) || [[ "$out" != *"$2"* ]]; then
+        echo "FAIL: expected $1 rejection ($2), got: $out" >&2
         fails=1
     fi
 }
@@ -55,19 +56,20 @@ release bare; pack '{"'$target'": {"sha256": "@SUM@"}}'; install_ok "bare target
 release list; pack '{"assets": [{"target": "'$target'.sha256", "sha256": "@SUM@"}, {"archive": "'$archive'", "sha256": "@SUM@"}]}'
 install_ok "asset list manifest"
 
-release badsum; pack "${std//@SUM@/$(printf 'de%.0s' {1..32})}"; install_rejected "checksum mismatch"
-release badver; pack "${std/9.9.9/1.0.0}"; install_rejected "version mismatch"
+release badsum; pack "${std//@SUM@/$(printf 'de%.0s' {1..32})}"; install_rejected "checksum mismatch" "vera sha256 mismatch"
+release badver; pack "${std/9.9.9/1.0.0}"; install_rejected "version mismatch" "does not match requested"
+release malformed; pack "${std/\"9.9.9\"/123}"; install_rejected "non-string version" "does not match requested"
 release badarchive; pack "${std/\"archive\": \"$archive\"/\"archive\": \"vera-other.tar.gz\"}"
-install_rejected "archive name mismatch"
+install_rejected "archive name mismatch" "does not match $archive"
 release ambiguous; pack '{"assets": [{"target": "'$target'", "sha256": "@SUM@"}, {"archive": "'$archive'", "sha256": "@SUM@"}]}'
-install_rejected "ambiguous asset list"
+install_rejected "ambiguous asset list" "expected exactly one entry"
 
 release empty; rm "$rel/pkg/vera-$target/vera"; touch "$rel/pkg/vera-$target/readme"; pack "$std"
-install_rejected "archive without binary"
+install_rejected "archive without binary" "must contain exactly one regular vera file"
 release twice; mkdir -p "$rel/pkg/other"; cp "$rel/pkg/vera-$target/vera" "$rel/pkg/other/vera"; pack "$std"
-install_rejected "archive with two vera files"
+install_rejected "archive with two vera files" "must contain exactly one regular vera file"
 release link; mv "$rel/pkg/vera-$target/vera" "$rel/pkg/real"; ln -s ../real "$rel/pkg/vera-$target/vera"
-pack "$std"; install_rejected "archive whose vera is a symlink"
+pack "$std"; install_rejected "archive whose vera is a symlink" "must contain exactly one regular vera file"
 
 [ "$fails" = 0 ] || exit 1
 echo "install-vera.sh OK"

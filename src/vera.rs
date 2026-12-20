@@ -26,6 +26,7 @@ const SEMANTIC_FALLBACK_MARKER: &[u8] = b"BM25-only";
 struct StderrSummary {
     /// The last `STDERR_TAIL` bytes.
     tail: Vec<u8>,
+    truncated: bool,
     rerank_fallback: bool,
     semantic_fallback: bool,
 }
@@ -54,6 +55,7 @@ async fn drain_stderr(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Stder
         s.rerank_fallback |= contains(window, RERANK_FALLBACK_MARKER);
         s.semantic_fallback |= contains(window, SEMANTIC_FALLBACK_MARKER);
         if s.tail.len() > STDERR_TAIL {
+            s.truncated = true;
             let excess = s.tail.len() - STDERR_TAIL;
             s.tail.drain(..excess);
         }
@@ -439,7 +441,16 @@ impl VeraClient {
             }
         };
         if !status.success() {
-            let stderr = crate::redact::diagnostic(&String::from_utf8_lossy(&stderr.tail));
+            // Never expose a partial line: the discarded prefix may contain
+            // the URL scheme or field name needed to recognize a secret.
+            let mut bytes = stderr.tail.as_slice();
+            if stderr.truncated {
+                bytes = bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default();
+                if bytes.is_empty() {
+                    bail!("{label} failed: oversized diagnostic omitted");
+                }
+            }
+            let stderr = crate::redact::diagnostic(&String::from_utf8_lossy(bytes));
             let tail: String = stderr
                 .chars()
                 .rev()
@@ -593,6 +604,16 @@ impl VeraClient {
         let index_dir = self.repo_root.join(".vera");
         let mut indexed = std::fs::symlink_metadata(&index_dir).is_ok();
         if indexed && let Some(why) = self.cache_incompatibility() {
+            if self.backend == "blink-code" {
+                // Check the actual executable before dropping a usable index.
+                // Source builds need not report a release version.
+                let help = self
+                    .run_bounded(&["index", "--help"], Some(VERSION_TIMEOUT))
+                    .await?;
+                if !help.contains("--blink-code") {
+                    bail!("Blink Code requires Vera 2.6 or newer; existing index preserved");
+                }
+            }
             tracing::warn!("discarding incompatible vera index: {why}");
             self.discard_index(&index_dir)?;
             indexed = false;
@@ -1214,6 +1235,20 @@ mod tests {
         let n = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::Relaxed);
         assert_eq!(n(&client.rerank_fallbacks), 1);
         assert_eq!(n(&client.semantic_fallbacks), 1);
+    }
+
+    #[tokio::test]
+    async fn stderr_tail_never_exposes_a_partial_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = script_client(
+            dir.path(),
+            "{ printf 'https://example.org/?pad='; head -c 80000 /dev/zero | tr '\\000' x; echo '&key=private'; echo 'failed to update'; } >&2; exit 1",
+        );
+        let err = client.version().await.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "vera --version failed: failed to update"
+        );
     }
 
     #[tokio::test]

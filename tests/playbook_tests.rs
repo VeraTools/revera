@@ -613,10 +613,14 @@ async fn exhausted_investigation_cannot_be_reused_as_a_clean_review() {
         ))
         .mount(&server)
         .await;
-    for (strategy, seconds) in [("baseline", 1), ("panel", 0), ("delegated", 0)] {
+    for strategy in ["baseline", "panel", "delegated"] {
         let (_dir, req) = fixture();
         let mut cfg = config(&server.uri(), strategy);
-        cfg.budget.run_max_seconds = seconds;
+        if strategy == "baseline" {
+            cfg.budget.agent_max_seconds = 0;
+        } else {
+            cfg.budget.run_max_seconds = 0;
+        }
         let (report, state) = revera::pipeline::run(&cfg, &req).await.unwrap();
         assert_eq!(
             report.status,
@@ -624,6 +628,7 @@ async fn exhausted_investigation_cannot_be_reused_as_a_clean_review() {
             "{strategy}"
         );
         assert_eq!(state.last_status, Some(revera::report::RunStatus::Partial));
+        assert!(!state.can_reuse(&state.review_key));
     }
     assert_eq!(server.received_requests().await.unwrap().len(), 1);
 }

@@ -25,6 +25,8 @@ diff, review identity, state and publication. Keep that split.
 
 ## Checks
 
+Pin workflow actions to full commit SHAs with version comments. Keep routing intermediaries out of public files.
+
 See [CONTRIBUTING.md](CONTRIBUTING.md) for checks, live-provider prerequisites and release verification. Report skipped live checks explicitly.
 
 The dashboard (`web/`) is embedded into the binary from `web/build`;
