@@ -26,7 +26,7 @@ inputs:
     default: "0.13.0"
   vera-version:
     description: Vera release version to install
-    default: "2.5.0"
+    default: "2.6.0"
   github-token:
     description: Token used to read PR data and post comments
     default: ${{ github.token }}
