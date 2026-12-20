@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { afterNavigate, replaceState } from '$app/navigation';
+  import { afterNavigate, goto } from '$app/navigation';
   import { Search } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { live } from '#lib/events';
@@ -89,7 +89,10 @@
     search = q = params.get('q') || '';
     ready = true;
   }
-  afterNavigate(readQuery);
+  // Our own shallow URL updates also fire afterNavigate, but leave page.url unchanged.
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) readQuery();
+  });
   $effect(() => {
     const value = search;
     const timer = setTimeout(() => (q = value), 250);
@@ -103,7 +106,8 @@
       if (value) url.searchParams.set(key, value);
       else url.searchParams.delete(key);
     }
-    if (url.href !== window.location.href) replaceState(url, {});
+    if (url.href !== window.location.href)
+      void goto(url, { state: {}, shallow: true, replace: true });
   });
   $effect(() => {
     repo;

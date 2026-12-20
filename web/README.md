@@ -40,17 +40,15 @@ npm run build
 formatting, and `npm run check` runs that check before Svelte diagnostics.
 
 The static SPA is written to `build/` with `index.html` as its fallback.
-Build without `VITE_MOCK` for release. `build/.gitkeep` is kept so Rust can
-build before the dashboard has been compiled.
+Build without `VITE_MOCK` before compiling the release binary.
 
 With the mock dev server running, `npm run check:browser` exercises the
 wizard, settings, YAML comment preservation, secrets, and repository actions.
 It also captures desktop screenshots in both themes and a mobile overview in
 `$HOME/.local/tmp/revera-server/shots/`. Set `CHROMIUM_PATH` to a local Chromium
-executable if it differs from the script's workstation default. Use
+executable to use instead of the Playwright-managed one (`npx playwright install chromium`). Use
 `-- --screenshots-only` to capture without repeating the interaction checks.
-Remove generated `build/` files (keeping `.gitkeep`) after local builds;
-release assets are produced by CI, never from mock mode.
+Release assets are produced by CI, never from mock mode.
 
 Settings forms and the YAML editor share a comment-preserving YAML Document.
 “Validate YAML” checks syntax locally; Save performs the API's complete trust

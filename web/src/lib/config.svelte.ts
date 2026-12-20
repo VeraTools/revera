@@ -21,7 +21,8 @@ export const protocols = [
 ];
 export const efforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const backends = [
-  { value: 'local', label: 'Local (on-device)' },
+  { value: 'blink-code', label: 'Blink Code (on-device, int8)' },
+  { value: 'local', label: 'Potion Code (on-device)' },
   { value: 'api', label: 'API endpoint' },
 ];
 
@@ -175,6 +176,12 @@ export class ConfigDocument {
     this.yaml = this.document.toString();
     this.revision++;
   }
+  setRetrievalEnabled(enabled: boolean) {
+    // Preserve the meaning of an existing block with an implicit backend.
+    if (enabled && !this.has(['vera'])) this.set(['vera', 'backend'], 'blink-code');
+    this.set(['vera', 'enabled'], enabled);
+  }
+
   setRerankerEnabled(enabled: boolean, useEmbedding = false) {
     if (!enabled) {
       this.remove(['vera', 'reranker']);

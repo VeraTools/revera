@@ -686,7 +686,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         resolved: resolved_titles.len(),
         ..Default::default()
     };
-    Ok(PrepareOut::Ready(Box::new(Prepared {
+    let mut prep = Box::new(Prepared {
         repo,
         base_sha,
         head_sha,
@@ -712,7 +712,22 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         wall,
         timing,
         intent,
-    })))
+    });
+    // A subsecond window still admits queued lanes, but the agent's
+    // whole-second budget permits only a terminal submission, no research.
+    let budget = prep.budget(
+        cfg.budget.agent_max_tool_calls,
+        cfg.budget.agent_max_seconds,
+    );
+    if budget.max_seconds == 0 {
+        prep.partial_reasons
+            .push("no investigation time left after preparation and rechecks".into());
+        if Instant::now() >= prep.investigation_deadline() {
+            let (report, state) = finish(cfg, prep, vec![], &[]).await?;
+            return Ok(PrepareOut::ShortCircuit(Box::new(report), state));
+        }
+    }
+    Ok(PrepareOut::Ready(prep))
 }
 
 /// Prior open/uncertain findings -> recheck validator verdicts.

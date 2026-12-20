@@ -30,7 +30,7 @@ report_out=""
 findings=0
 if [ "$report" = - ]; then
   if [ "$code" != 0 ]; then status=failed; fi
-elif [ "$status" != failed ] && [ -f "$report" ]; then
+elif [ "$status" != failed ] && [ ! -L "$report" ] && [ -f "$report" ]; then
   if findings=$(python3 - "$report" <<'PY'
 import json, sys
 try:

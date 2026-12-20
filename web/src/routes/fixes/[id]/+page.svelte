@@ -146,7 +146,7 @@
 {#if error}<Notice message={error} retry={() => load(page.params.id!)} />{/if}
 {#if message}<Notice {message} kind="success" />{/if}
 {#if detail}
-  {@const fix = detail.fix}
+  {const fix = $derived(detail.fix)}
   <div class="detail-header">
     <FixStatus state={fix.state} />
     <h1>{fix.pr_title}</h1>
@@ -165,8 +165,8 @@
   </div>
   {#if running}<div class="notice" role="status">
       <span>{fix.progress || 'Waiting for the next stage…'}</span><span
-        class="live-label"
-        class:offline={!$live.connected}>{$live.connected ? 'Live' : 'Reconnecting'}</span
+        class={['live-label', { offline: !$live.connected }]}
+        >{$live.connected ? 'Live' : 'Reconnecting'}</span
       >
     </div>{/if}
   {#if fix.reason}<div class="notice" role="note">{fix.reason}</div>{/if}
@@ -178,8 +178,8 @@
         <span class="helper">Fixer claims and independent verdicts</span>
       </div>
       {#each fix.findings as finding}
-        {@const generated = fix.generation?.per_finding.find((f) => f.id === finding.id)}
-        {@const verified = fix.verification?.per_finding.find((f) => f.id === finding.id)}
+        {const generated = $derived(fix.generation?.per_finding.find((f) => f.id === finding.id))}
+        {const verified = $derived(fix.verification?.per_finding.find((f) => f.id === finding.id))}
         <article class="finding">
           <div class="finding-top">
             <Status status={finding.severity} /><code>{finding.id}</code>

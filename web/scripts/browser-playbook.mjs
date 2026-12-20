@@ -290,9 +290,8 @@ export async function checkPlaybook({ open, output }) {
 // Same Chromium, environment overrides and module-instance setup as browser-check.mjs.
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const browser = await chromium.launch({
-    executablePath:
-      process.env.CHROMIUM_PATH ||
-      join(homedir(), '.cache/ms-playwright/chromium-1247/chrome-linux64/chrome'),
+    // Unset uses the Chromium revision bundled with the installed Playwright.
+    executablePath: process.env.CHROMIUM_PATH || undefined,
     headless: true,
   });
   const errors = [];

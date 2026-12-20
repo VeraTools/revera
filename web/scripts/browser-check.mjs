@@ -14,9 +14,8 @@ const emptyYaml = process.argv.includes('--empty-yaml');
 const output = process.env.REVERA_WEB_OUTPUT || join(homedir(), '.local/tmp/revera-server/shots');
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({
-  executablePath:
-    process.env.CHROMIUM_PATH ||
-    join(homedir(), '.cache/ms-playwright/chromium-1247/chrome-linux64/chrome'),
+  // Unset uses the Chromium revision bundled with the installed Playwright.
+  executablePath: process.env.CHROMIUM_PATH || undefined,
   headless: true,
 });
 const errors = [];
@@ -280,6 +279,7 @@ async function checkWizardReranker() {
     await page.locator('summary').filter({ hasText: 'Repository search' }).click();
     const retrieval = page.getByLabel('Enable Vera retrieval', { exact: true });
     if ((await retrieval.getAttribute('aria-checked')) === 'false') await retrieval.click();
+    if (emptyYaml) assert.match(await page.locator('#setup-backend').innerText(), /Blink Code/);
     await choose(page, 'Embedding backend', 'API endpoint');
     const reranker = page.getByLabel('Enable reranker', { exact: true });
     assert.equal(await reranker.getAttribute('aria-checked'), 'true', 'Reranker defaults on');
@@ -296,8 +296,10 @@ async function checkWizardReranker() {
     await page.getByRole('dialog').getByRole('button', { name: 'Set key', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
     await edit(page, 'model-reranker-name', 'reranker-model');
-    await choose(page, 'Embedding backend', 'Local (on-device)');
+    await choose(page, 'Embedding backend', 'Potion Code (on-device)');
     assert.equal(await page.locator('.reranker-fields').count(), 0);
+    await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+    assert.equal(await page.locator('#model-embedding-endpoint').count(), 0);
     await choose(page, 'Embedding backend', 'API endpoint');
     await retrieval.click();
     await retrieval.click();
@@ -374,7 +376,7 @@ ${custom ? `  reranker: ${JSON.stringify(reranker)}\n` : ''}`;
       assert.ok(doc.toString().includes('# Keep this setup comment'));
     } else {
       await toggle.click();
-      await choose(page, 'Embedding backend', 'Local (on-device)');
+      await choose(page, 'Embedding backend', 'Potion Code (on-device)');
       await choose(page, 'Embedding backend', 'API endpoint');
       await page.getByLabel('Enable Vera retrieval', { exact: true }).click();
       await page.getByLabel('Enable Vera retrieval', { exact: true }).click();
@@ -1578,7 +1580,7 @@ try {
       ['dark', { width: 390, height: 844 }],
     ]) {
       const { context, page } = await open('/reviews', scheme, viewport);
-      const status = page.getByRole('button', { name: 'Status', exact: true });
+      const status = page.getByRole('combobox', { name: 'Status', exact: true });
       await status.focus();
       await status.press('Space');
       const menu = page.getByRole('listbox');
@@ -1617,7 +1619,7 @@ try {
         'All statuses',
         'Empty value retains its display label',
       );
-      const kind = page.getByRole('button', { name: 'Job kind', exact: true });
+      const kind = page.getByRole('combobox', { name: 'Job kind', exact: true });
       await kind.click();
       await page.getByRole('option', { name: 'Indexes only', exact: true }).click();
       await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
@@ -1625,7 +1627,7 @@ try {
         () => document.querySelector('.result-count')?.textContent === '7 jobs',
       );
       assert.equal(await kind.innerText(), 'Reviews and indexes', 'Clear filters resets Select');
-      const repo = page.getByRole('button', { name: 'Repository', exact: true });
+      const repo = page.getByRole('combobox', { name: 'Repository', exact: true });
       await repo.click();
       await page.getByRole('option', { name: 'northstar/api', exact: true }).click();
       await page.waitForFunction(

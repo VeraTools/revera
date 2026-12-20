@@ -200,7 +200,7 @@
             <small id="repo-guidance-notes-help"
               >Notes apply at any level, including Off, and are added to the global notes.</small
             >
-            <small id="repo-guidance-notes-count" class:over-limit={tooLong}
+            <small id="repo-guidance-notes-count" class={{ 'over-limit': tooLong }}
               >{count} / {maxNotesCharacters}</small
             >
           </div>
@@ -245,7 +245,7 @@
                     : 'Root files apply to every PR when read at this level.'}
                 </p>
                 {#each group.files as file (file.path)}
-                  <div class="guidance-file" class:unused={!file.used}>
+                  <div class={['guidance-file', { unused: !file.used }]}>
                     <button
                       class="file-button"
                       aria-expanded={openPath === file.path}

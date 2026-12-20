@@ -200,8 +200,7 @@
   <div class="playbook-layout">
     <aside class="playbook-list" aria-label="Playbook instructions and skills">
       <button
-        class="playbook-item"
-        class:selected={isReviewer}
+        class={['playbook-item', { selected: isReviewer }]}
         aria-pressed={isReviewer}
         aria-labelledby="reviewer-name"
         aria-describedby="reviewer-badges"
@@ -224,8 +223,7 @@
       <div class="skill-list">
         {#each data.skills as item (item.name)}
           <button
-            class="playbook-item"
-            class:selected={selected === item.name}
+            class={['playbook-item', { selected: selected === item.name }]}
             aria-pressed={selected === item.name}
             aria-labelledby={`skill-name-${item.name}`}
             aria-describedby={`skill-description-${item.name} skill-badges-${item.name}`}
@@ -299,9 +297,10 @@
           aria-describedby="playbook-bytes playbook-total"
           aria-invalid={tooLarge}></textarea>
         <div class="byte-counts">
-          <small id="playbook-bytes" class:over-limit={bytes > limit}>{bytes} / {limit} bytes</small
+          <small id="playbook-bytes" class={{ 'over-limit': bytes > limit }}
+            >{bytes} / {limit} bytes</small
           >
-          <small id="playbook-total" class:over-limit={total > data.limits.total_max_bytes}
+          <small id="playbook-total" class={{ 'over-limit': total > data.limits.total_max_bytes }}
             >Total: {total} / {data.limits.total_max_bytes} bytes</small
           >
         </div>

@@ -276,14 +276,6 @@ fn lenient_string_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Stri
     }
 }
 
-fn normalize_title(t: &str) -> Vec<String> {
-    t.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| w.to_string())
-        .collect()
-}
-
 fn lines_overlap(a: &Finding, b: &Finding) -> bool {
     let a_end = a.end_line.unwrap_or(a.start_line);
     let b_end = b.end_line.unwrap_or(b.start_line);
@@ -291,14 +283,18 @@ fn lines_overlap(a: &Finding, b: &Finding) -> bool {
 }
 
 fn titles_similar(a: &str, b: &str) -> bool {
-    let ta = normalize_title(a);
-    let tb = normalize_title(b);
-    if ta.is_empty() || tb.is_empty() {
-        return false;
+    // Repeated words must not give one scout extra votes or make the
+    // decision depend on which scout finished first.
+    fn words(title: &str) -> std::collections::HashSet<&str> {
+        title
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect()
     }
-    let shared = ta.iter().filter(|w| tb.contains(w)).count();
-    let denom = ta.len().max(tb.len()) as f64;
-    (shared as f64 / denom) >= 0.6
+    let (a, b) = (a.to_lowercase(), b.to_lowercase());
+    let (a, b) = (words(&a), words(&b));
+    let total = a.len().max(b.len());
+    total > 0 && a.intersection(&b).count() * 5 >= total * 3
 }
 
 /// Merge candidates: same file and (same defect_key OR overlapping line ranges
@@ -340,7 +336,7 @@ pub fn collapse(candidates: Vec<Finding>) -> Vec<Finding> {
                         o.sources.push(s);
                     }
                 }
-                // keep longer claim/title
+                // Keep the more detailed claim for the validator.
                 if c.claim.len() > o.claim.len() {
                     o.claim = c.claim;
                 }

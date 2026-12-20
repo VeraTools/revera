@@ -45,7 +45,7 @@
     </p>{/if}
   <div class="timeline">
     {#each items as item (item.kind === 'comment' ? item.comment.id : item.kind === 'review' ? item.review.id : item.thread.id)}
-      <div class="timeline-item" class:standalone-thread={item.kind === 'thread'}>
+      <div class={['timeline-item', { 'standalone-thread': item.kind === 'thread' }]}>
         {#if item.kind === 'comment'}<PullComment comment={item.comment} />
         {:else if item.kind === 'thread'}<PullThread thread={item.thread} {hideBots} />
         {:else}
@@ -57,9 +57,10 @@
                   : item.review.author.login || 'Deleted user'}</strong
               >
               <span
-                class:approved={item.review.state === 'APPROVED'}
-                class:changes={item.review.state === 'CHANGES_REQUESTED'}
-                >{reviewDecision(item.review.state)}</span
+                class={{
+                  approved: item.review.state === 'APPROVED',
+                  changes: item.review.state === 'CHANGES_REQUESTED',
+                }}>{reviewDecision(item.review.state)}</span
               >
               {#if item.review.submitted_at}<a
                   href={item.review.url}

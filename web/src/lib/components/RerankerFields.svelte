@@ -62,7 +62,7 @@
   }
 </script>
 
-<div class="reranker-fields" class:compact>
+<div class={['reranker-fields', { compact }]}>
   <div class="toggle-row">
     <span class="field-label">Use a reranker</span>
     <Toggle checked={enabled} label="Enable reranker" onchange={setEnabled} />

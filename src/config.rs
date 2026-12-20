@@ -310,6 +310,24 @@ pub enum VeraBackend {
     Api,
     #[default]
     Local,
+    BlinkCode,
+}
+
+impl VeraBackend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Api => "api",
+            Self::Local => "local",
+            Self::BlinkCode => "blink-code",
+        }
+    }
+
+    pub fn vera_backend(self) -> &'static str {
+        match self {
+            Self::Local => LOCAL_VERA_BACKEND,
+            _ => self.name(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -781,12 +799,14 @@ impl VeraConfig {
             VeraBackend::Api => self.embedding.as_ref().map(
                 |e| serde_json::json!({"base_url": identity_url(&e.base_url), "model": e.model}),
             ),
-            VeraBackend::Local => Some(serde_json::json!({"local": LOCAL_VERA_BACKEND})),
+            VeraBackend::Local | VeraBackend::BlinkCode => {
+                Some(serde_json::json!({"local": self.backend.vera_backend()}))
+            }
         };
         serde_json::json!({
             "schema": INDEX_IDENTITY_SCHEMA,
             "version": self.version,
-            "backend": format!("{:?}", self.backend).to_lowercase(),
+            "backend": self.backend.name(),
             "embedding": embedding,
             "exclude": self.effective_excludes(),
         })
