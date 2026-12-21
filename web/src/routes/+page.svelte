@@ -125,8 +125,8 @@
           />
         </span>{/each}
       {#if overview.health.vera.enabled}<Status
-          status="complete"
-          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ''}`}
+          status={overview.health.vera.version ? 'complete' : 'failed'}
+          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ' unavailable'}`}
         />{/if}
     </div>
   </div>

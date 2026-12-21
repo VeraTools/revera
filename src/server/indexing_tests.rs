@@ -534,7 +534,9 @@ async fn only_successful_index_records_actual_fetch_sha_and_stale_checkout_locks
             marker.display(),
             marker.display(),
             match outcome {
-                "success" => "mkdir -p .vera && echo '{}' > .vera/vectors.manifest; exit 0",
+                "success" => {
+                    "mkdir -p .vera .revera && echo '{}' > .revera/vera-cache.json; exit 0"
+                }
                 "no-index" => "exit 0",
                 "failure" => "exit 1",
                 _ => "sleep 60",

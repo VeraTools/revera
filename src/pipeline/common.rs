@@ -530,7 +530,15 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         None
     } else {
         let t0 = Instant::now();
-        let configured = match vera.configure().await {
+        // Bound both `configure()` and `ensure_index()` inside half of the
+        // investigation window so a stalled `vera` binary cannot starve lanes.
+        let window = deadline
+            .checked_sub(reserve)
+            .unwrap_or(deadline)
+            .saturating_duration_since(t0);
+        let index_deadline = deadline.min(t0 + window / 2);
+        let vera_index = vera.as_ref().clone().with_deadline(index_deadline);
+        let configured = match vera_index.configure().await {
             Ok(r) => Ok(r),
             Err(e) => {
                 // the persistent Vera home may still carry another run's
@@ -548,13 +556,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         let indexed = match configured {
             // a slow first build may use half of the investigation window,
             // so the lanes still run; the next review resumes the build
-            Ok(_) => {
-                let window = deadline
-                    .checked_sub(reserve)
-                    .unwrap_or(deadline)
-                    .saturating_duration_since(Instant::now());
-                vera.ensure_index_within(Some(window / 2)).await
-            }
+            Ok(_) => vera_index.ensure_index().await,
             Err(e) => Err(e),
         };
         match indexed {

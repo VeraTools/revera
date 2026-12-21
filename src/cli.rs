@@ -177,8 +177,11 @@ fn load_cfg_unvalidated(
 
 async fn index(repo: PathBuf, config: Option<PathBuf>, profile: Option<String>) -> i32 {
     let result: anyhow::Result<()> = async {
-        let (_, cfg) = load_cfg_unvalidated(config.as_deref(), profile.as_deref())
+        let (_, mut cfg) = load_cfg_unvalidated(config.as_deref(), profile.as_deref())
             .map_err(anyhow::Error::msg)?;
+        if std::env::var_os("REVERA_VERA_HOME").is_some() {
+            cfg.vera.home = None;
+        }
         if !cfg.vera.enabled {
             println!("vera is disabled by config; nothing to index");
             return Ok(());
@@ -525,7 +528,10 @@ async fn review(a: ReviewArgs) -> i32 {
     if a.private {
         cfg.review.guidance = crate::config::GuidanceMode::Off;
         cfg.review.publish = PublishMode::DryRun;
-        // Server sets a target-isolated cache home; do not share configured Vera homes.
+    }
+    if a.private || ev.is_some() {
+        // Event and server-managed reviews isolate VERA_HOME per repo/target;
+        // never let a repository's base-commit vera.home escape that sandbox.
         cfg.vera.home = None;
     }
     eprintln!("config: {origin}");
@@ -1030,7 +1036,10 @@ async fn doctor(
                 ok = false;
             }
         }
-        if std::path::Path::new(".vera").exists() {
+        if crate::git::repo_root(std::path::Path::new("."))
+            .join(".vera")
+            .exists()
+        {
             println!(".vera index: present");
         } else {
             println!(".vera index: absent (built on first review)");
@@ -1097,10 +1106,7 @@ async fn cache_key(
             0
         }
         Ok(cfg) => {
-            use sha2::{Digest, Sha256};
-            let id = cfg.vera.index_identity().to_string();
-            let h = Sha256::digest(id.as_bytes());
-            println!("{}", hex::encode(&h[..12]));
+            println!("{}", cfg.vera.index_key());
             0
         }
         Err(e) => {
