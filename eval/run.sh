@@ -69,12 +69,13 @@ for rep in $(seq "$REP_START" "$REP_END"); do
         cp "$OUT" "$REPORTS/${CONFIG_NAME}-${CORPUS}-${rep}.json"
         SCORE_RC=0
         python3 -I "$HERE/score.py" "$OUT" "$TRUTH" \
-            "$CONFIG_NAME" "$CORPUS" "$rep" "$DIFF_LINES" > "$TMP/row.json" || SCORE_RC=$?
+            "$CONFIG_NAME" "$CORPUS" "$rep" "$DIFF_LINES" > "$TMP/row.json" 2> "$TMP/score.stderr.log" || SCORE_RC=$?
         if [ "$SCORE_RC" -eq 0 ] && [ -s "$TMP/row.json" ]; then
             append_locked "$RESULTS" "$TMP/row.json"
         else
             echo "score.py failed (exit $SCORE_RC): $CONFIG_NAME $CORPUS rep $rep" >&2
-            python3 -I - "$CONFIG_NAME" "$CORPUS" "$rep" "$RC" "$SCORE_RC" "$TMP/stderr.log" <<'PY' > "$TMP/row.json"
+            cat "$TMP/score.stderr.log" >&2
+            python3 -I - "$CONFIG_NAME" "$CORPUS" "$rep" "$RC" "$SCORE_RC" "$TMP/score.stderr.log" <<'PY' > "$TMP/row.json"
 import json, sys
 config, corpus, rep, rc, score_rc, errlog = sys.argv[1:7]
 err = open(errlog).read()[-300:]
