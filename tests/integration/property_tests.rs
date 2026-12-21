@@ -27,8 +27,8 @@ impl Rng {
             (self.next_u64() as usize) % max
         }
     }
-    fn pick<'a, T>(&mut self, items: &'a [T]) -> &'a T {
-        &items[self.range(items.len())]
+    fn pick<T: Copy>(&mut self, items: &[T]) -> T {
+        items[self.range(items.len())]
     }
 }
 
@@ -146,8 +146,8 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
         };
         let n = rng.range(12);
         for _ in 0..n {
-            let file = (*rng.pick(&files)).to_owned();
-            let key = (*rng.pick(&keys)).to_owned();
+            let file = rng.pick(&files).to_owned();
+            let key = rng.pick(&keys).to_owned();
             let id1 = finding_id(&file, &key);
             let id2 = finding_id(&file, &key);
             assert_eq!(id1, id2);
@@ -155,7 +155,7 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
             assert!(id1.bytes().all(|b| b.is_ascii_hexdigit()));
             let finding = Finding {
                 defect_key: key.clone(),
-                severity: *rng.pick(&severities),
+                severity: rng.pick(&severities),
                 category: "logic".into(),
                 file: file.clone(),
                 start_line: (1 + rng.range(500)) as u32,
@@ -180,7 +180,7 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
             st.findings.push(StateFinding {
                 id: id1,
                 category: finding.category,
-                status: *rng.pick(&states),
+                status: rng.pick(&states),
                 file,
                 start_line: finding.start_line,
                 end_line: None,
