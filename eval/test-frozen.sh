@@ -41,7 +41,12 @@ models:
   validator: {protocol: scripted, script: $W/$arm.json, model: $arm}
 YAML
 done
-sed -i 's/min_severity: low/min_severity: medium/' "$W/accept.yaml"
+python3 -I - "$W/accept.yaml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+p.write_text(p.read_text().replace("min_severity: low", "min_severity: medium"))
+PY
 
 cat > "$W/truth.json" <<'JSON'
 {"div-zero": {"label": "true", "high_impact": true, "fix_safe": false}, "overflow": {"label": "false"}}
@@ -94,9 +99,13 @@ spec = importlib.util.spec_from_file_location("frozen", sys.argv[1])
 frozen = importlib.util.module_from_spec(spec); spec.loader.exec_module(frozen)
 finding = {"defect_key": "div-zero", "validation_status": "accepted",
            "severity": "high", "validated_fix": "candidate remedy"}
-scores, _ = frozen.score([finding], {"div-zero": {"label": "true", "fix_safe": False}},
-                         "low", {"div-zero": "candidate remedy"})
+dup = {**finding, "duplicate_of": "0123456789ab"}
+scores, cases = frozen.score([finding, dup],
+                             {"div-zero": {"label": "true", "high_impact": True, "fix_safe": False}},
+                             "low", {"div-zero": "candidate remedy"})
 assert scores["unsafe_fix_published"] == 1, scores
+assert scores["true_accepted"] == 1 and scores["true_below_threshold"] == 0, scores
+assert scores["high_impact_missed"] == 0 and len(cases) == 1, (scores, cases)
 PY
 
 # clean candidate sets need no validator model or session

@@ -2,7 +2,7 @@
 
 Run Revera in one repository without hosting a server. The Action installs
 the binaries, reviews pull requests and posts accepted findings using the
-workflow's GitHub token. It supports Linux x86_64 runners.
+workflow's GitHub token. It supports Linux x86_64 and arm64 runners.
 
 For a dashboard and mention commands, use the [self-hosted GitHub App](server.md).
 

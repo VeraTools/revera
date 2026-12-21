@@ -82,4 +82,49 @@ for cpu in x86_64 aarch64; do
     }
 done
 
+# Reject invalid version strings before any download.
+if out=$(TEST_UNAME_M=x86_64 REVERA_DOWNLOAD_BASE="file://$tmp/v0.2.0" \
+    "$HERE/install-revera.sh" "../x" "$tmp/bin-badver" 2>&1); then
+    echo "FAIL: invalid version ../x was accepted" >&2
+    exit 1
+fi
+[[ "$out" == *"invalid revera version"* && ! -e "$tmp/bin-badver" ]] || {
+    echo "FAIL: invalid version ../x diagnostic or cleanup failed: $out" >&2
+    exit 1
+}
+
+# Reject missing or duplicate checksum entries.
+cp -r "$tmp/v0.2.0" "$tmp/vdup"
+dup_arch="revera-x86_64-unknown-linux-musl.tar.gz"
+cat "$tmp/v0.2.0/$dup_arch.sha256" >> "$tmp/vdup/$dup_arch.sha256"
+if TEST_UNAME_M=x86_64 REVERA_DOWNLOAD_BASE="file://$tmp/vdup" \
+    "$HERE/install-revera.sh" 0.2.0 "$tmp/bin-dup" >/dev/null 2>&1; then
+    echo "FAIL: duplicate checksum entry was accepted" >&2
+    exit 1
+fi
+[[ ! -e "$tmp/bin-dup" ]] || { echo "FAIL: duplicate checksum extracted binary" >&2; exit 1; }
+
+: > "$tmp/vdup/$dup_arch.sha256"
+if TEST_UNAME_M=x86_64 REVERA_DOWNLOAD_BASE="file://$tmp/vdup" \
+    "$HERE/install-revera.sh" 0.2.0 "$tmp/bin-missing-sha" >/dev/null 2>&1; then
+    echo "FAIL: missing checksum entry was accepted" >&2
+    exit 1
+fi
+[[ ! -e "$tmp/bin-missing-sha" ]] || { echo "FAIL: missing checksum extracted binary" >&2; exit 1; }
+
+# Reject archives whose revera member is a symlink instead of a regular file.
+mkdir -p "$tmp/vsym/pkg"
+ln -s /bin/sh "$tmp/vsym/pkg/revera"
+tar -czf "$tmp/vsym/$dup_arch" -C "$tmp/vsym/pkg" revera
+(cd "$tmp/vsym" && sha256sum "$dup_arch" > "$dup_arch.sha256")
+if out=$(TEST_UNAME_M=x86_64 REVERA_DOWNLOAD_BASE="file://$tmp/vsym" \
+    "$HERE/install-revera.sh" 0.2.0 "$tmp/bin-sym" 2>&1); then
+    echo "FAIL: symlink revera member was accepted" >&2
+    exit 1
+fi
+[[ "$out" == *"regular revera binary"* && ! -e "$tmp/bin-sym" ]] || {
+    echo "FAIL: symlink revera member diagnostic or cleanup failed: $out" >&2
+    exit 1
+}
+
 echo "install-revera.sh OK"

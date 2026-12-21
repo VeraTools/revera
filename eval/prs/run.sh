@@ -32,7 +32,8 @@ REPORTS="$HERE/reports"
 LABEL="${LABEL:-$CONFIG_NAME${PROFILE:+-$PROFILE}}"
 
 export PATH="$HOME/.local/bin:$PATH"
-export VERA_HOME="${VERA_HOME:-$HOME/.vera-revera}"
+export REVERA_VERA_HOME="${REVERA_VERA_HOME:-${VERA_HOME:-$HOME/.vera-revera}}"
+export VERA_HOME="$REVERA_VERA_HOME"
 
 [ -f "$CONFIG" ] || { echo "no config $CONFIG" >&2; exit 1; }
 
@@ -46,7 +47,10 @@ PY
 if [ $# -gt 0 ]; then
     CASES=("$@")
 else
-    mapfile -t CASES < <(python3 -c 'import json,sys; [print(c["id"]) for c in json.load(open(sys.argv[1]))["cases"]]' "$CASES_JSON")
+    CASES=()
+    while IFS= read -r case_id; do
+        [ -n "$case_id" ] && CASES+=("$case_id")
+    done < <(python3 -I -c 'import json,sys; [print(c["id"]) for c in json.load(open(sys.argv[1]))["cases"]]' "$CASES_JSON")
 fi
 
 if [ "${RUN_REAL_DRY_RUN:-0}" = "1" ]; then
@@ -69,35 +73,69 @@ fi
 [ -x "$BIN" ] || { echo "no revera binary at $BIN (cargo build first)" >&2; exit 1; }
 
 mkdir -p "$CACHE/repos" "$CACHE/index" "$WORK" "$REPORTS"
+cache_key_args=(cache-key --config "$CONFIG")
+[ -n "$PROFILE" ] && cache_key_args+=(--profile "$PROFILE")
+if ! CFG_KEY="$("$BIN" "${cache_key_args[@]}" 2>/dev/null)" || [ -z "$CFG_KEY" ]; then
+    CFG_KEY="$(python3 -I - "$CONFIG" <<'PY'
+import hashlib, sys
+print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])
+PY
+    )"
+fi
+
+with_lock() {
+    local lockfile="$1"
+    shift
+    if command -v flock >/dev/null 2>&1; then
+        flock "$lockfile" "$@"
+    else
+        python3 -I - "$lockfile" "$@" <<'PY'
+import fcntl, subprocess, sys
+lockfile, cmd = sys.argv[1], sys.argv[2:]
+with open(lockfile, "a+") as lf:
+    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
+    rc = subprocess.call(cmd)
+    fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+sys.exit(rc)
+PY
+    fi
+}
 
 checkout() { # case dir
-    local id="$1" dir="$2" repo base head mirror
+    local id="$1" dir="$2" repo base head mirror lockfile
     repo="$(case_field "$id" repo)"
     base="$(case_field "$id" base)"
     head="$(case_field "$id" head)"
     mirror="$CACHE/repos/${repo//\//_}.git"
-    if [ ! -d "$mirror" ]; then
-        git clone -q --mirror "https://github.com/$repo.git" "$mirror" || return 1
-    fi
-    for sha in "$base" "$head"; do
-        git -C "$mirror" cat-file -e "$sha^{commit}" 2>/dev/null ||
-            git -C "$mirror" fetch -q origin "$sha" || return 1
-    done
+    lockfile="$mirror.lock"
+    # shellcheck disable=SC2016
+    with_lock "$lockfile" bash -c '
+        set -euo pipefail
+        mirror="$1" repo="$2" base="$3" head="$4"
+        if [ ! -d "$mirror" ]; then
+            git clone -q --mirror "https://github.com/$repo.git" "$mirror"
+        fi
+        for sha in "$base" "$head"; do
+            git -C "$mirror" cat-file -e "$sha^{commit}" 2>/dev/null ||
+                git -C "$mirror" fetch -q origin "$sha"
+        done
+    ' _ "$mirror" "$repo" "$base" "$head" || return 1
     rm -rf "$dir"
     git clone -q --shared --no-checkout "$mirror" "$dir" || return 1
     git -C "$dir" checkout -q --detach "$head"
 }
 
-# Warm one index per case (serially: concurrent first runs would each embed).
+# Warm one index per case+index-key (serially: concurrent first runs would each embed).
+if [ "$CFG_KEY" != "disabled" ]; then
 for c in "${CASES[@]}"; do
-    idx="$CACHE/index/$c"
+    idx="$CACHE/index/$CFG_KEY-$c"
     [ -d "$idx/.vera" ] && continue
-    dir="$WORK/warm-$c"
+    dir="$WORK/warm-$CFG_KEY-$c"
     checkout "$c" "$dir" || { echo "checkout failed warming $c; runs will retry" >&2; continue; }
-    # Start from another case of the same repository so `vera update` only
-    # embeds the files that differ.
+    # Start from another case of the same repository with the same config key
+    # so `vera update` only embeds the files that differ.
     repo="$(case_field "$c" repo)"
-    for other in "$CACHE"/index/*; do
+    for other in "$CACHE/index/$CFG_KEY"-*; do
         [ -d "$other/.vera" ] && [ -f "$other/repo" ] || continue
         [ "$(cat "$other/repo")" = "$repo" ] || continue
         cp -a "$other/.vera" "$dir/.vera"
@@ -106,16 +144,19 @@ for c in "${CASES[@]}"; do
         break
     done
     echo "warming index: $c" >&2
-    if "$BIN" index --repo "$dir" --config "$CONFIG" > "$WORK/warm-$c.log" 2>&1; then
+    index_args=(index --repo "$dir" --config "$CONFIG")
+    [ -n "$PROFILE" ] && index_args+=(--profile "$PROFILE")
+    if "$BIN" "${index_args[@]}" > "$WORK/warm-$CFG_KEY-$c.log" 2>&1; then
         mkdir -p "$idx/.revera"
         cp -a "$dir/.vera" "$idx/.vera"
         cp -a "$dir/.revera/vera-cache.json" "$idx/.revera/" 2>/dev/null || true
         echo "$repo" > "$idx/repo"
     else
-        echo "index warm-up failed for $c (see $WORK/warm-$c.log); runs will index cold" >&2
+        echo "index warm-up failed for $c (see $WORK/warm-$CFG_KEY-$c.log); runs will index cold" >&2
     fi
     rm -rf "$dir"
 done
+fi
 
 failed_record() {
     python3 - "$LABEL" "$1" "$2" "$3" "${4:-}" <<'PY'
@@ -140,10 +181,10 @@ run_one() {
         mv "$row.tmp" "$row"
         return 1
     }
-    if [ -d "$CACHE/index/$c/.vera" ]; then
-        cp -a "$CACHE/index/$c/.vera" "$dir/repo/.vera"
+    if [ "$CFG_KEY" != "disabled" ] && [ -d "$CACHE/index/$CFG_KEY-$c/.vera" ]; then
+        cp -a "$CACHE/index/$CFG_KEY-$c/.vera" "$dir/repo/.vera"
         mkdir -p "$dir/repo/.revera"
-        cp -a "$CACHE/index/$c/.revera/." "$dir/repo/.revera/" 2>/dev/null || true
+        cp -a "$CACHE/index/$CFG_KEY-$c/.revera/." "$dir/repo/.revera/" 2>/dev/null || true
     fi
     case_field "$c" title > "$dir/title.txt"
     local body="$HERE/bodies/$c.md"
@@ -170,10 +211,13 @@ run_one() {
 # Keep each worker's result separate until it exits. Even a killed worker or
 # failed scorer then contributes exactly one failed row, never a missing run.
 rows="$(mktemp -d "$WORK/score-lines.XXXXXX")" || exit 1
+trap 'rm -rf "$rows"' EXIT
 cases_pending=() reps_pending=()
 for c in "${CASES[@]}"; do
     for rep in $(seq 1 "$REPS"); do
-        while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do wait -n || true; done
+        while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do
+            if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then wait -n || true; else sleep 0.2; fi
+        done
         row="$rows/${#cases_pending[@]}.json"
         cases_pending+=("$c") reps_pending+=("$rep")
         run_one "$c" "$rep" "$row" &
@@ -186,7 +230,8 @@ for i in "${!cases_pending[@]}"; do
         failed_record "${cases_pending[$i]}" "${reps_pending[$i]}" \
             "background worker exited without a score (setup or scorer failed)" > "$row" || exit 1
     fi
-    flock "$RESULTS.lock" tee -a "$RESULTS" < "$row" > /dev/null || exit 1
+    # shellcheck disable=SC2016
+    with_lock "$RESULTS.lock" bash -c 'cat "$1" >> "$2"' _ "$row" "$RESULTS" || exit 1
 done
 rm -rf "$rows"
 echo "done; results in $RESULTS" >&2

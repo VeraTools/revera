@@ -2042,12 +2042,20 @@ async fn generate_until(
     #[cfg(not(test))]
     let executable = std::env::current_exe()?;
     #[cfg(test)]
-    let executable = std::env::current_exe()?
-        .parent()
-        .context("test executable parent")?
-        .parent()
-        .context("target directory")?
-        .join("revera");
+    let executable = {
+        let exe = std::env::current_exe()?;
+        // Stay inside Cargo's target/<profile> tree (handles both deps/ and
+        // build/<crate>/<hash>/out/ layouts) without walking above target/.
+        exe.ancestors()
+            .skip(1)
+            .take(5)
+            .take_while(|dir| {
+                !dir.join("CACHEDIR.TAG").exists() && !dir.join("Cargo.toml").exists()
+            })
+            .map(|dir| dir.join("revera"))
+            .find(|path| path.is_file())
+            .context("revera test binary not found; run `cargo build --bin revera`")?
+    };
     time_left(deadline)?;
     let git = checkout(s, &e).await?;
     let root = dir(&s.settings.data_dir, id)?;

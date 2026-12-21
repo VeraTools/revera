@@ -20,6 +20,11 @@ if [[ "$cargo_version" != "$action_version" ]]; then
   exit 1
 fi
 
+if ! grep -qE "^## v${cargo_version//./\\.}([[:space:]]|$)" CHANGELOG.md; then
+  echo "Revera version mismatch: CHANGELOG.md is missing a ## v$cargo_version heading" >&2
+  exit 1
+fi
+
 echo "Revera versions match: $cargo_version"
 
 # Every place that installs or documents the default Vera must agree with the
@@ -43,9 +48,9 @@ while IFS= read -r line; do
     echo "Vera version mismatch: ${line%%:*} installs $found, action.yml=$vera_version" >&2
     mismatch=1
   fi
-done < <(grep -Ho 'scripts/install-vera.sh [^ ]*' .github/workflows/ci.yml .github/workflows/self-review.yml || true)
+done < <(grep -Ho 'scripts/install-vera.sh [^ ]*' .github/workflows/ci.yml || true)
 if [[ "$pins" == 0 ]]; then
-  echo "no Vera install pins found in ci.yml or self-review.yml" >&2
+  echo "no Vera install pins found in ci.yml" >&2
   mismatch=1
 fi
 self_review=$(sed -n 's/^  version: "\([^"]*\)"/\1/p' .github/revera-self-review.yaml)

@@ -112,7 +112,10 @@ jobs:
 
       - name: Promote verified image
         run: |
+          set -euo pipefail
+          img_major="${TAG#v}"
+          img_major="${img_major%%.*}"
           docker buildx imagetools create \
-            --tag ghcr.io/veratools/revera:0 \
+            --tag "ghcr.io/veratools/revera:${img_major}" \
             --tag ghcr.io/veratools/revera:latest \
             "ghcr.io/veratools/revera:${TAG#v}"

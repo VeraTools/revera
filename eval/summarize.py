@@ -13,9 +13,11 @@ CLEAN = {"clean-refactor", "clean-docs"}
 CORPORA = set(sys.argv[2].split(",")) if len(sys.argv) > 2 else None
 
 agg = defaultdict(list)
+filtered_rows = []
 for r in rows:
     if CORPORA is not None and r["corpus"] not in CORPORA:
         continue
+    filtered_rows.append(r)
     agg[r["config"]].append(r)
 
 
@@ -43,18 +45,28 @@ for cfg in order + sorted(set(agg) - set(order)):
     rs = agg.get(cfg, [])
     if not rs:
         continue
-    tp = sum(r["tp"] for r in rs)
-    fn = sum(max(0, r["fn"]) for r in rs)
-    fp = sum(r["fp"] for r in rs)
-    xf = sum(r.get("xf", 0) for r in rs)
-    tp_high = sum(r.get("tp_high", 0) for r in rs)
-    rejected = sum(r.get("rejected", 0) for r in rs)
-    uncertain = sum(r.get("uncertain", 0) for r in rs)
-    clean_commented = sum(1 for r in rs if is_clean(r) and r["fp"] > 0)
+    measured = [r for r in rs if r.get("fn", 0) >= 0]
+    crashed = len(rs) - len(measured)
+    if measured:
+        tp = sum(r["tp"] for r in measured)
+        fn_val = sum(r["fn"] for r in measured)
+        fn = f"{fn_val} (+{crashed} err)" if crashed else str(fn_val)
+        fp = sum(r["fp"] for r in measured)
+        xf = sum(r.get("xf", 0) for r in measured)
+        tp_high = sum(r.get("tp_high", 0) for r in measured)
+        rejected = sum(r.get("rejected", 0) for r in measured)
+        uncertain = sum(r.get("uncertain", 0) for r in measured)
+        clean_commented = sum(1 for r in measured if is_clean(r) and r["fp"] > 0)
+        inc_phases = sum(r.get("incomplete_phases") or 0 for r in measured)
+        cost_str = f"${sum(r['est_cost'] for r in measured):.4f}"
+    else:
+        tp = tp_high = fp = xf = clean_commented = rejected = uncertain = inc_phases = "-"
+        fn = f"- (+{crashed} err)" if crashed else "-"
+        cost_str = "-"
     # rows scored before inline placement was measured carry no inline
     # fields: show "-" for them rather than a measured-looking zero
-    inline_rs = [r for r in rs if "tp_inline" in r]
-    comment_rs = [r for r in rs if "inline_comments" in r]
+    inline_rs = [r for r in measured if "tp_inline" in r]
+    comment_rs = [r for r in measured if "inline_comments" in r]
     clean_inline = (
         sum(1 for r in comment_rs if is_clean(r) and r["inline_comments"] > 0)
         if comment_rs
@@ -66,24 +78,25 @@ for cfg in order + sorted(set(agg) - set(order)):
     else:
         tp_inline = fp_inline = "-"
     incomplete = sum(1 for r in rs if r["status"] != "complete")
-    walls = [r["wall_ms"] / 1000 for r in rs]
-    fv = [r["first_validated_s"] for r in rs if r.get("first_validated_s") is not None]
+    walls = [r["wall_ms"] / 1000 for r in measured]
+    wall_str = f"{statistics.median(walls):.1f}" if walls else "-"
+    fv = [r["first_validated_s"] for r in measured if r.get("first_validated_s") is not None]
     fv_str = f"{statistics.median(fv):.1f}" if fv else "-"
-    inc_phases = sum(r.get("incomplete_phases") or 0 for r in rs)
-    reqs = [r["requests"] for r in rs]
-    toks = [r["prompt_tokens"] + r["completion_tokens"] for r in rs]
-    cache_prompt_tokens = sum(r.get("prompt_tokens", 0) for r in rs)
+    reqs = [r["requests"] for r in measured]
+    req_str = f"{statistics.mean(reqs):.1f}" if reqs else "-"
+    toks = [r["prompt_tokens"] + r["completion_tokens"] for r in measured]
+    tok_str = f"{statistics.mean(toks):.0f}" if toks else "-"
+    cache_prompt_tokens = sum(r.get("prompt_tokens", 0) for r in measured)
     cache_hit = (
-        f"{sum(r.get('cached_prompt_tokens', 0) for r in rs) / cache_prompt_tokens * 100:.0f}%"
+        f"{sum(r.get('cached_prompt_tokens', 0) for r in measured) / cache_prompt_tokens * 100:.0f}%"
         if cache_prompt_tokens
         else "-"
     )
-    cost = sum(r["est_cost"] for r in rs)
     row = (
         f"| {cfg} | {tp} | {tp_high} | {fn} | {fp} | {xf} | {clean_commented} | {clean_inline} | {tp_inline} | {fp_inline} | {rejected} | {uncertain} | {incomplete} | "
-        f"{statistics.median(walls):.1f} | {fv_str} | {inc_phases} | "
-        f"{statistics.mean(reqs):.1f} | "
-        f"{statistics.mean(toks):.0f} | {cache_hit} | ${cost:.4f} |"
+        f"{wall_str} | {fv_str} | {inc_phases} | "
+        f"{req_str} | "
+        f"{tok_str} | {cache_hit} | {cost_str} |"
     )
     assert len(row.split("|")) == len(HEADER.split("|")), row
     print(row)
@@ -95,6 +108,7 @@ STAGES = [
     "never_proposed",
     "unattributed",
     "matched_other_defect",
+    "deduplicated",
     "merged_away",
     "severity_dropped",
     "already_tracked",
@@ -130,7 +144,7 @@ if any(staged.values()):
             cells.append(f"{sum(r['tp'] for r in rs)}/{d}" if d else "-")
         print(f"| {cfg} | " + " | ".join(cells) + " |")
 
-fails = [r for r in rows if r["status"] != "complete"]
+fails = [r for r in filtered_rows if r["status"] != "complete"]
 if fails:
     print("\nFailed/incomplete runs:")
     for r in fails:

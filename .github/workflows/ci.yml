@@ -59,7 +59,14 @@ jobs:
           mkdir -p "$RUNNER_TEMP/bin"
           scripts/install-vera.sh 3.0.0 "$RUNNER_TEMP/bin"
           echo "REVERA_TEST_VERA=$RUNNER_TEMP/bin/vera" >> "$GITHUB_ENV"
-      - run: cargo test
+      - run: cargo test --locked
+      - name: Sandboxed fix tests (bubblewrap)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          cargo build --locked --bin revera
+          REVERA_TEST_SANDBOX=1 cargo test --locked --lib -- --ignored sandbox_
       - name: Offline evaluation harness tests
         run: |
           bash eval/test-run-all.sh
@@ -223,5 +230,5 @@ jobs:
         env:
           REVERA_EMBEDDING_BASE_URL: ${{ secrets.REVERA_EMBEDDING_BASE_URL }}
           REVERA_EMBEDDING_API_KEY: ${{ secrets.REVERA_EMBEDDING_API_KEY }}
-          VERA_HOME: ${{ runner.temp }}/.vera-revera
+          REVERA_VERA_HOME: ${{ runner.temp }}/.vera-revera
         run: fixtures/run-fixture.sh

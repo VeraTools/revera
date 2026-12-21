@@ -166,6 +166,8 @@ def score(findings, truth, min_sev, candidate_fixes):
     }
     cases = []
     for f in findings:
+        if f.get("duplicate_of"):
+            continue
         label = truth.get(f.get("defect_key"))
         st = f.get("validation_status")
         rationale = f.get("rationale") or ""
@@ -439,6 +441,7 @@ def main():
                 1
                 for f in rep["findings"]
                 if f.get("validation_status") == "accepted"
+                and not f.get("duplicate_of")
                 and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
             ),
             "candidate_digest": got,

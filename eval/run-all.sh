@@ -9,7 +9,8 @@ ROOT="$(cd "$HERE/.." && pwd)"
 REPS="${1:-2}"
 
 export PATH="$HOME/.local/bin:$PATH"
-export VERA_HOME="${VERA_HOME:-$HOME/.vera-revera}"
+export REVERA_VERA_HOME="${REVERA_VERA_HOME:-${VERA_HOME:-$HOME/.vera-revera}}"
+export VERA_HOME="$REVERA_VERA_HOME"
 
 CORPORA="${CORPORA:-crossfile nullpath offbyone lockdrop clean-refactor clean-docs}"
 CONFIGS="${CONFIGS:-A-baseline B-baseline-novera C-baseline-norerank D-candidate-only E-panel-2scouts F-delegated}"
@@ -114,7 +115,9 @@ jobs_running() { jobs -rp | wc -l; }
 for cfg in $CONFIGS; do
     for c in $CORPORA; do
         for rep in $(seq 1 "$REPS"); do
-            while [ "$(jobs_running)" -ge 3 ]; do wait -n; done
+            while [ "$(jobs_running)" -ge 3 ]; do
+                if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then wait -n || true; else sleep 0.2; fi
+            done
             bash "$HERE/run.sh" "$cfg" "$c" 1 "$rep" &
         done
     done

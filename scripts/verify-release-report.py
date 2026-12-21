@@ -514,7 +514,7 @@ def verify_remote(
     )
     review_id = run1.get("publication", {}).get("review_id")
     require(
-        not positive_integer(review_id) or matching_reviews[0].get("id") == review_id,
+        positive_integer(review_id) and matching_reviews[0].get("id") == review_id,
         "GitHub review by --author for the expected head does not match run 1 review_id",
     )
 
