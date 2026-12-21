@@ -73,6 +73,7 @@ pub fn child_env(token_env: &str, token: &str, data: &Path, repo: &str) -> Vec<(
                 .display()
                 .to_string(),
         ),
+        ("REVERA_SERVER_JOB".into(), "1".into()),
     ]
 }
 
@@ -349,6 +350,8 @@ pub const CLEAN_ARGS: &[&str] = &[
     "/.vera",
     "-e",
     "/.revera/vera-cache.json",
+    "-e",
+    "/.revera/vera-pending-key",
     // finished embeddings of an interrupted build, resumed by the next run
     "-e",
     "/.vera.resume",
@@ -376,6 +379,7 @@ fn anonymous_env(data: &Path, repo_id: u64) -> Vec<(String, String)> {
             "REVERA_VERA_HOME".into(),
             root.join("cache/vera-home").display().to_string(),
         ),
+        ("REVERA_SERVER_JOB".into(), "1".into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),

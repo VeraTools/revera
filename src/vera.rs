@@ -110,45 +110,110 @@ impl Drop for ProcessGroup {
     }
 }
 
+/// Inside a server-managed job (`REVERA_SERVER_JOB=1`), the server kills the
+/// CLI's entire process group on job cancellation. Keep `vera` in that group
+/// so cancellation never orphans an index writer; isolate `vera` in its own
+/// process group for standalone CLI runs and server-side probes.
+fn isolate_process_group() -> bool {
+    std::env::var_os("REVERA_SERVER_JOB").as_deref() != Some(std::ffi::OsStr::new("1"))
+}
+
 const MAX_META_BYTES: u64 = 64 * 1024;
 
-/// Read a small regular (non-symlink) file with a hard size bound.
+/// Read a small regular (non-symlink) file with a hard byte bound on the open
+/// descriptor so concurrent growth or replacement cannot bypass the limit.
 fn read_bounded_regular(path: &Path, max_bytes: u64) -> std::io::Result<String> {
-    let meta = std::fs::symlink_metadata(path)?;
-    if !meta.file_type().is_file() {
+    use std::io::Read;
+    let lstat = std::fs::symlink_metadata(path)?;
+    if !lstat.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "not a regular file",
         ));
     }
-    if meta.len() > max_bytes {
+    if lstat.len() > max_bytes {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!("file exceeds {max_bytes} byte limit"),
         ));
     }
-    std::fs::read_to_string(path)
+    let file = std::fs::File::open(path)?;
+    let fstat = file.metadata()?;
+    if !fstat.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (lstat.dev(), lstat.ino()) != (fstat.dev(), fstat.ino()) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "file replaced during open",
+            ));
+        }
+    }
+    let mut buf = Vec::with_capacity(fstat.len().min(max_bytes) as usize);
+    file.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds {max_bytes} byte limit"),
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct AppliedStamp {
     exe: String,
-    exe_mtime_ns: Option<u128>,
-    exe_len: Option<u64>,
+    exe_mtime_ns: u128,
+    exe_len: u64,
     config_sha256: String,
     pairs: Vec<(String, String)>,
     rerank_state: RerankState,
 }
 
-fn exe_fingerprint(exe: &Path) -> (String, Option<u128>, Option<u64>) {
-    let meta = std::fs::metadata(exe).ok();
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_exe(exe: &Path) -> Option<PathBuf> {
+    if exe.components().count() > 1 {
+        return is_executable_file(exe).then(|| exe.to_path_buf());
+    }
+    let path_var = std::env::var_os("PATH")?;
+    std::env::split_paths(&path_var)
+        .map(|dir| dir.join(exe))
+        .find(|candidate| is_executable_file(candidate))
+}
+
+fn exe_fingerprint(exe: &Path) -> Option<(String, u128, u64)> {
+    let resolved = resolve_exe(exe)?;
+    let meta = std::fs::metadata(&resolved).ok()?;
     let mtime = meta
-        .as_ref()
-        .and_then(|m| m.modified().ok())
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos());
-    let len = meta.as_ref().map(|m| m.len());
-    (exe.display().to_string(), mtime, len)
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    Some((resolved.display().to_string(), mtime, meta.len()))
 }
 
 fn sha256_file_if_regular(path: &Path) -> Option<String> {
@@ -320,10 +385,11 @@ impl VeraClient {
         client.version().await
     }
 
-    /// True when `repo_root` holds a real `.vera` directory and a regular
-    /// `.revera/vera-cache.json` metadata file (never following symlinks).
+    /// True when `repo_root` holds real `.vera` and `.revera` directories and
+    /// a regular `.revera/vera-cache.json` metadata file (never following symlinks).
     pub fn is_index_ready(repo_root: &Path) -> bool {
         is_real_dir(&repo_root.join(".vera"))
+            && is_real_dir(&repo_root.join(".revera"))
             && std::fs::symlink_metadata(Self::cache_info_path(repo_root))
                 .is_ok_and(|m| m.file_type().is_file())
     }
@@ -331,6 +397,9 @@ impl VeraClient {
     /// Snapshot of `.revera/vera-cache.json` used to prove an index run
     /// actually wrote fresh cache metadata rather than inheriting a stale one.
     pub fn cache_stamp(repo_root: &Path) -> Option<(Option<u128>, String)> {
+        if !is_real_dir(&repo_root.join(".revera")) {
+            return None;
+        }
         let path = Self::cache_info_path(repo_root);
         let meta = std::fs::symlink_metadata(&path).ok()?;
         if !meta.file_type().is_file() {
@@ -447,7 +516,9 @@ impl VeraClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
         #[cfg(unix)]
-        cmd.process_group(0);
+        if isolate_process_group() {
+            cmd.process_group(0);
+        }
         cmd
     }
 
@@ -470,13 +541,15 @@ impl VeraClient {
             .chain(rerank_pairs.iter())
             .map(|(k, v)| ((*k).to_string(), v.clone()))
             .collect();
-        let (exe_str, exe_mtime_ns, exe_len) = exe_fingerprint(&self.exe);
+        let exe_fp = exe_fingerprint(&self.exe);
         let config_json = self.home.join("config.json");
         let stamp_path = self.home.join(".revera-applied.json");
-        if let Some(config_sha256) = sha256_file_if_regular(&config_json)
+        if let Some((ref exe_str, exe_mtime_ns, exe_len)) = exe_fp
+            && let Some(config_sha256) = sha256_file_if_regular(&config_json)
             && let Ok(text) = read_bounded_regular(&stamp_path, MAX_META_BYTES)
             && let Ok(saved) = serde_json::from_str::<AppliedStamp>(&text)
-            && saved.exe == exe_str
+            && saved.rerank_state != RerankState::Degraded
+            && saved.exe == *exe_str
             && saved.exe_mtime_ns == exe_mtime_ns
             && saved.exe_len == exe_len
             && saved.config_sha256 == config_sha256
@@ -489,7 +562,7 @@ impl VeraClient {
                 .await
                 .context("vera config set (embedding)")?;
         }
-        let mut state = if self.rerank.is_some() {
+        let state = if self.rerank.is_some() {
             RerankState::Enabled
         } else {
             RerankState::Off
@@ -509,13 +582,16 @@ impl VeraClient {
                     )
                     .await
                     .context("disable vera reranker after failed activation")?;
-                    state = RerankState::Degraded;
-                    break;
+                    // Do not stamp a degraded state so the next run retries activation.
+                    let _ = remove_any(&stamp_path);
+                    return Ok(RerankState::Degraded);
                 }
                 return Err(e.context("vera config set"));
             }
         }
-        if let Some(config_sha256) = sha256_file_if_regular(&config_json) {
+        if let Some((exe_str, exe_mtime_ns, exe_len)) = exe_fp
+            && let Some(config_sha256) = sha256_file_if_regular(&config_json)
+        {
             let stamp = AppliedStamp {
                 exe: exe_str,
                 exe_mtime_ns,
@@ -566,7 +642,7 @@ impl VeraClient {
         let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to run {} ({label})", self.exe.display()))?;
-        let mut pg = ProcessGroup(child.id());
+        let mut pg = ProcessGroup(isolate_process_group().then(|| child.id()).flatten());
         let stdout = child.stdout.take().context("vera stdout not piped")?;
         let stderr = child.stderr.take().context("vera stderr not piped")?;
         // read both pipes while waiting so neither can fill up and stall the
@@ -838,17 +914,19 @@ impl VeraClient {
         let mut verb = if indexed { "update" } else { "index" };
         // Reserve a small health-check slice when the remaining budget is large
         // enough so a finishing build doesn't starve `vera stats --json`.
-        let build_cap = self.time_left(None).and_then(|left| {
-            if left >= Duration::from_secs(10) {
-                let reserve = (left / 10).min(Duration::from_secs(30));
-                Some(left.saturating_sub(reserve))
-            } else {
-                None
-            }
-        });
+        let build_cap = || {
+            self.time_left(None).and_then(|left| {
+                if left >= Duration::from_secs(10) {
+                    let reserve = (left / 10).min(Duration::from_secs(30));
+                    Some(left.saturating_sub(reserve))
+                } else {
+                    None
+                }
+            })
+        };
         let args = index_args(verb, &self.exclude);
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let summary = match self.run_json_with_cap(&arg_refs, build_cap).await {
+        let summary = match self.run_json_with_cap(&arg_refs, build_cap()).await {
             Ok(summary) => summary,
             Err(e) if indexed && requires_reindex(&format!("{e:#}")) => {
                 tracing::warn!("discarding incompatible vera index after update failure: {e:#}");
@@ -857,7 +935,7 @@ impl VeraClient {
                 verb = "index";
                 let rebuild_args = index_args(verb, &self.exclude);
                 let rebuild_refs: Vec<&str> = rebuild_args.iter().map(String::as_str).collect();
-                self.run_json_with_cap(&rebuild_refs, build_cap)
+                self.run_json_with_cap(&rebuild_refs, build_cap())
                     .await
                     .map_err(|err| self.annotate_index_error(err))?
             }
@@ -1570,5 +1648,48 @@ esac"#,
         assert!(root.join(".vera/cold").exists());
         assert!(!root.join(".revera/vera-pending-key").exists());
         assert!(super::VeraClient::is_index_ready(&root));
+
+        // 4. Symlinked .revera parent is rejected by is_index_ready and cache_stamp
+        let sym_repo = dir.path().join("sym-repo");
+        std::fs::create_dir_all(sym_repo.join(".vera")).unwrap();
+        std::os::unix::fs::symlink(root.join(".revera"), sym_repo.join(".revera")).unwrap();
+        assert!(!super::VeraClient::is_index_ready(&sym_repo));
+        assert!(super::VeraClient::cache_stamp(&sym_repo).is_none());
+
+        // 5. Failed reranker activation is not cached as permanent degradation
+        let mut rclient = script_client(
+            &root,
+            r#"case $1 in
+  config)
+    mkdir -p "$VERA_HOME"
+    if [ "$3" = "retrieval.reranking_enabled" ] && [ "$4" = "true" ] && [ ! -e "$VERA_HOME/allow-rerank" ]; then
+      echo "transient failure" >&2
+      exit 1
+    fi
+    echo '{"ok":true}' > "$VERA_HOME/config.json"
+    ;;
+esac"#,
+        );
+        let rhome = dir.path().join("rerank-home");
+        rclient.home = rhome.clone();
+        rclient
+            .env
+            .push(("VERA_HOME".into(), rhome.display().to_string()));
+        rclient.rerank = Some(super::RerankSettings {
+            protocol: None,
+            endpoint_path: None,
+            return_documents: None,
+            candidates: 20,
+            max_doc_chars: 1000,
+        });
+        assert_eq!(
+            rclient.configure().await.unwrap(),
+            super::RerankState::Degraded
+        );
+        std::fs::write(rhome.join("allow-rerank"), "1").unwrap();
+        assert_eq!(
+            rclient.configure().await.unwrap(),
+            super::RerankState::Enabled
+        );
     }
 }

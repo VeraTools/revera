@@ -456,16 +456,23 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
 }
 
 async fn cached_vera_version(exe: &str, cwd: &std::path::Path) -> Option<String> {
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::OnceLock;
     use std::time::Instant;
     type CacheEntry = (String, Instant, Option<String>);
-    static CACHE: OnceLock<Mutex<Option<CacheEntry>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some((cached_exe, at, ver)) = cache.lock().unwrap().as_ref()
+    static CACHE: OnceLock<tokio::sync::Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_exe, at, ver)) = guard.as_ref()
         && cached_exe == exe
-        && at.elapsed() < Duration::from_secs(60)
     {
-        return ver.clone();
+        let ttl = if ver.is_some() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(5)
+        };
+        if at.elapsed() < ttl {
+            return ver.clone();
+        }
     }
     let version = tokio::time::timeout(
         Duration::from_secs(5),
@@ -474,7 +481,7 @@ async fn cached_vera_version(exe: &str, cwd: &std::path::Path) -> Option<String>
     .await
     .ok()
     .and_then(Result::ok);
-    *cache.lock().unwrap() = Some((exe.to_string(), Instant::now(), version.clone()));
+    *guard = Some((exe.to_string(), Instant::now(), version.clone()));
     version
 }
 

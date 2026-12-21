@@ -58,6 +58,9 @@
           ...overview.health.models
             .filter((model) => model.ok !== true)
             .map((model) => model.error || `${model.role} connection needs a test`),
+          ...(overview.health.vera.enabled && !overview.health.vera.version
+            ? ['Vera is unavailable']
+            : []),
         ]
       : [],
   );
