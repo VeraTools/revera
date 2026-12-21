@@ -71,19 +71,97 @@ fn property_parse_unified_never_panics_and_tracks_line_bounds() {
         let parsed = diff::parse_unified(&raw);
         for file in &parsed.files {
             for hunk in &file.hunks {
+                let mut exp_old = hunk.old_start;
+                let mut exp_new = hunk.new_start;
                 for line in &hunk.lines {
-                    // Valid parsed lines never have both old_line == Some(0) or new_line == Some(0)
-                    // unless a hunk header literally started at 0.
-                    assert!(
-                        line.text.len() <= raw.len(),
-                        "line text cannot exceed raw diff length"
-                    );
+                    match line.kind {
+                        diff::DiffLineKind::Add => {
+                            assert_eq!(line.old_no, None);
+                            assert_eq!(line.new_no, Some(exp_new));
+                            exp_new += 1;
+                        }
+                        diff::DiffLineKind::Del => {
+                            assert_eq!(line.old_no, Some(exp_old));
+                            assert_eq!(line.new_no, None);
+                            exp_old += 1;
+                        }
+                        diff::DiffLineKind::Ctx => {
+                            assert_eq!(line.old_no, Some(exp_old));
+                            assert_eq!(line.new_no, Some(exp_new));
+                            exp_old += 1;
+                            exp_new += 1;
+                        }
+                    }
                 }
             }
         }
         // Truncated render never panics on arbitrary byte budgets.
         let budget = 64 + rng.range(1024);
         let _ = parsed.render_truncated(budget);
+    }
+
+    // Structured valid hunks: verify exact header parsing, line numbering, and head_side_lines.
+    for _ in 0..100 {
+        let old_start = (1 + rng.range(50)) as u32;
+        let new_start = (1 + rng.range(50)) as u32;
+        let count = 1 + rng.range(20);
+        let mut body = String::new();
+        let mut old_len = 0u32;
+        let mut new_len = 0u32;
+        let mut expected = Vec::new();
+        let mut expected_head_lines = std::collections::BTreeSet::new();
+        for i in 0..count {
+            let kind = rng.pick(&[
+                diff::DiffLineKind::Add,
+                diff::DiffLineKind::Del,
+                diff::DiffLineKind::Ctx,
+            ]);
+            let text = format!("line_{i}");
+            match kind {
+                diff::DiffLineKind::Add => {
+                    body.push('+');
+                    let n = new_start + new_len;
+                    expected.push((kind, None, Some(n), text.clone()));
+                    expected_head_lines.insert(n);
+                    new_len += 1;
+                }
+                diff::DiffLineKind::Del => {
+                    body.push('-');
+                    let o = old_start + old_len;
+                    expected.push((kind, Some(o), None, text.clone()));
+                    old_len += 1;
+                }
+                diff::DiffLineKind::Ctx => {
+                    body.push(' ');
+                    let o = old_start + old_len;
+                    let n = new_start + new_len;
+                    expected.push((kind, Some(o), Some(n), text.clone()));
+                    expected_head_lines.insert(n);
+                    old_len += 1;
+                    new_len += 1;
+                }
+            }
+            body.push_str(&text);
+            body.push('\n');
+        }
+        let raw = format!(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -{old_start},{old_len} +{new_start},{new_len} @@\n{body}"
+        );
+        let parsed = diff::parse_unified(&raw);
+        assert_eq!(parsed.files.len(), 1);
+        assert_eq!(parsed.files[0].hunks.len(), 1);
+        let hunk = &parsed.files[0].hunks[0];
+        assert_eq!(
+            (hunk.old_start, hunk.old_len, hunk.new_start, hunk.new_len),
+            (old_start, old_len, new_start, new_len)
+        );
+        let got: Vec<_> = hunk
+            .lines
+            .iter()
+            .map(|l| (l.kind, l.old_no, l.new_no, l.text.clone()))
+            .collect();
+        assert_eq!(got, expected);
+        assert_eq!(parsed.head_side_lines("src/a.rs"), expected_head_lines);
     }
 }
 
@@ -183,15 +261,31 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
                 status: rng.pick(&states),
                 file,
                 start_line: finding.start_line,
-                end_line: None,
+                end_line: if rng.range(2) == 0 {
+                    Some(finding.start_line + rng.range(10) as u32)
+                } else {
+                    None
+                },
                 title: finding.title,
                 posted: rng.range(2) == 0,
                 defect_key: key,
                 severity: finding.severity,
                 claim: finding.claim,
-                trigger: String::new(),
-                impact: String::new(),
-                evidence: vec![],
+                trigger: if rng.range(2) == 0 {
+                    "on empty input".into()
+                } else {
+                    String::new()
+                },
+                impact: if rng.range(2) == 0 {
+                    "panic".into()
+                } else {
+                    String::new()
+                },
+                evidence: if rng.range(2) == 0 {
+                    vec!["src/a.rs:10".into()]
+                } else {
+                    vec![]
+                },
             });
         }
         let encoded = serde_json::to_string(&st).unwrap();
@@ -200,5 +294,22 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
         assert_eq!(decoded.reviewed_head, st.reviewed_head);
         assert_eq!(decoded.reviewed_base, st.reviewed_base);
         assert_eq!(decoded.findings.len(), st.findings.len());
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), encoded);
+        for (got, want) in decoded.findings.iter().zip(st.findings.iter()) {
+            assert_eq!(got.id, want.id);
+            assert_eq!(got.category, want.category);
+            assert_eq!(got.status, want.status);
+            assert_eq!(got.file, want.file);
+            assert_eq!(got.start_line, want.start_line);
+            assert_eq!(got.end_line, want.end_line);
+            assert_eq!(got.title, want.title);
+            assert_eq!(got.posted, want.posted);
+            assert_eq!(got.defect_key, want.defect_key);
+            assert_eq!(got.severity, want.severity);
+            assert_eq!(got.claim, want.claim);
+            assert_eq!(got.trigger, want.trigger);
+            assert_eq!(got.impact, want.impact);
+            assert_eq!(got.evidence, want.evidence);
+        }
     }
 }
