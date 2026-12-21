@@ -394,35 +394,75 @@ pub fn finding_body(f: &Finding) -> String {
             .collect();
         b.push_str(&format!("Evidence: {}\n", ev.join(", ")));
     }
-    if let Some(fix) = &f.validated_fix {
+    let remedy_parts = f.validated_fix.as_ref().map(|fix| {
         let fix = crate::redact::text(fix).replace("<!--", "<!\u{200b}--");
         let fence = "`".repeat(3.max(backtick_run(&fix) + 1));
-        b.push_str(&format!(
-            "\nValidator's suggested remedy — not a tested patch:\n{fence}\n{fix}\n{fence}\n"
-        ));
-    }
-    if f.validation_status == Some(ValidationStatus::Accepted)
+        let open = format!("\nValidator's suggested remedy — not a tested patch:\n{fence}\n");
+        let close = format!("\n{fence}\n");
+        (open, fix, close)
+    });
+    let suggestion_block = if f.validation_status == Some(ValidationStatus::Accepted)
         && let Some(s) = &f.suggestion
         && s.start_line == f.start_line
         && s.end_line == f.end_line.unwrap_or(f.start_line)
     {
         let fence = "`".repeat(3.max(backtick_run(&s.replacement) + 1));
-        b.push_str(&format!(
+        Some(format!(
             "\n{fence}suggestion\n{}\n{fence}\n",
             s.replacement.strip_suffix('\n').unwrap_or(&s.replacement)
-        ));
-    }
+        ))
+    } else {
+        None
+    };
     const MAX_FINDING_BODY_CHARS: usize = 60_000;
     let marker = format!("\n<!-- revera-id:{} -->", f.id());
-    if b.chars().count() + marker.chars().count() > MAX_FINDING_BODY_CHARS {
-        let note = "\n\n_[finding body truncated to fit GitHub's comment size limit]_";
-        let avail =
-            MAX_FINDING_BODY_CHARS.saturating_sub(marker.chars().count() + note.chars().count());
-        b = b.chars().take(avail).collect();
-        b.push_str(note);
+    let remedy_len = remedy_parts.as_ref().map_or(0, |(o, body, c)| {
+        o.chars().count() + body.chars().count() + c.chars().count()
+    });
+    let suggestion_len = suggestion_block.as_ref().map_or(0, |s| s.chars().count());
+    let base_len = b.chars().count();
+    let marker_len = marker.chars().count();
+    if base_len + remedy_len + suggestion_len + marker_len <= MAX_FINDING_BODY_CHARS {
+        if let Some((open, body, close)) = remedy_parts {
+            b.push_str(&open);
+            b.push_str(&body);
+            b.push_str(&close);
+        }
+        if let Some(sug) = suggestion_block {
+            b.push_str(&sug);
+        }
+        b.push_str(&marker);
+        return b;
     }
-    b.push_str(&marker);
-    b
+
+    // Truncate without ever cutting through a fenced block or splitting a
+    // verified suggestion replacement in half.
+    let note = "\n\n_[finding body truncated to fit GitHub's comment size limit]_";
+    let budget = MAX_FINDING_BODY_CHARS.saturating_sub(marker_len + note.chars().count());
+    // Keep the verified suggestion whole only when room remains for the finding summary.
+    let kept_suggestion = suggestion_block.filter(|s| s.chars().count() + 200 <= budget);
+    let rem = budget.saturating_sub(kept_suggestion.as_ref().map_or(0, |s| s.chars().count()));
+    let mut out = if base_len <= rem {
+        let mut out = b;
+        if let Some((open, body, close)) = remedy_parts {
+            let room = rem.saturating_sub(base_len);
+            let overhead = open.chars().count() + close.chars().count();
+            if room > overhead + 32 {
+                out.push_str(&open);
+                out.extend(body.chars().take(room - overhead));
+                out.push_str(&close);
+            }
+        }
+        out
+    } else {
+        b.chars().take(rem).collect()
+    };
+    if let Some(sug) = kept_suggestion {
+        out.push_str(&sug);
+    }
+    out.push_str(note);
+    out.push_str(&marker);
+    out
 }
 
 /// Inputs for the human-facing summary.

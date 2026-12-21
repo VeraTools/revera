@@ -63,6 +63,8 @@ pub struct GhComment {
     pub author_is_bot: bool,
     /// Commit SHA for inline review comments when reported by GitHub.
     pub commit_id: Option<String>,
+    /// Original commit SHA where an inline review comment was first created.
+    pub original_commit_id: Option<String>,
 }
 
 /// Comment payload for `create_review`: a RIGHT-side inline comment.
@@ -119,6 +121,7 @@ fn parse_comment(c: &Value, what: &str) -> Result<GhComment> {
         author: c["user"]["login"].as_str().map(str::to_string),
         author_is_bot: c["user"]["type"].as_str() == Some("Bot"),
         commit_id: c["commit_id"].as_str().map(str::to_string),
+        original_commit_id: c["original_commit_id"].as_str().map(str::to_string),
     })
 }
 
@@ -137,7 +140,7 @@ fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
         }
         if let Some(dt) = crate::timeutil::parse_rfc2822(raw) {
             let now = crate::timeutil::now_unix();
-            let diff = (dt.unix_timestamp() - now).max(0) as u64;
+            let diff = dt.unix_timestamp().saturating_sub(now).max(0) as u64;
             return Some(Duration::from_secs(diff));
         }
     }
@@ -154,7 +157,7 @@ fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
             .and_then(|v| v.trim().parse::<i64>().ok())
     {
         let now = crate::timeutil::now_unix();
-        return Some(Duration::from_secs((reset - now).max(1) as u64));
+        return Some(Duration::from_secs(reset.saturating_sub(now).max(1) as u64));
     }
     None
 }
@@ -235,12 +238,16 @@ impl GitHubApi {
         let status = resp.status().as_u16();
         let wait = retry_after(&resp);
         let next = next_link(resp.headers());
-        let text = read_body_bounded(resp).await?;
-        if status >= 400 {
+        if !(200..300).contains(&status) {
+            let text = match read_body_bounded(resp).await {
+                Ok(t) => t,
+                Err(err) => format!("<error body unreadable: {err}>"),
+            };
             let transient_403 = status == 403 && wait.is_some();
             let err = GitHubHttpError { status, body: text };
             return Err(err.into_anyhow_with_wait(wait, transient_403));
         }
+        let text = read_body_bounded(resp).await?;
         let v = serde_json::from_str(&text)
             .with_context(|| format!("malformed GitHub response (HTTP {status}): not JSON"))?;
         Ok((v, wait, next))
@@ -470,18 +477,22 @@ impl GitHubApi {
                 out.push(parse_comment(c, what)?);
             }
             if let Some(next) = link_next {
-                // Only follow Link pagination within the configured API origin.
-                let same_origin = url::Url::parse(&next).ok().is_some_and(|u| {
+                // Resolve relative Link references against the current request URL,
+                // then enforce that pagination stays within the configured API origin.
+                let resolved = url::Url::parse(&next_url)
+                    .ok()
+                    .and_then(|cur| cur.join(&next).ok());
+                let same_origin = resolved.as_ref().is_some_and(|u| {
                     base_origin.as_ref().is_some_and(|(s, h, p)| {
                         u.scheme() == s
                             && u.host_str().map(str::to_string) == *h
                             && u.port_or_known_default() == *p
                     })
                 });
-                if !same_origin {
+                let Some(resolved) = resolved.filter(|_| same_origin) else {
                     bail!("GitHub {what} pagination link points outside configured API origin");
-                }
-                next_url = next;
+                };
+                next_url = resolved.into();
                 continue;
             }
             if arr.len() < 100 {

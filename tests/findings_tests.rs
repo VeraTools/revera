@@ -245,3 +245,28 @@ fn public_text_neutralizes_cr_code_span_breakout_and_quoted_fences() {
     assert!(out.contains("&lt;a "), "{out:?}");
     assert!(out.contains("> \\```sh"), "{out:?}");
 }
+
+#[test]
+fn finding_body_truncation_preserves_fence_balance_and_intact_suggestion() {
+    let mut f = finding("src/x.rs", "huge", 12, Severity::High);
+    f.validation_status = Some(ValidationStatus::Accepted);
+    f.validated_fix = Some("let x = 1;\n".repeat(7_000));
+    f.suggestion = Some(revera::findings::Suggestion {
+        start_line: 12,
+        end_line: 12,
+        original: "let x = 1;".into(),
+        replacement: "let x = safe_call();".into(),
+    });
+    let body = revera::report::finding_body(&f);
+    assert!(
+        body.chars().count() <= 60_000,
+        "len={}",
+        body.chars().count()
+    );
+    let marker = format!("\n<!-- revera-id:{} -->", f.id());
+    assert!(body.ends_with(&marker));
+    // Every opening fence has a matching closing fence so the notice and marker stay outside code.
+    let fence_lines = body.lines().filter(|l| l.starts_with("```")).count();
+    assert_eq!(fence_lines % 2, 0, "unbalanced fences in:\n{body}");
+    assert!(body.contains("```suggestion\nlet x = safe_call();\n```"));
+}

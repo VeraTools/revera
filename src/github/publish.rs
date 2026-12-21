@@ -21,8 +21,9 @@ pub fn encode_state(s: &ReviewState) -> String {
 }
 
 /// Extract the state blob from a managed summary comment body.
+/// Uses the trailing state marker so earlier text cannot spoof it.
 pub fn decode_state(body: &str) -> Option<ReviewState> {
-    let start = body.find(STATE_PREFIX)? + STATE_PREFIX.len();
+    let start = body.rfind(STATE_PREFIX)? + STATE_PREFIX.len();
     let end = body[start..].find(STATE_SUFFIX)? + start;
     let b64 = body[start..end].trim();
     let bytes = base64::engine::general_purpose::STANDARD.decode(b64).ok()?;
@@ -203,8 +204,9 @@ pub async fn publish(
                 .iter()
                 .any(|f| f.id == id && f.reopened && !f.posted);
             // A reopened finding is only considered already-posted if a review
-            // comment already exists on this exact head commit.
-            if is_reopened && c.commit_id.as_deref() != Some(report.head.as_str()) {
+            // comment was originally created on this exact head commit.
+            let posted_commit = c.original_commit_id.as_deref().or(c.commit_id.as_deref());
+            if is_reopened && posted_commit != Some(report.head.as_str()) {
                 return None;
             }
             Some(id)
@@ -214,7 +216,7 @@ pub async fn publish(
         state.mark_posted(&already);
     }
     let mut posted_ids: Vec<String> = Vec::new();
-    let mut inline_rejected_bodies: Vec<String> = Vec::new();
+    let mut inline_rejected_bodies: Vec<(Option<String>, String)> = Vec::new();
     let comments: Vec<ReviewComment> = report
         .plan
         .inline
@@ -271,15 +273,17 @@ pub async fn publish(
                         .into(),
                 );
                 for c in &comments {
-                    let loc = match c.end_line {
+                    let id = revera_id(&c.body);
+                    let loc = crate::report::public_code_span(&match c.end_line {
                         Some(end) if end > c.line => format!("{}:{}-{}", c.path, c.line, end),
                         _ => format!("{}:{}", c.path, c.line),
-                    };
+                    });
                     let detail = c
                         .body
                         .rsplit_once("\n<!-- revera-id:")
-                        .map_or(c.body.as_str(), |(head, _)| head);
-                    inline_rejected_bodies.push(format!("#### `{loc}`\n\n{detail}\n"));
+                        .map_or(c.body.as_str(), |(head, _)| head)
+                        .replace("<!--", "<!\u{200b}--");
+                    inline_rejected_bodies.push((id, format!("#### {loc}\n\n{detail}\n")));
                 }
                 review_outcome = "ok:inline-rejected";
             }
@@ -320,43 +324,56 @@ pub async fn publish(
         crate::report::refresh_timing_line(&report.plan.summary_markdown, &report.timing);
 
     // (3) upsert the managed summary comment within GitHub's 65,536-char limit
-    let mut staged = state.clone();
-    staged.mark_posted(&surfaced_ids(report));
-    let mut summary_part = report.plan.summary_markdown.clone();
-    if !inline_rejected_bodies.is_empty() {
-        summary_part.push_str("\n### Findings (inline placement rejected — full details)\n\n");
-        for block in &inline_rejected_bodies {
-            summary_part.push_str(block);
-            summary_part.push('\n');
+    let rejected_id_set: std::collections::HashSet<String> = inline_rejected_bodies
+        .iter()
+        .filter_map(|(id, _)| id.clone())
+        .collect();
+    let non_rejected_surfaced: Vec<String> = surfaced_ids(report)
+        .into_iter()
+        .filter(|id| !rejected_id_set.contains(id))
+        .collect();
+    let mut base_staged = state.clone();
+    base_staged.mark_posted(&non_rejected_surfaced);
+    let summary_part = report.plan.summary_markdown.clone();
+    let build_summary = |summary_id: Option<u64>, fix_block: Option<&str>| {
+        let mut candidate_rejected = inline_rejected_bodies.clone();
+        loop {
+            let mut staged = base_staged.clone();
+            staged.summary_comment_id = summary_id;
+            let candidate_ids: Vec<String> = candidate_rejected
+                .iter()
+                .filter_map(|(id, _)| id.clone())
+                .collect();
+            staged.mark_posted(&candidate_ids);
+            let open_part = open_section(&staged);
+            let (body, included_count) = fit_summary_with_rejected(
+                summary_marker,
+                &summary_part,
+                &candidate_rejected,
+                &open_part,
+                fix_block,
+                &staged.public_projection(publish_uncertain),
+            );
+            if included_count == candidate_rejected.len() {
+                return (staged, body);
+            }
+            candidate_rejected.truncate(included_count);
         }
-    }
-    let open_part = open_section(&staged);
+    };
     let comments = api.list_issue_comments(owner, repo, ev.number).await?;
     let managed_comment = find_managed(&comments, summary_marker, state.summary_comment_id, &me);
     let fix_block = managed_comment.and_then(|c| fix_status_block(&c.body));
     let managed = managed_comment.map(|c| c.id);
     // the state blob records which comment is ours so the next run can
     // find it even if someone copies the marker
-    let comment = match managed {
+    let (staged, comment) = match managed {
         Some(id) => {
-            staged.summary_comment_id = Some(id);
-            let body = fit_summary_comment(
-                summary_marker,
-                &summary_part,
-                &open_part,
-                fix_block,
-                &staged.public_projection(publish_uncertain),
-            );
-            api.update_issue_comment(owner, repo, id, &body).await?
+            let (staged, body) = build_summary(Some(id), fix_block);
+            let updated = api.update_issue_comment(owner, repo, id, &body).await?;
+            (staged, updated)
         }
         None => {
-            let body = fit_summary_comment(
-                summary_marker,
-                &summary_part,
-                &open_part,
-                fix_block,
-                &staged.public_projection(publish_uncertain),
-            );
+            let (_, body) = build_summary(None, fix_block);
             let (created, adopted) = match api
                 .create_issue_comment(owner, repo, ev.number, &body)
                 .await
@@ -373,27 +390,18 @@ pub async fn publish(
                 }
                 Err(err) => return Err(err),
             };
-            {
-                staged.summary_comment_id = Some(created.id);
-                let b2 = fit_summary_comment(
-                    summary_marker,
-                    &summary_part,
-                    &open_part,
-                    fix_status_block(&created.body),
-                    &staged.public_projection(publish_uncertain),
-                );
-                let patch_res = api.update_issue_comment(owner, repo, created.id, &b2).await;
-                if let Err(e) = patch_res {
-                    if adopted && created.body != body {
-                        return Err(e);
-                    }
-                    tracing::warn!(
-                        "could not record summary comment id: {}",
-                        crate::redact::diagnostic(&format!("{e:#}"))
-                    );
+            let (staged, b2) = build_summary(Some(created.id), fix_status_block(&created.body));
+            let patch_res = api.update_issue_comment(owner, repo, created.id, &b2).await;
+            if let Err(e) = patch_res {
+                if adopted && created.body != body {
+                    return Err(e);
                 }
+                tracing::warn!(
+                    "could not record summary comment id: {}",
+                    crate::redact::diagnostic(&format!("{e:#}"))
+                );
             }
-            created
+            (staged, created)
         }
     };
     pubn.summary_comment_id = Some(comment.id);
@@ -417,7 +425,8 @@ const MAX_SUMMARY_COMMENT_CHARS: usize = 65_000;
 
 /// Assemble the managed summary comment within GitHub's 65,536-character cap.
 /// Progressively compacts secondary state prose/evidence and visible sections
-/// while keeping every open finding's identity and the intact state blob.
+/// while preserving open findings, resolved-finding tombstones, and an intact
+/// state blob.
 pub fn fit_summary_comment(
     marker: &str,
     summary: &str,
@@ -425,29 +434,115 @@ pub fn fit_summary_comment(
     fix_block: Option<&str>,
     state: &ReviewState,
 ) -> String {
-    let assemble = |sum: &str, op: &str, st: &ReviewState| {
-        let mut out = format!("{marker}\n{sum}{op}");
-        if let Some(block) = fix_block {
-            out.push('\n');
-            out.push_str(block);
-            out.push('\n');
+    fit_summary_with_rejected(marker, summary, &[], open, fix_block, state).0
+}
+
+fn format_suffix(fix_block: Option<&str>, state: &ReviewState) -> String {
+    let mut suffix = String::new();
+    if let Some(block) = fix_block {
+        suffix.push('\n');
+        suffix.push_str(block);
+        suffix.push('\n');
+    }
+    suffix.push('\n');
+    suffix.push_str(&encode_state(state));
+    suffix
+}
+
+/// Compact `state` (and, if necessary, drop `fix_block` or oldest entries) until
+/// `prefix_chars + suffix_chars <= MAX_SUMMARY_COMMENT_CHARS`.
+fn fit_suffix(prefix_chars: usize, fix_block: Option<&str>, compact: &mut ReviewState) -> String {
+    let mut suffix = format_suffix(fix_block, compact);
+    if prefix_chars + suffix.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+        return suffix;
+    }
+    // Strip non-identity metadata on closed tombstones first so reopen tracking stays intact.
+    for f in &mut compact.findings {
+        if f.status != FindingState::Open {
+            f.title.clear();
+            f.category.clear();
+            f.defect_key.clear();
         }
-        out.push('\n');
-        out.push_str(&encode_state(st));
-        out
+    }
+    suffix = format_suffix(fix_block, compact);
+    if prefix_chars + suffix.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+        return suffix;
+    }
+    // Strip verbose fields on open findings while keeping id/status/location/posted.
+    for f in &mut compact.findings {
+        f.title.clear();
+        f.category.clear();
+        f.defect_key.clear();
+    }
+    suffix = format_suffix(fix_block, compact);
+    if prefix_chars + suffix.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+        return suffix;
+    }
+    // Drop fix_block if it alone pushes the suffix over GitHub's cap.
+    if fix_block.is_some() {
+        suffix = format_suffix(None, compact);
+        if prefix_chars + suffix.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+            return suffix;
+        }
+    }
+    // Drop oldest non-open tombstones one by one only when state alone exceeds the cap.
+    while prefix_chars + suffix.chars().count() > MAX_SUMMARY_COMMENT_CHARS {
+        if let Some(idx) = compact
+            .findings
+            .iter()
+            .position(|f| f.status != FindingState::Open)
+        {
+            compact.findings.remove(idx);
+            suffix = format_suffix(None, compact);
+        } else {
+            break;
+        }
+    }
+    // Last resort: drop oldest open findings until the encoded state fits.
+    while prefix_chars + suffix.chars().count() > MAX_SUMMARY_COMMENT_CHARS
+        && !compact.findings.is_empty()
+    {
+        compact.findings.remove(0);
+        suffix = format_suffix(None, compact);
+    }
+    suffix
+}
+
+fn fit_summary_with_rejected(
+    marker: &str,
+    summary: &str,
+    rejected: &[(Option<String>, String)],
+    open: &str,
+    fix_block: Option<&str>,
+    state: &ReviewState,
+) -> (String, usize) {
+    const REJECTED_HEADER: &str = "\n### Findings (inline placement rejected — full details)\n\n";
+    let rejected_full = if rejected.is_empty() {
+        String::new()
+    } else {
+        let mut s = String::from(REJECTED_HEADER);
+        for (_, block) in rejected {
+            s.push_str(block);
+            s.push('\n');
+        }
+        s
     };
-    let full = assemble(summary, open, state);
+    let assemble = |sum: &str, rej: &str, op: &str, st: &ReviewState| {
+        let suffix = format_suffix(fix_block, st);
+        format!("{marker}\n{sum}{rej}{op}{suffix}")
+    };
+    let full = assemble(summary, &rejected_full, open, state);
     if full.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
-        return full;
+        return (full, rejected.len());
     }
     let mut compact = state.clone();
     // Step 1: drop non-essential evidence notes from state findings.
     for f in &mut compact.findings {
         f.evidence.clear();
     }
-    let attempt = assemble(summary, open, &compact);
+    let attempt = assemble(summary, &rejected_full, open, &compact);
     if attempt.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
-        return attempt;
+        return (attempt, rejected.len());
     }
     // Step 2: clip verbose prose fields in state findings while preserving IDs/locations.
     for f in &mut compact.findings {
@@ -456,34 +551,77 @@ pub fn fit_summary_comment(
         f.impact.clear();
         f.title = crate::text::excerpt_bytes(&f.title, 120);
     }
-    let attempt = assemble(summary, open, &compact);
+    let attempt = assemble(summary, &rejected_full, open, &compact);
     if attempt.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
-        return attempt;
+        return (attempt, rejected.len());
     }
-    // Step 3: drop non-open entries if state still crowds the comment, then trim visible text.
-    compact.findings.retain(|f| f.status == FindingState::Open);
+    // Step 3: clear remaining claim prose while preserving open entries and
+    // posted-resolved tombstones, then fit suffix and budget visible text.
     for f in &mut compact.findings {
         f.claim.clear();
     }
-    let state_blob = encode_state(&compact);
-    let mut suffix = String::new();
-    if let Some(block) = fix_block {
-        suffix.push('\n');
-        suffix.push_str(block);
-        suffix.push('\n');
+    let attempt = assemble(summary, &rejected_full, open, &compact);
+    if attempt.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+        return (attempt, rejected.len());
     }
-    suffix.push('\n');
-    suffix.push_str(&state_blob);
+
     let prefix = format!("{marker}\n");
+    let prefix_chars = prefix.chars().count();
+    let suffix = fit_suffix(prefix_chars, fix_block, &mut compact);
+    let visible_budget =
+        MAX_SUMMARY_COMMENT_CHARS.saturating_sub(prefix_chars + suffix.chars().count());
     let note = "\n\n_[summary truncated to fit GitHub's comment size limit]_\n";
-    let avail = MAX_SUMMARY_COMMENT_CHARS
-        .saturating_sub(prefix.chars().count() + suffix.chars().count() + note.chars().count());
-    let mut visible = format!("{summary}{open}");
-    if visible.chars().count() > avail {
-        visible = visible.chars().take(avail).collect();
+    let note_chars = note.chars().count();
+
+    if rejected.is_empty() {
+        let mut visible = format!("{summary}{open}");
+        if visible.chars().count() > visible_budget {
+            if visible_budget >= note_chars {
+                visible = visible.chars().take(visible_budget - note_chars).collect();
+                visible.push_str(note);
+            } else {
+                visible = visible.chars().take(visible_budget).collect();
+            }
+        }
+        return (format!("{prefix}{visible}{suffix}"), 0);
+    }
+
+    // Reserve space for rejected-inline detail blocks before ordinary summary prose
+    // and the open-findings index so 422 fallback details are not silently clipped.
+    let usable = if visible_budget >= note_chars {
+        visible_budget - note_chars
+    } else {
+        visible_budget
+    };
+    let append_note = visible_budget >= note_chars;
+    let header_chars = REJECTED_HEADER.chars().count();
+    let mut kept_rejected = String::new();
+    let mut included = 0usize;
+    let mut rejected_chars = 0usize;
+    // Keep up to a short summary lead when room allows, prioritizing rejected blocks.
+    let lead_reserve = summary.chars().count().min(200).min(usable / 4);
+    let rej_cap = usable.saturating_sub(lead_reserve);
+    for (_, block) in rejected {
+        let add_chars = (if included == 0 { header_chars } else { 0 }) + block.chars().count() + 1;
+        if rejected_chars + add_chars <= rej_cap {
+            if included == 0 {
+                kept_rejected.push_str(REJECTED_HEADER);
+            }
+            kept_rejected.push_str(block);
+            kept_rejected.push('\n');
+            rejected_chars += add_chars;
+            included += 1;
+        } else {
+            break;
+        }
+    }
+    let summary_cap = usable.saturating_sub(rejected_chars);
+    let summary_trimmed: String = summary.chars().take(summary_cap).collect();
+    let mut visible = format!("{summary_trimmed}{kept_rejected}");
+    if append_note {
         visible.push_str(note);
     }
-    format!("{prefix}{visible}{suffix}")
+    (format!("{prefix}{visible}{suffix}"), included)
 }
 
 /// After an ambiguous review POST: true when every comment we tried to post
