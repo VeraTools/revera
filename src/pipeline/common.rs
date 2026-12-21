@@ -622,10 +622,11 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     // validation-disabled runs are evaluation-only: no validator sessions,
     // and no prior finding may be re-accepted into this run's output
     let intent = super::validate::pr_intent(req.title.as_deref(), &req.body);
-    let mut rechecks = if cfg.review.validate {
-        recheck_candidates(&state)
+    let (prior_recheck_ids, mut rechecks) = if cfg.review.validate {
+        let ids: Vec<String> = state.open_findings().iter().map(|f| f.id.clone()).collect();
+        (ids, recheck_candidates(&state))
     } else {
-        vec![]
+        (vec![], vec![])
     };
     let mut resolved_titles = vec![];
     if !rechecks.is_empty() {
@@ -650,13 +651,13 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         if let Some(r) = clean {
             partial_reasons.push(r.replace("validations", "rechecks"));
         }
-        for rc in &rechecks {
+        for (prior_id, rc) in prior_recheck_ids.iter().zip(&rechecks) {
             if let Some(vs) = rc.validation_status {
                 let st = recheck_transition(vs);
                 if st == FindingState::Resolved {
                     resolved_titles.push(rc.title.clone());
                 }
-                state.mark(&rc.id(), st);
+                state.mark(prior_id, st);
             }
         }
     }

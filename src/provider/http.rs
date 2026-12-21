@@ -23,6 +23,7 @@ pub fn route_headers(route: &ModelRoute) -> Vec<(String, String)> {
         .iter()
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
+    headers.sort_by(|a, b| a.0.cmp(&b.0));
     if let Some(name) = &route.session_header {
         headers.push((name.clone(), run_session_id().to_string()));
     }
@@ -317,10 +318,45 @@ impl HttpTransport {
             let effective = adapter.effective_reasoning(&attempt);
             let mut body = spec.body.clone();
             crate::redact::json(&mut body);
-            let mut req = self.http.post(&spec.url).json(&body);
+            let mut headers = reqwest::header::HeaderMap::new();
+            let mut header_err = None;
             for (k, v) in &spec.headers {
-                req = req.header(k.as_str(), v.as_str());
+                let name = match reqwest::header::HeaderName::from_bytes(k.as_bytes()) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        header_err = Some(ProviderError::Other(format!(
+                            "invalid header name {k:?}: {e}"
+                        )));
+                        break;
+                    }
+                };
+                let value = match reqwest::header::HeaderValue::from_str(v.trim()) {
+                    Ok(val) => val,
+                    Err(e) => {
+                        header_err = Some(ProviderError::Other(format!(
+                            "invalid header value for {k:?}: {e}"
+                        )));
+                        break;
+                    }
+                };
+                headers.insert(name, value);
             }
+            if let Some(e) = header_err {
+                self.ledger.release();
+                let e = diagnostic_error(e);
+                self.record(
+                    &tel,
+                    &effective,
+                    LedgerEntry {
+                        latency_ms: start.elapsed().as_millis() as u64,
+                        retries: retries_used,
+                        error: Some(e.to_string()),
+                        ..Default::default()
+                    },
+                );
+                return Err(e);
+            }
+            let req = self.http.post(&spec.url).json(&body).headers(headers);
             // A proxy that sends headers early (keepalive) leaves the wait in
             // the body read: a 2xx or 400 body that never arrives is a
             // transport error (400 relies on the body to classify upstream or

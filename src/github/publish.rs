@@ -10,7 +10,7 @@ const STATE_SUFFIX: &str = " -->";
 
 /// `<!-- revera-state:<base64(json)> -->`
 pub fn encode_state(s: &ReviewState) -> String {
-    let json = serde_json::to_string(s).unwrap_or_default();
+    let json = serde_json::to_string(&s.redacted()).unwrap_or_default();
     let json = crate::redact::text(&json);
     format!(
         "{}{}{}",

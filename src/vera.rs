@@ -62,13 +62,43 @@ async fn drain_stderr(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<Stder
     }
 }
 
-/// Ambient variables Vera reads that Revera always controls itself; they
-/// are removed from the child environment before Revera's own are set.
-/// Platform, proxy and certificate settings pass through untouched.
-fn is_vera_controlled(key: &str) -> bool {
-    key.starts_with("VERA_")
-        || key.starts_with("EMBEDDING_MODEL_")
-        || key.starts_with("RERANKER_MODEL_")
+/// Ambient platform/proxy/certificate variables safe to inherit into `vera`.
+/// Credentials (`GITHUB_TOKEN`, `GIT_CONFIG_*`, LLM/dashboard keys, etc.) are
+/// never inherited.
+fn is_safe_ambient_env(key: &str) -> bool {
+    matches!(
+        key,
+        "PATH"
+            | "HOME"
+            | "USER"
+            | "TMPDIR"
+            | "TMP"
+            | "TEMP"
+            | "LANG"
+            | "TZ"
+            | "CURL_CA_BUNDLE"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "http_proxy"
+            | "https_proxy"
+            | "all_proxy"
+            | "no_proxy"
+            | "RUST_LOG"
+            | "RUST_BACKTRACE"
+            | "SYSTEMROOT"
+    ) || key.starts_with("LC_")
+        || key.starts_with("SSL_")
+        || key.starts_with("XDG_")
+}
+
+fn key_allowed_for_verb(key: &str, verb: Option<&str>) -> bool {
+    match key {
+        "EMBEDDING_MODEL_API_KEY" => matches!(verb, Some("index" | "update" | "search")),
+        "RERANKER_MODEL_API_KEY" => matches!(verb, Some("search")),
+        _ => true,
+    }
 }
 
 /// Reranker state as observed by Revera.
@@ -299,17 +329,21 @@ impl VeraClient {
         })
     }
 
-    /// A Vera command with a sanitized environment: ambient Vera/embedding/
-    /// reranker overrides removed, Revera's own values set.
-    fn command(&self) -> Command {
+    /// A Vera command with a sanitized environment: only safe platform/proxy
+    /// variables pass through, and Revera's own values are scoped to subcommands
+    /// that require them.
+    fn command(&self, verb: Option<&str>) -> Command {
         let mut cmd = Command::new(&self.exe);
-        for (k, _) in std::env::vars_os() {
-            if k.to_str().is_some_and(is_vera_controlled) {
-                cmd.env_remove(&k);
+        cmd.env_clear();
+        for (k, v) in std::env::vars_os() {
+            if k.to_str().is_some_and(is_safe_ambient_env) {
+                cmd.env(&k, &v);
             }
         }
         for (k, v) in &self.env {
-            cmd.env(k, v);
+            if key_allowed_for_verb(k, verb) {
+                cmd.env(k, v);
+            }
         }
         cmd.current_dir(&self.repo_root)
             .stdin(Stdio::null())
@@ -383,7 +417,7 @@ impl VeraClient {
         let Some(limit) = self.time_left(cap) else {
             bail!("{label}: run time budget exhausted");
         };
-        let mut cmd = self.command();
+        let mut cmd = self.command(args.first().copied());
         // Older binaries silently ignore unknown VERA_BACKEND values. Require
         // the CLI flag too so they cannot build a Potion index labeled Blink.
         match args {

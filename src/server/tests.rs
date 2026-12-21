@@ -1546,10 +1546,46 @@ async fn csrf_secrets_and_config_validation() {
         dashboard.secrets.remove("REVERA_TEST_SEARCH_ON");
         assert!(status.iter().any(|secret| secret["name"] == "EXA_API_KEY"));
     }
-    // Use an existing non-blank variable to cover both sources without mutating
-    // the process environment while other tests are running.
-    assert!(crate::config::env_is_set("PATH"));
-    let override_endpoint = format!("{url}/api/secrets/PATH");
+    // Dangerous process environment variables must be rejected as dashboard secrets,
+    // while legacy reserved entries already present in state are ignored at runtime
+    // and can still be deleted via the API.
+    let blocked_path = client
+        .put(format!("{url}/api/secrets/PATH"))
+        .header("Cookie", &cookie)
+        .header("X-Revera-CSRF", &csrf)
+        .json(&json!({"value": "dashboard-override-test-credential"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(blocked_path.status(), 422);
+    {
+        let mut dashboard = server.dashboard.lock().await;
+        dashboard
+            .secrets
+            .insert("PATH".into(), "/attacker/bin".into());
+        assert_ne!(dashboard.env("PATH").as_deref(), Some("/attacker/bin"));
+        let child_env = runner::child_env_with_secrets(
+            "GITHUB_TOKEN",
+            "tok",
+            &server.settings.data_dir,
+            "o/r",
+            &dashboard.secrets,
+        );
+        assert!(!child_env.iter().any(|(k, _)| k == "PATH"));
+    }
+    let deleted_legacy = client
+        .delete(format!("{url}/api/secrets/PATH"))
+        .header("Cookie", &cookie)
+        .header("X-Revera-CSRF", &csrf)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(deleted_legacy.status(), 200);
+    assert!(!server.dashboard.lock().await.secrets.contains_key("PATH"));
+    // Use an existing non-blank non-reserved variable to cover both sources without
+    // mutating the process environment while other tests are running.
+    assert!(crate::config::env_is_set("CARGO_PKG_NAME"));
+    let override_endpoint = format!("{url}/api/secrets/CARGO_PKG_NAME");
     let override_status: Value = client
         .put(&override_endpoint)
         .header("Cookie", &cookie)
@@ -1565,7 +1601,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(
         override_status,
-        json!({"name": "PATH", "source": "dashboard", "environment": true})
+        json!({"name": "CARGO_PKG_NAME", "source": "dashboard", "environment": true})
     );
     assert!(
         server
@@ -1589,7 +1625,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(
         removed,
-        json!({"name": "PATH", "source": "environment", "environment": true})
+        json!({"name": "CARGO_PKG_NAME", "source": "environment", "environment": true})
     );
     for name in [
         "BAD-NAME",
@@ -1597,6 +1633,10 @@ async fn csrf_secrets_and_config_validation() {
         "GITHUB_TOKEN",
         "ACTIONS_RUNTIME_TOKEN",
         "CUSTOM_TOKEN",
+        "LD_PRELOAD",
+        "GIT_SSH_COMMAND",
+        "HTTPS_PROXY",
+        "SSH_AUTH_SOCK",
     ] {
         let response = client
             .put(format!("{url}/api/secrets/{name}"))

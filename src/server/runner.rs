@@ -77,6 +77,7 @@ pub fn child_env_with_secrets(
 ) -> Vec<(String, String)> {
     let mut env: Vec<_> = secrets
         .iter()
+        .filter(|(k, _)| dashboard::secret_name(k, token_env).is_ok())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     env.extend(child_env(token_env, token, data, repo));
@@ -729,22 +730,10 @@ async fn execute(
     let (config_path, cfg) = config(server, &ws, &base, &env).await?;
     cfg.check_trust(true)?;
     // Register model credentials for the server-side log redactor, only after trust.
-    let routes = [&cfg.models.investigator, cfg.effective_validator()]
-        .into_iter()
-        .chain(cfg.models.lead.iter())
-        .chain(cfg.models.workers.iter().flatten())
-        .chain(cfg.models.scouts.iter().flatten().map(|scout| &scout.route));
-    for route in routes {
-        if let Some(name) = &route.api_key_env {
-            let _ = crate::redact::secret_env(name);
-        }
+    for name in cfg.credential_env_names() {
+        let _ = crate::redact::secret_env(&name);
     }
-    if let Some(e) = &cfg.vera.embedding {
-        let _ = crate::redact::secret_env(&e.api_key_env);
-    }
-    if let Some(e) = &cfg.vera.reranker {
-        let _ = crate::redact::secret_env(&e.api_key_env);
-    }
+    cfg.register_extra_header_secrets();
     let mut command = server.runner.command();
     let secrets = server.dashboard.lock().await.secrets.clone();
     command.current_dir(&ws).envs(child_env_with_secrets(

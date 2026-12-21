@@ -596,6 +596,9 @@ pub struct Config {
     pub playbook: crate::playbook::Playbook,
     #[serde(skip)]
     builtin_deep: bool,
+    /// Custom header values sourced from `${VAR}` interpolation during config parse.
+    #[serde(skip)]
+    interpolated_extra_header_values: Vec<String>,
     #[serde(default)]
     pub review: ReviewConfig,
     #[serde(default)]
@@ -877,12 +880,14 @@ impl VeraConfig {
 /// need no GPU and no API key).
 pub const LOCAL_VERA_BACKEND: &str = "potion-code";
 
-/// URL identity that retains routing and query names but never query values.
+/// URL identity that retains routing and query names but never userinfo or query values.
 pub fn identity_url(input: &str) -> String {
     let Ok(mut url) = url::Url::parse(input) else {
         let base = input.split(['?', '#']).next().unwrap_or(input);
         return base.trim_end_matches('/').to_string();
     };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
     let mut names: Vec<String> = url
         .query_pairs()
         .map(|(name, _)| name.into_owned())
@@ -921,47 +926,139 @@ pub fn expand_env(s: &str) -> Result<String> {
 }
 
 pub fn expand_env_with(s: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<String> {
-    let re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap();
-    let mut missing: Option<String> = None;
+    expand_env_checked(s, env, None)
+}
+
+fn expand_env_checked(
+    s: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    github_env: Option<&str>,
+) -> Result<String> {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    let re = RE.get_or_init(|| regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}").unwrap());
+    let mut error: Option<String> = None;
     let out = re
         .replace_all(s, |c: &regex::Captures| {
-            let name = c[1].to_string();
-            match env(&name) {
-                Some(v) => v,
+            let name = &c[1];
+            if let Some(gh) = github_env
+                && (name == gh || matches!(name, "GITHUB_TOKEN" | "ACTIONS_RUNTIME_TOKEN"))
+            {
+                if error.is_none() {
+                    error = Some(format!(
+                        "environment variable ${name} is reserved for GitHub and cannot be expanded in config"
+                    ));
+                }
+                return String::new();
+            }
+            match env(name) {
+                Some(v) if !v.is_empty() => v,
+                Some(_) => {
+                    if error.is_none() {
+                        error = Some(format!(
+                            "environment variable ${name} referenced by config is empty"
+                        ));
+                    }
+                    String::new()
+                }
                 None => {
-                    missing = Some(name.clone());
+                    if error.is_none() {
+                        error = Some(format!(
+                            "environment variable ${name} referenced by config is not set"
+                        ));
+                    }
                     String::new()
                 }
             }
         })
         .into_owned();
-    if let Some(v) = missing {
-        bail!(
-            "environment variable ${} referenced by config is not set",
-            v
-        );
+    if let Some(msg) = error {
+        bail!("{msg}");
     }
     Ok(out)
 }
 
-fn expand_route(r: &mut ModelRoute, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+fn expand_json_strings(
+    value: &mut serde_json::Value,
+    env: &dyn Fn(&str) -> Option<String>,
+    github_env: &str,
+    in_extra_headers: bool,
+    is_root: bool,
+    interpolated_headers: &mut Vec<String>,
+) -> Result<()> {
+    match value {
+        serde_json::Value::String(s) => {
+            if s.contains("${") {
+                *s = expand_env_checked(s, env, Some(github_env))?;
+                if in_extra_headers {
+                    interpolated_headers.push(s.clone());
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                expand_json_strings(item, env, github_env, false, false, interpolated_headers)?;
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if is_root
+                    && k == "github"
+                    && let serde_json::Value::Object(gh) = v
+                {
+                    for (gk, gv) in gh.iter_mut() {
+                        // `github.token_env` is resolved up front before other fields.
+                        if gk == "token_env" {
+                            continue;
+                        }
+                        expand_json_strings(
+                            gv,
+                            env,
+                            github_env,
+                            false,
+                            false,
+                            interpolated_headers,
+                        )?;
+                    }
+                    continue;
+                }
+                let child_extra_headers =
+                    in_extra_headers || (k == "extra_headers" && v.is_object());
+                expand_json_strings(
+                    v,
+                    env,
+                    github_env,
+                    child_extra_headers,
+                    false,
+                    interpolated_headers,
+                )?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// True when a custom HTTP header name typically carries credential material.
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("auth")
+        || lower.contains("password")
+        || lower.contains("credential")
+}
+
+fn finalize_route(r: &mut ModelRoute) {
     for fallback in &mut r.fallback {
-        expand_route(fallback, env)?;
-    }
-    if let Some(b) = &mut r.base_url {
-        *b = expand_env_with(b, env)?;
-    }
-    if let Some(s) = &mut r.script {
-        let e = expand_env_with(&s.to_string_lossy(), env)?;
-        *s = PathBuf::from(e);
-    }
-    for v in r.extra_headers.values_mut() {
-        *v = expand_env_with(v, env)?;
+        finalize_route(fallback);
     }
     if r.session_header.is_none() && r.base_url.as_deref().is_some_and(is_opencode_host) {
         r.session_header = Some("x-opencode-session".into());
     }
-    Ok(())
 }
 
 /// `[A-Za-z_][A-Za-z0-9_]*`
@@ -1047,6 +1144,13 @@ fn check_route_shape(name: &str, r: &ModelRoute) -> Result<()> {
     {
         bail!("models.{name}: session_header {h:?} is not a valid HTTP header name");
     }
+    let mut seen_headers = std::collections::BTreeSet::new();
+    for h in r.extra_headers.keys() {
+        let lower = h.to_ascii_lowercase();
+        if !seen_headers.insert(lower) {
+            bail!("models.{name}: duplicate extra_headers key differing only by case: {h:?}");
+        }
+    }
     if r.protocol.is_http() && r.api_key_env.as_deref().unwrap_or_default().is_empty() {
         bail!(
             "models.{name}: protocol {:?} requires api_key_env",
@@ -1093,6 +1197,20 @@ impl Config {
         Self::parse(&text, &path.display().to_string())
     }
 
+    /// Load an already-materialized internal config (such as the fix sandbox
+    /// child config) without expanding `${VAR}` placeholders a second time.
+    pub fn load_literal(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read config {}", path.display()))?;
+        let label = path.display().to_string();
+        let raw: serde_json::Value =
+            serde_saphyr::from_str(&text).with_context(|| format!("invalid config {label}"))?;
+        let mut cfg: Config =
+            serde_json::from_value(raw).with_context(|| format!("invalid config {label}"))?;
+        cfg.expand_and_validate()?;
+        Ok(cfg)
+    }
+
     /// Parse config text (`label` names its origin in errors).
     pub fn parse(text: &str, label: &str) -> Result<Self> {
         Self::parse_with_env(text, label, &|name| std::env::var(name).ok())
@@ -1104,10 +1222,35 @@ impl Config {
         label: &str,
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Self> {
-        let text = expand_env_with(text, env)?;
+        let mut raw: serde_json::Value =
+            serde_saphyr::from_str(text).with_context(|| format!("invalid config {label}"))?;
+        let github_env = match raw
+            .get("github")
+            .and_then(|g| g.get("token_env"))
+            .and_then(|v| v.as_str())
+        {
+            Some(s) if s.contains("${") => expand_env_checked(s, env, Some("GITHUB_TOKEN"))?,
+            Some(s) => s.to_owned(),
+            None => "GITHUB_TOKEN".to_owned(),
+        };
+        if let Some(slot) = raw.get_mut("github").and_then(|g| g.get_mut("token_env"))
+            && slot.is_string()
+        {
+            *slot = serde_json::Value::String(github_env.clone());
+        }
+        let mut interpolated_headers = Vec::new();
+        expand_json_strings(
+            &mut raw,
+            env,
+            &github_env,
+            false,
+            true,
+            &mut interpolated_headers,
+        )?;
         let mut cfg: Config =
-            serde_saphyr::from_str(&text).with_context(|| format!("invalid config {label}"))?;
-        cfg.expand_and_validate(env)?;
+            serde_json::from_value(raw).with_context(|| format!("invalid config {label}"))?;
+        cfg.interpolated_extra_header_values = interpolated_headers;
+        cfg.expand_and_validate()?;
         Ok(cfg)
     }
 
@@ -1122,7 +1265,7 @@ impl Config {
         bail!("no config: pass --config <path> or create ./revera.yaml");
     }
 
-    fn expand_and_validate(&mut self, env: &dyn Fn(&str) -> Option<String>) -> Result<()> {
+    fn expand_and_validate(&mut self) -> Result<()> {
         for focus in &self.panel.focuses {
             if focus != "general"
                 && !focus
@@ -1160,55 +1303,100 @@ impl Config {
         if self.models.scouts.as_ref().is_some_and(|ss| ss.is_empty()) {
             self.models.scouts = None;
         }
-        expand_route(&mut self.models.investigator, env)?;
-        for r in [&mut self.models.fixer, &mut self.models.fix_verifier]
-            .into_iter()
-            .flatten()
+        finalize_route(&mut self.models.investigator);
+        for r in [
+            &mut self.models.fixer,
+            &mut self.models.fix_verifier,
+            &mut self.models.validator,
+            &mut self.models.lead,
+        ]
+        .into_iter()
+        .flatten()
         {
-            expand_route(r, env)?;
-        }
-        if let Some(v) = &mut self.models.validator {
-            expand_route(v, env)?;
-        }
-        if let Some(l) = &mut self.models.lead {
-            expand_route(l, env)?;
+            finalize_route(r);
         }
         if let Some(ws) = &mut self.models.workers {
             for w in ws.iter_mut() {
-                expand_route(w, env)?;
+                finalize_route(w);
             }
         }
         if let Some(ss) = &mut self.models.scouts {
             for s in ss.iter_mut() {
-                expand_route(&mut s.route, env)?;
+                finalize_route(&mut s.route);
             }
         }
-        check_route_shape("investigator", &self.models.investigator)?;
+        for (name, r) in self.named_top_routes() {
+            check_route_shape(&name, r)?;
+        }
+        Ok(())
+    }
+
+    fn named_top_routes(&self) -> Vec<(String, &ModelRoute)> {
+        let mut routes: Vec<(String, &ModelRoute)> =
+            vec![("investigator".into(), &self.models.investigator)];
+        if let Some(v) = &self.models.validator {
+            routes.push(("validator".into(), v));
+        }
         for (name, r) in [
             ("fixer", &self.models.fixer),
             ("fix_verifier", &self.models.fix_verifier),
+            ("lead", &self.models.lead),
         ] {
             if let Some(r) = r {
-                check_route_shape(name, r)?;
+                routes.push((name.into(), r));
             }
         }
-        if let Some(v) = &self.models.validator {
-            check_route_shape("validator", v)?;
+        for (i, w) in self.models.workers.iter().flatten().enumerate() {
+            routes.push((format!("workers[{i}]"), w));
         }
-        if let Some(l) = &self.models.lead {
-            check_route_shape("lead", l)?;
+        for s in self.models.scouts.iter().flatten() {
+            routes.push((format!("scouts.{}", s.name), &s.route));
         }
-        if let Some(ws) = &self.models.workers {
-            for (i, w) in ws.iter().enumerate() {
-                check_route_shape(&format!("workers[{i}]"), w)?;
+        routes
+    }
+
+    /// Every configured credential environment variable name (including
+    /// fallback routes, Vera endpoints, and enabled web search).
+    pub fn credential_env_names(&self) -> Vec<String> {
+        let mut names = std::collections::BTreeSet::new();
+        for (_, primary) in self.named_top_routes() {
+            for route in primary.routes() {
+                if let Some(env) = &route.api_key_env
+                    && !env.is_empty()
+                {
+                    names.insert(env.clone());
+                }
             }
         }
-        if let Some(ss) = &self.models.scouts {
-            for s in ss.iter() {
-                check_route_shape(&format!("scouts.{}", s.name), &s.route)?;
+        if let Some(e) = &self.vera.embedding {
+            names.insert(e.api_key_env.clone());
+        }
+        if let Some(e) = &self.vera.reranker {
+            names.insert(e.api_key_env.clone());
+        }
+        if self.web_search.enabled && !self.web_search.api_key_env.is_empty() {
+            names.insert(self.web_search.api_key_env.clone());
+        }
+        names.into_iter().collect()
+    }
+
+    /// Register credential-bearing custom header values with the redactor
+    /// (call after trust checks). Registers values produced by `${VAR}`
+    /// interpolation plus headers whose names indicate credentials, leaving
+    /// ordinary values such as `application/json` unredacted.
+    pub fn register_extra_header_secrets(&self) {
+        for value in &self.interpolated_extra_header_values {
+            crate::redact::register(value);
+        }
+        for (_, primary) in self.named_top_routes() {
+            for route in primary.routes() {
+                for (name, value) in &route.extra_headers {
+                    if is_sensitive_header_name(name) {
+                        crate::redact::register(value);
+                    }
+                }
             }
         }
-        Ok(())
     }
 
     /// The validator route a run would use: explicit validator, else the
@@ -1322,34 +1510,12 @@ impl Config {
         if self.web_search.enabled && !self.web_search.api_key_env.is_empty() {
             check_env("web_search.api_key_env", &self.web_search.api_key_env)?;
         }
-        let mut routes: Vec<(String, &ModelRoute)> =
-            vec![("models.investigator".into(), &self.models.investigator)];
-        if let Some(v) = &self.models.validator {
-            routes.push(("models.validator".into(), v));
-        }
-        for (name, r) in [
-            ("models.fixer", &self.models.fixer),
-            ("models.fix_verifier", &self.models.fix_verifier),
-        ] {
-            if let Some(r) = r {
-                routes.push((name.into(), r));
-            }
-        }
-        if let Some(l) = &self.models.lead {
-            routes.push(("models.lead".into(), l));
-        }
-        for (i, w) in self.models.workers.iter().flatten().enumerate() {
-            routes.push((format!("models.workers[{i}]"), w));
-        }
-        for s in self.models.scouts.iter().flatten() {
-            routes.push((format!("models.scouts.{}", s.name), &s.route));
-        }
-        let routes = routes.into_iter().flat_map(|(name, r)| {
+        let routes = self.named_top_routes().into_iter().flat_map(|(name, r)| {
             r.routes().enumerate().map(move |(i, route)| {
                 let name = if i == 0 {
-                    name.clone()
+                    format!("models.{name}")
                 } else {
-                    format!("{name}.fallback[{}]", i - 1)
+                    format!("models.{name}.fallback[{}]", i - 1)
                 };
                 (name, route)
             })
@@ -1374,7 +1540,12 @@ impl Config {
                     check_endpoint_url(&format!("{name}.base_url"), &e.base_url, event_mode)?;
                     check_env(&format!("{name}.api_key_env"), &e.api_key_env)?;
                     if let Some(p) = &e.endpoint_path
-                        && (!p.starts_with('/') || p.contains("://") || p.contains(".."))
+                        && (!p.starts_with('/')
+                            || p.starts_with("//")
+                            || p.contains("://")
+                            || p.contains("..")
+                            || p.contains(['\\', '?', '#'])
+                            || p.chars().any(char::is_control))
                     {
                         bail!("{name}.endpoint_path must be an absolute path like /rerank");
                     }

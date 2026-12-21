@@ -79,33 +79,68 @@ fn clip(s: &str) -> String {
     crate::text::truncate_bytes(s, MAX_TEXT)
 }
 
+fn redact_and_clip(s: &str) -> String {
+    clip(&crate::redact::text(s))
+}
+
 impl StateFinding {
     fn from_finding(f: &Finding, status: FindingState) -> Self {
         Self {
             id: f.id(),
-            category: f.category.clone(),
+            category: crate::redact::text(&f.category).into_owned(),
             status,
             file: f.file.clone(),
             start_line: f.start_line,
             end_line: f.end_line,
-            title: f.title.clone(),
+            title: crate::redact::text(&f.title).into_owned(),
             posted: false,
             defect_key: f.defect_key.clone(),
             severity: f.severity,
-            claim: clip(&f.claim),
-            trigger: clip(&f.trigger),
-            impact: clip(&f.impact),
+            claim: redact_and_clip(&f.claim),
+            trigger: redact_and_clip(&f.trigger),
+            impact: redact_and_clip(&f.impact),
             evidence: f
                 .supporting_evidence
                 .iter()
                 .take(MAX_EVIDENCE)
                 .map(|e| {
+                    let path = crate::redact::text(&e.path);
                     if e.note.is_empty() {
-                        format!("{}:{}", e.path, e.start_line)
+                        format!("{path}:{}", e.start_line)
                     } else {
-                        format!("{}:{} {}", e.path, e.start_line, clip(&e.note))
+                        format!("{path}:{} {}", e.start_line, redact_and_clip(&e.note))
                     }
                 })
+                .collect(),
+        }
+    }
+
+    fn redacted(&self) -> Self {
+        let file = crate::redact::text(&self.file).into_owned();
+        let defect_key = crate::redact::text(&self.defect_key).into_owned();
+        let id = if file != self.file || defect_key != self.defect_key {
+            crate::findings::finding_id(&file, &defect_key)
+        } else {
+            self.id.clone()
+        };
+        Self {
+            id,
+            category: crate::redact::text(&self.category).into_owned(),
+            status: self.status,
+            file,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            title: crate::redact::text(&self.title).into_owned(),
+            posted: self.posted,
+            defect_key,
+            severity: self.severity,
+            claim: redact_and_clip(&self.claim),
+            trigger: redact_and_clip(&self.trigger),
+            impact: redact_and_clip(&self.impact),
+            evidence: self
+                .evidence
+                .iter()
+                .map(|e| crate::redact::text(e).into_owned())
                 .collect(),
         }
     }
@@ -211,12 +246,30 @@ impl ReviewState {
         }
     }
 
+    /// Return a redacted copy of this state. Any finding whose `file` or
+    /// `defect_key` changes under redaction has its `id` updated to match
+    /// `to_finding().id()` so reload + recheck reconciliation stays consistent.
+    pub fn redacted(&self) -> Self {
+        Self {
+            version: self.version,
+            reviewed_head: crate::redact::text(&self.reviewed_head).into_owned(),
+            reviewed_base: crate::redact::text(&self.reviewed_base).into_owned(),
+            patch_id: crate::redact::text(&self.patch_id).into_owned(),
+            review_key: crate::redact::text(&self.review_key).into_owned(),
+            last_status: self.last_status,
+            summary_comment_id: self.summary_comment_id,
+            findings: self.findings.iter().map(StateFinding::redacted).collect(),
+        }
+    }
+
     /// Atomic replacement: readers see either the old or the new file.
     pub fn save(&self, repo_root: &Path) -> Result<()> {
+        let mut value = serde_json::to_value(self.redacted())?;
+        crate::redact::json(&mut value);
         crate::fsutil::write_repo_file(
             repo_root,
             Path::new(".revera/state.json"),
-            serde_json::to_string_pretty(self)?.as_bytes(),
+            serde_json::to_string_pretty(&value)?.as_bytes(),
         )
     }
 

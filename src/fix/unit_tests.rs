@@ -882,6 +882,24 @@ fn sandbox_rejects_symlink_bind_aliases() {
             Err(sandbox::Error::Profile(_))
         ));
     }
+    // Credentials passed through Profile.env must never appear in bwrap argv
+    // while keeping --clearenv intact.
+    let with_secret = sandbox::Profile {
+        env: vec![("OPENAI_API_KEY".into(), "sk-sandbox-argv-secret".into())],
+        ..Default::default()
+    };
+    let cmd = sandbox::command(&status, &with_secret, &["/usr/bin/true".into()]).unwrap();
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.iter().any(|a| a == "--clearenv"), "{args:?}");
+    assert!(args.windows(2).any(|w| w == ["--args", "0"]), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a.contains("sk-sandbox-argv-secret")),
+        "{args:?}"
+    );
 }
 
 #[tokio::test]

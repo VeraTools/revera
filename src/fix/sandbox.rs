@@ -239,8 +239,10 @@ pub fn command(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result<C
                 .arg(inside);
         }
     }
+    let mut env_args = Vec::new();
     for (k, v) in &p.env {
         if !crate::config::is_env_name(k)
+            || v.contains('\0')
             || matches!(
                 k.as_str(),
                 "GITHUB_TOKEN"
@@ -252,7 +254,26 @@ pub fn command(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result<C
         {
             return Err(Error::Profile("forbidden environment variable".into()));
         }
-        c.args(["--setenv", k, v]);
+        env_args.extend_from_slice(b"--setenv\0");
+        env_args.extend_from_slice(k.as_bytes());
+        env_args.push(0);
+        env_args.extend_from_slice(v.as_bytes());
+        env_args.push(0);
+    }
+    if !env_args.is_empty() {
+        // Stay comfortably below the 64 KiB Linux pipe capacity so writing
+        // before spawn never blocks while keeping credentials out of argv.
+        if env_args.len() > 32 * 1024 {
+            return Err(Error::Profile(
+                "sandbox environment exceeds 32 KiB limit".into(),
+            ));
+        }
+        use std::io::Write;
+        let (reader, mut writer) = std::io::pipe()?;
+        writer.write_all(&env_args)?;
+        drop(writer);
+        c.stdin(Stdio::from(reader));
+        c.args(["--args", "0"]);
     }
     c.args(["--remount-ro", "/", "--", "/usr/bin/prlimit"]);
     for (name, limit) in [
