@@ -36,6 +36,9 @@ pub struct StateFinding {
     pub title: String,
     #[serde(default)]
     pub posted: bool,
+    /// True when reopened from `Resolved`/`Rejected` and awaiting re-posting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
     /// defect_key retained so recheck prompts can name the defect.
     #[serde(default)]
     pub defect_key: String,
@@ -90,6 +93,7 @@ impl StateFinding {
             end_line: f.end_line,
             title: f.title.clone(),
             posted: false,
+            reopened: false,
             defect_key: f.defect_key.clone(),
             severity: f.severity,
             claim: clip(&f.claim),
@@ -354,6 +358,7 @@ impl ReviewState {
             let posted = e.posted && !reopened;
             *e = StateFinding {
                 posted,
+                reopened: reopened || (e.reopened && !posted),
                 ..StateFinding::from_finding(f, status)
             };
             return reopened;
@@ -367,6 +372,7 @@ impl ReviewState {
         for f in self.findings.iter_mut() {
             if ids.contains(&f.id) {
                 f.posted = true;
+                f.reopened = false;
             }
         }
     }

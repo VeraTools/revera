@@ -49,18 +49,38 @@ pub fn parse(path: &Path) -> Result<PrEvent> {
     if v["pull_request"].is_null() {
         bail!("unsupported event: payload has no pull_request object");
     }
+    let repo_full_name = str_at(&v, "repository.full_name")?.to_string();
+    let valid_segment = |s: &str| {
+        !s.is_empty()
+            && !matches!(s, "." | "..")
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    let Some((owner, repo)) = repo_full_name.split_once('/') else {
+        bail!("event payload repository.full_name must be owner/repo");
+    };
+    if !valid_segment(owner) || !valid_segment(repo) {
+        bail!("event payload has invalid repository.full_name");
+    }
+    let number = v["number"]
+        .as_u64()
+        .filter(|&n| n > 0)
+        .context("event payload missing valid PR number")?;
+    // A deleted fork sends `pull_request.head.repo: null`; treat as empty so
+    // `is_fork()` remains true instead of crashing event parsing.
+    let head_repo_full_name = str_at(&v, "pull_request.head.repo.full_name")
+        .unwrap_or_default()
+        .to_string();
     Ok(PrEvent {
-        repo_full_name: str_at(&v, "repository.full_name")?.to_string(),
-        number: v["number"]
-            .as_u64()
-            .context("event payload missing number")?,
+        repo_full_name,
+        number,
         title: str_at(&v, "pull_request.title")
             .unwrap_or_default()
             .to_string(),
         body: v["pull_request"]["body"].as_str().unwrap_or("").to_string(),
         head_sha: str_at(&v, "pull_request.head.sha")?.to_string(),
         head_ref: str_at(&v, "pull_request.head.ref")?.to_string(),
-        head_repo_full_name: str_at(&v, "pull_request.head.repo.full_name")?.to_string(),
+        head_repo_full_name,
         base_sha: str_at(&v, "pull_request.base.sha")?.to_string(),
         base_ref: str_at(&v, "pull_request.base.ref")?.to_string(),
         repository_public: v["repository"]["private"]

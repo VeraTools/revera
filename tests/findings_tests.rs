@@ -199,3 +199,49 @@ fn summary_lists_lower_severity_findings_once_under_their_own_heading() {
     assert!(s.find("quiet one").unwrap() > head, "{s}");
     assert!(s.find("loud one").unwrap() < head, "{s}");
 }
+
+#[test]
+fn anchor_drops_cross_hunk_end_line_and_rejects_old_rename_path() {
+    let diff = "\
+diff --git a/src/old.rs b/src/new.rs
+similarity index 80%
+rename from src/old.rs
+rename to src/new.rs
+--- a/src/old.rs
++++ b/src/new.rs
+@@ -1,2 +1,3 @@
+ fn a() {}
++fn a2() {}
+ fn b() {}
+@@ -50,2 +51,3 @@
+ fn c() {}
++fn c2() {}
+ fn d() {}
+";
+    let d = parse_unified(diff);
+    let mut cross_hunk = finding("src/new.rs", "span", 2, Severity::High);
+    cross_hunk.end_line = Some(52);
+    let old_name = finding("src/old.rs", "old", 2, Severity::High);
+    let out = anchor(&d, vec![cross_hunk, old_name], 10, Severity::Medium);
+    assert_eq!(out[0].placement, Placement::Inline);
+    assert_eq!(
+        out[0].finding.end_line, None,
+        "cross-hunk end_line must drop"
+    );
+    assert_eq!(
+        out[1].placement,
+        Placement::Summary,
+        "old_path cannot anchor inline"
+    );
+}
+
+#[test]
+fn public_text_neutralizes_cr_code_span_breakout_and_quoted_fences() {
+    let payload =
+        "`x\r\r@everyone [evil](https://evil.example) <a href=\"x\">`\n> ```sh\nrm -rf /\n";
+    let out = revera::report::public_text(payload);
+    assert!(!out.contains('\r'), "{out:?}");
+    assert!(out.contains("@\u{200b}everyone"), "{out:?}");
+    assert!(out.contains("&lt;a "), "{out:?}");
+    assert!(out.contains("> \\```sh"), "{out:?}");
+}

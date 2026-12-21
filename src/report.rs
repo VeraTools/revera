@@ -218,6 +218,7 @@ impl CarriedFinding {
             evidence: self.evidence.clone(),
             status: crate::state::FindingState::Open,
             posted: true,
+            reopened: false,
         };
         Finding {
             source: "carried".into(),
@@ -265,6 +266,7 @@ pub fn surfaced_ids(report: &RunReport) -> Vec<String> {
 /// without a Markdown parser when recovering publication state.
 pub fn public_text(t: &str) -> String {
     let t = crate::redact::text(t).replace("<!--", "<!\u{200b}--");
+    let t = t.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::new();
     let mut rest = t.as_str();
     let mut line_start = true;
@@ -272,11 +274,14 @@ pub fn public_text(t: &str) -> String {
         if line_start {
             let indent = rest.len() - rest.trim_start_matches(' ').len();
             let after = &rest[indent..];
-            if indent <= 3 && (after.starts_with("```") || after.starts_with("~~~")) {
-                out.push_str(&rest[..indent]);
+            // Neutralize both top-level and blockquote-prefixed fences (`> ``` `).
+            let quote_prefix = after.trim_start_matches(['>', ' ']);
+            let quote_len = after.len() - quote_prefix.len();
+            if indent <= 3 && (quote_prefix.starts_with("```") || quote_prefix.starts_with("~~~")) {
+                out.push_str(&rest[..indent + quote_len]);
                 out.push('\\');
-                out.push_str(&after[..1]);
-                rest = &after[1..];
+                out.push_str(&quote_prefix[..1]);
+                rest = &quote_prefix[1..];
             }
             line_start = false;
         }
@@ -407,7 +412,16 @@ pub fn finding_body(f: &Finding) -> String {
             s.replacement.strip_suffix('\n').unwrap_or(&s.replacement)
         ));
     }
-    b.push_str(&format!("\n<!-- revera-id:{} -->", f.id()));
+    const MAX_FINDING_BODY_CHARS: usize = 60_000;
+    let marker = format!("\n<!-- revera-id:{} -->", f.id());
+    if b.chars().count() + marker.chars().count() > MAX_FINDING_BODY_CHARS {
+        let note = "\n\n_[finding body truncated to fit GitHub's comment size limit]_";
+        let avail =
+            MAX_FINDING_BODY_CHARS.saturating_sub(marker.chars().count() + note.chars().count());
+        b = b.chars().take(avail).collect();
+        b.push_str(note);
+    }
+    b.push_str(&marker);
     b
 }
 
@@ -742,7 +756,11 @@ pub fn timing_line(t: &Timing) -> String {
 /// phase was appended). Returns the summary unchanged when no timing line
 /// is present.
 pub fn refresh_timing_line(summary: &str, t: &Timing) -> String {
-    let Some(beg) = summary.find("_Timing:") else {
+    let Some(beg) = summary
+        .rfind("\n_Timing:")
+        .map(|i| i + 1)
+        .or_else(|| summary.starts_with("_Timing:").then_some(0))
+    else {
         return summary.to_string();
     };
     let line_start = summary[..beg].rfind('\n').map(|i| i + 1).unwrap_or(0);

@@ -573,9 +573,15 @@ async fn review(a: ReviewArgs) -> i32 {
         .unwrap_or_default();
 
     // Event mode supplies base/head/title/body and GitHub-backed state.
-    let api = ev.as_ref().filter(|_| !a.private).map(|e| {
-        let token = crate::redact::secret_env(&cfg.github.token_env).unwrap_or_default();
-        (e.clone(), crate::github::api::GitHubApi::new(&token))
+    let api = ev.as_ref().filter(|_| !a.private).and_then(|e| {
+        let token = crate::redact::secret_env(&cfg.github.token_env);
+        match token {
+            Some(token) => Some((e.clone(), crate::github::api::GitHubApi::new(&token))),
+            None if publish == PublishMode::Comment => {
+                Some((e.clone(), crate::github::api::GitHubApi::new("")))
+            }
+            None => None,
+        }
     });
     let (base, head, title, pr_body) = match &ev {
         Some(e) => {
@@ -600,15 +606,17 @@ async fn review(a: ReviewArgs) -> i32 {
                     e.head_sha, current
                 );
             }
-            // seed state from our managed summary comment (fallback: empty)
+            // Seed state from our managed summary comment. In comment mode, fail
+            // closed if GitHub comments cannot be read so we never overwrite
+            // existing PR history with an empty state.
             if let Some((_, api)) = &api {
                 let (owner, rname) = e.owner_repo();
-                let seeded = match api.list_issue_comments(owner, rname, e.number).await {
+                match api.list_issue_comments(owner, rname, e.number).await {
                     Ok(comments) => {
                         let me =
                             crate::github::publish::Identity::resolve(api, &cfg.github.bot_login)
                                 .await;
-                        crate::github::publish::find_managed(
+                        let seeded = crate::github::publish::find_managed(
                             &comments,
                             &cfg.github.summary_marker,
                             None,
@@ -619,14 +627,26 @@ async fn review(a: ReviewArgs) -> i32 {
                             s.summary_comment_id = Some(c.id);
                             Some(s)
                         })
-                        .unwrap_or_default()
+                        .unwrap_or_default();
+                        if let Err(err) = seeded.save(&repo) {
+                            eprintln!(
+                                "error: cannot seed PR state: {}",
+                                crate::redact::diagnostic(&format!("{err:#}"))
+                            );
+                            return 1;
+                        }
                     }
                     Err(err) => {
-                        tracing::warn!("could not list PR comments for state: {err:#}");
-                        crate::state::ReviewState::default()
+                        let msg = crate::redact::diagnostic(&format!("{err:#}"));
+                        if publish == PublishMode::Comment {
+                            eprintln!(
+                                "error: could not read PR comments to load prior review state: {msg}"
+                            );
+                            return 1;
+                        }
+                        tracing::warn!("could not list PR comments for state: {msg}");
                     }
-                };
-                let _ = seeded.save(&repo);
+                }
             }
             (
                 e.base_sha.clone(),

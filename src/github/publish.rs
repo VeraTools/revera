@@ -46,13 +46,13 @@ impl Identity {
         }
     }
 
-    /// A comment is ours only when its author is exactly our identity.
+    /// A comment is ours only when its author is our identity (ASCII case-insensitive).
     /// Missing author information is never evidence of ownership.
     pub fn owns(&self, c: &GhComment) -> bool {
         match (&c.author, &self.viewer) {
             (None, _) => false,
-            (Some(a), Some(v)) => a == v,
-            (Some(a), None) => a == &self.bot_login,
+            (Some(a), Some(v)) => a.eq_ignore_ascii_case(v),
+            (Some(a), None) => a.eq_ignore_ascii_case(&self.bot_login),
         }
     }
 }
@@ -178,18 +178,43 @@ pub async fn publish(
 
     // (2) review with inline comments for accepted+Inline, not yet posted.
     // Inline comments already on the PR count as posted even when a prior
-    // summary upsert failed before it could record them.
+    // summary upsert failed before it could record them — except for findings
+    // explicitly reopened since an earlier commit, which must be re-posted.
     let me = Identity::resolve(api, bot_login).await;
-    // fail closed: without the durable record we cannot tell what is
-    // already posted, and guessing "nothing" duplicates comments
-    let already = posted_revera_ids(
-        &api.list_review_comments(owner, repo, ev.number).await?,
-        &me,
-    );
+    let existing_review_comments = if report.plan.inline.is_empty() {
+        Vec::new()
+    } else {
+        // fail closed: without the durable record we cannot tell what is
+        // already posted, and guessing "nothing" duplicates comments
+        api.list_review_comments(owner, repo, ev.number).await?
+    };
+    let review_watermark = existing_review_comments
+        .iter()
+        .map(|c| c.id)
+        .max()
+        .unwrap_or(0);
+    let already: Vec<String> = existing_review_comments
+        .iter()
+        .filter(|c| me.owns(c))
+        .filter_map(|c| {
+            let id = revera_id(&c.body)?;
+            let is_reopened = state
+                .findings
+                .iter()
+                .any(|f| f.id == id && f.reopened && !f.posted);
+            // A reopened finding is only considered already-posted if a review
+            // comment already exists on this exact head commit.
+            if is_reopened && c.commit_id.as_deref() != Some(report.head.as_str()) {
+                return None;
+            }
+            Some(id)
+        })
+        .collect();
     if !already.is_empty() {
         state.mark_posted(&already);
     }
     let mut posted_ids: Vec<String> = Vec::new();
+    let mut inline_rejected_bodies: Vec<String> = Vec::new();
     let comments: Vec<ReviewComment> = report
         .plan
         .inline
@@ -245,20 +270,36 @@ pub async fn publish(
                     "inline review rejected by GitHub (422); findings listed in summary only"
                         .into(),
                 );
+                for c in &comments {
+                    let loc = match c.end_line {
+                        Some(end) if end > c.line => format!("{}:{}-{}", c.path, c.line, end),
+                        _ => format!("{}:{}", c.path, c.line),
+                    };
+                    let detail = c
+                        .body
+                        .rsplit_once("\n<!-- revera-id:")
+                        .map_or(c.body.as_str(), |(head, _)| head);
+                    inline_rejected_bodies.push(format!("#### `{loc}`\n\n{detail}\n"));
+                }
                 review_outcome = "ok:inline-rejected";
             }
-            Err(err) if is_ambiguous(&err) && reconcile_review(api, ev, &me, &posted_ids).await => {
+            Err(err)
+                if is_ambiguous(&err)
+                    && reconcile_review(api, ev, &me, &posted_ids, review_watermark).await =>
+            {
                 tracing::warn!(
-                    "inline review POST failed ambiguously ({err:#}) but its comments are on the PR"
+                    "inline review POST failed ambiguously ({}) but its comments are on the PR",
+                    crate::redact::diagnostic(&format!("{err:#}"))
                 );
                 review_outcome = "ok:reconciled";
                 state.mark_posted(&posted_ids);
             }
             Err(err) => {
+                let safe_err = crate::redact::diagnostic(&format!("{err:#}"));
                 report.timing.append_publish(
                     report.timing.total_ms,
                     review_start.elapsed().as_millis() as u64,
-                    &format!("error:{}", crate::text::excerpt_bytes(&err.to_string(), 60)),
+                    &format!("error:{}", crate::text::excerpt_bytes(&safe_err, 60)),
                 );
                 return Err(err);
             }
@@ -278,42 +319,55 @@ pub async fn publish(
     report.plan.summary_markdown =
         crate::report::refresh_timing_line(&report.plan.summary_markdown, &report.timing);
 
-    // (3) upsert the managed summary comment
+    // (3) upsert the managed summary comment within GitHub's 65,536-char limit
     let mut staged = state.clone();
     staged.mark_posted(&surfaced_ids(report));
-    let mut body = format!("{summary_marker}\n{}", report.plan.summary_markdown);
-    body.push_str(&open_section(&staged));
+    let mut summary_part = report.plan.summary_markdown.clone();
+    if !inline_rejected_bodies.is_empty() {
+        summary_part.push_str("\n### Findings (inline placement rejected — full details)\n\n");
+        for block in &inline_rejected_bodies {
+            summary_part.push_str(block);
+            summary_part.push('\n');
+        }
+    }
+    let open_part = open_section(&staged);
     let comments = api.list_issue_comments(owner, repo, ev.number).await?;
     let managed_comment = find_managed(&comments, summary_marker, state.summary_comment_id, &me);
-    if let Some(block) = managed_comment.and_then(|c| fix_status_block(&c.body)) {
-        body.push('\n');
-        body.push_str(block);
-        body.push('\n');
-    }
+    let fix_block = managed_comment.and_then(|c| fix_status_block(&c.body));
     let managed = managed_comment.map(|c| c.id);
     // the state blob records which comment is ours so the next run can
     // find it even if someone copies the marker
     let comment = match managed {
         Some(id) => {
             staged.summary_comment_id = Some(id);
-            body.push('\n');
-            body.push_str(&encode_state(&staged.public_projection(publish_uncertain)));
+            let body = fit_summary_comment(
+                summary_marker,
+                &summary_part,
+                &open_part,
+                fix_block,
+                &staged.public_projection(publish_uncertain),
+            );
             api.update_issue_comment(owner, repo, id, &body).await?
         }
         None => {
-            body.push('\n');
-            body.push_str(&encode_state(&staged.public_projection(publish_uncertain)));
-            let created = match api
+            let body = fit_summary_comment(
+                summary_marker,
+                &summary_part,
+                &open_part,
+                fix_block,
+                &staged.public_projection(publish_uncertain),
+            );
+            let (created, adopted) = match api
                 .create_issue_comment(owner, repo, ev.number, &body)
                 .await
             {
-                Ok(c) => c,
+                Ok(c) => (c, false),
                 Err(err) if is_ambiguous(&err) => {
                     // the create may have landed: adopt our comment if it
                     // is there now, never post a second one blindly
                     let now = api.list_issue_comments(owner, repo, ev.number).await?;
                     match find_managed(&now, summary_marker, None, &me) {
-                        Some(c) => c.clone(),
+                        Some(c) => (c.clone(), true),
                         None => return Err(err),
                     }
                 }
@@ -321,18 +375,22 @@ pub async fn publish(
             };
             {
                 staged.summary_comment_id = Some(created.id);
-                let mut b2 = format!("{summary_marker}\n{}", report.plan.summary_markdown);
-                b2.push_str(&open_section(&staged));
-                if let Some(block) = fix_status_block(&created.body) {
-                    b2.push('\n');
-                    b2.push_str(block);
-                }
-                b2.push('\n');
-                b2.push_str(&encode_state(&staged.public_projection(publish_uncertain)));
-                // best effort: the id is a convenience, ownership is also
-                // checked by author
-                if let Err(e) = api.update_issue_comment(owner, repo, created.id, &b2).await {
-                    tracing::warn!("could not record summary comment id: {e:#}");
+                let b2 = fit_summary_comment(
+                    summary_marker,
+                    &summary_part,
+                    &open_part,
+                    fix_status_block(&created.body),
+                    &staged.public_projection(publish_uncertain),
+                );
+                let patch_res = api.update_issue_comment(owner, repo, created.id, &b2).await;
+                if let Err(e) = patch_res {
+                    if adopted && created.body != body {
+                        return Err(e);
+                    }
+                    tracing::warn!(
+                        "could not record summary comment id: {}",
+                        crate::redact::diagnostic(&format!("{e:#}"))
+                    );
                 }
             }
             created
@@ -354,20 +412,104 @@ pub fn fix_status_block(body: &str) -> Option<&str> {
     Some(&body[start..end])
 }
 
+/// GitHub issue comments are capped at 65,536 characters; keep a safety margin.
+const MAX_SUMMARY_COMMENT_CHARS: usize = 65_000;
+
+/// Assemble the managed summary comment within GitHub's 65,536-character cap.
+/// Progressively compacts secondary state prose/evidence and visible sections
+/// while keeping every open finding's identity and the intact state blob.
+pub fn fit_summary_comment(
+    marker: &str,
+    summary: &str,
+    open: &str,
+    fix_block: Option<&str>,
+    state: &ReviewState,
+) -> String {
+    let assemble = |sum: &str, op: &str, st: &ReviewState| {
+        let mut out = format!("{marker}\n{sum}{op}");
+        if let Some(block) = fix_block {
+            out.push('\n');
+            out.push_str(block);
+            out.push('\n');
+        }
+        out.push('\n');
+        out.push_str(&encode_state(st));
+        out
+    };
+    let full = assemble(summary, open, state);
+    if full.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+        return full;
+    }
+    let mut compact = state.clone();
+    // Step 1: drop non-essential evidence notes from state findings.
+    for f in &mut compact.findings {
+        f.evidence.clear();
+    }
+    let attempt = assemble(summary, open, &compact);
+    if attempt.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+        return attempt;
+    }
+    // Step 2: clip verbose prose fields in state findings while preserving IDs/locations.
+    for f in &mut compact.findings {
+        f.claim = crate::text::excerpt_bytes(&f.claim, 120);
+        f.trigger.clear();
+        f.impact.clear();
+        f.title = crate::text::excerpt_bytes(&f.title, 120);
+    }
+    let attempt = assemble(summary, open, &compact);
+    if attempt.chars().count() <= MAX_SUMMARY_COMMENT_CHARS {
+        return attempt;
+    }
+    // Step 3: drop non-open entries if state still crowds the comment, then trim visible text.
+    compact.findings.retain(|f| f.status == FindingState::Open);
+    for f in &mut compact.findings {
+        f.claim.clear();
+    }
+    let state_blob = encode_state(&compact);
+    let mut suffix = String::new();
+    if let Some(block) = fix_block {
+        suffix.push('\n');
+        suffix.push_str(block);
+        suffix.push('\n');
+    }
+    suffix.push('\n');
+    suffix.push_str(&state_blob);
+    let prefix = format!("{marker}\n");
+    let note = "\n\n_[summary truncated to fit GitHub's comment size limit]_\n";
+    let avail = MAX_SUMMARY_COMMENT_CHARS
+        .saturating_sub(prefix.chars().count() + suffix.chars().count() + note.chars().count());
+    let mut visible = format!("{summary}{open}");
+    if visible.chars().count() > avail {
+        visible = visible.chars().take(avail).collect();
+        visible.push_str(note);
+    }
+    format!("{prefix}{visible}{suffix}")
+}
+
 /// After an ambiguous review POST: true when every comment we tried to post
-/// is now present as one of our own review comments.
-async fn reconcile_review(api: &GitHubApi, ev: &PrEvent, me: &Identity, ids: &[String]) -> bool {
+/// is now present as one of our own review comments created after `watermark`.
+async fn reconcile_review(
+    api: &GitHubApi,
+    ev: &PrEvent,
+    me: &Identity,
+    ids: &[String],
+    watermark: u64,
+) -> bool {
     if ids.is_empty() {
         return false;
     }
     let (owner, repo) = ev.owner_repo();
     match api.list_review_comments(owner, repo, ev.number).await {
         Ok(c) => {
-            let present = posted_revera_ids(&c, me);
+            let newer: Vec<GhComment> = c.into_iter().filter(|cm| cm.id > watermark).collect();
+            let present = posted_revera_ids(&newer, me);
             ids.iter().all(|id| present.contains(id))
         }
         Err(e) => {
-            tracing::warn!("could not reconcile inline review: {e:#}");
+            tracing::warn!(
+                "could not reconcile inline review: {}",
+                crate::redact::diagnostic(&format!("{e:#}"))
+            );
             false
         }
     }
