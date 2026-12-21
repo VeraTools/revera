@@ -3,9 +3,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
+
+const TMPFS_MAX_BYTES: &str = "67108864";
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(60);
 
 /// The complete environment of an exec'd child before profile-specific model
 /// credentials. PWD is also maintained by bubblewrap's --chdir. A test shell may
@@ -72,16 +76,21 @@ pub struct Output {
 
 fn base(proc: bool, net: bool) -> Command {
     let mut c = Command::new("/usr/bin/bwrap");
+    // Pass the curated environment via execve envp (never `--setenv` in argv)
+    // so model credentials stay in `/proc/<pid>/environ` (0400) instead of
+    // world-readable `/proc/<pid>/cmdline`.
     c.env_clear()
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (name, value) in FIXED_ENV {
+        c.env(name, value);
+    }
     c.args([
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
-        "--clearenv",
         "--cap-drop",
         "ALL",
         "--ro-bind",
@@ -104,6 +113,8 @@ fn base(proc: bool, net: bool) -> Command {
         "--dev-bind",
         "/dev/urandom",
         "/dev/urandom",
+        "--size",
+        TMPFS_MAX_BYTES,
         "--tmpfs",
         "/tmp",
         "--dir",
@@ -125,14 +136,29 @@ fn base(proc: bool, net: bool) -> Command {
             }
         }
     }
-    for (name, value) in FIXED_ENV {
-        c.args(["--setenv", name, value]);
-    }
     c.args(["--chdir", "/work"]);
     c
 }
 
+static PROBE_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, SandboxStatus)>>> =
+    OnceLock::new();
+
 pub async fn probe() -> SandboxStatus {
+    let cache = PROBE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    {
+        let guard = cache.lock().await;
+        if let Some((at, status)) = guard.as_ref()
+            && at.elapsed() < PROBE_CACHE_TTL
+        {
+            return status.clone();
+        }
+    }
+    let status = probe_uncached().await;
+    *cache.lock().await = Some((Instant::now(), status.clone()));
+    status
+}
+
+async fn probe_uncached() -> SandboxStatus {
     if !cfg!(target_os = "linux")
         || !Path::new("/usr/bin/bwrap").is_file()
         || !Path::new("/usr/bin/prlimit").is_file()
@@ -252,7 +278,7 @@ pub fn command(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result<C
         {
             return Err(Error::Profile("forbidden environment variable".into()));
         }
-        c.args(["--setenv", k, v]);
+        c.env(k, v);
     }
     c.args(["--remount-ro", "/", "--", "/usr/bin/prlimit"]);
     for (name, limit) in [
@@ -268,36 +294,53 @@ pub fn command(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result<C
     Ok(c)
 }
 
-async fn capture(mut pipe: impl AsyncRead + Unpin, cap: usize) -> std::io::Result<(Vec<u8>, bool)> {
-    let mut kept = Vec::new();
+async fn capture_into(
+    mut pipe: impl AsyncRead + Unpin,
+    cap: usize,
+    sink: Arc<Mutex<(Vec<u8>, bool)>>,
+) -> std::io::Result<()> {
     let mut buf = [0u8; 8192];
-    let mut truncated = false;
     loop {
         let n = pipe.read(&mut buf).await?;
         if n == 0 {
             break;
         }
-        let room = cap.saturating_sub(kept.len());
-        kept.extend_from_slice(&buf[..n.min(room)]);
-        truncated |= n > room;
+        let mut guard = sink
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let room = cap.saturating_sub(guard.0.len());
+        guard.0.extend_from_slice(&buf[..n.min(room)]);
+        guard.1 |= n > room;
     }
-    Ok((kept, truncated))
+    Ok(())
 }
 pub async fn run(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result<Output, Error> {
     let mut child = command(status, p, argv)?.spawn()?;
     let stdout = child.stdout.take().unwrap();
     let stderr = child.stderr.take().unwrap();
+    let out_buf = Arc::new(Mutex::new((Vec::new(), false)));
+    let err_buf = Arc::new(Mutex::new((Vec::new(), false)));
     let task = async {
-        let (exit, out, err) = tokio::try_join!(
+        let (exit, (), ()) = tokio::try_join!(
             child.wait(),
-            capture(stdout, 32 * 1024),
-            capture(stderr, 32 * 1024)
+            capture_into(stdout, 32 * 1024, out_buf.clone()),
+            capture_into(stderr, 32 * 1024, err_buf.clone())
         )?;
-        Ok::<_, std::io::Error>((exit, out, err))
+        Ok::<_, std::io::Error>(exit)
     };
     match tokio::time::timeout(p.limits.wall, task).await {
         Ok(result) => {
-            let (exit, (out, ot), (err, et)) = result?;
+            let exit = result?;
+            let (out, ot) = std::mem::take(
+                &mut *out_buf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let (err, et) = std::mem::take(
+                &mut *err_buf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
             Ok(Output {
                 code: exit.code(),
                 timed_out: false,
@@ -314,12 +357,33 @@ pub async fn run(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result
         }
         Err(_) => {
             child.kill().await?;
+            let (out, ot) = std::mem::take(
+                &mut *out_buf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let (err, et) = std::mem::take(
+                &mut *err_buf
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            let mut stderr = crate::text::excerpt_bytes(
+                &crate::redact::text(&String::from_utf8_lossy(&err)),
+                32 * 1024,
+            );
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str("wall-clock limit exceeded");
             Ok(Output {
                 code: None,
                 timed_out: true,
-                stdout: String::new(),
-                stderr: "wall-clock limit exceeded".into(),
-                truncated: false,
+                stdout: crate::text::excerpt_bytes(
+                    &crate::redact::text(&String::from_utf8_lossy(&out)),
+                    32 * 1024,
+                ),
+                stderr: crate::text::excerpt_bytes(&stderr, 32 * 1024),
+                truncated: ot || et,
             })
         }
     }

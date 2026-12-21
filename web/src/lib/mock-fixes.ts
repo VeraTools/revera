@@ -164,6 +164,7 @@ function record(id: string, state: FixState, index: number): FixRecord {
             { path: 'src/search/results.test.ts', status: 'added', additions: 4, deletions: 0 },
           ],
           bytes: patch.length,
+          sha256: 'a'.repeat(64),
           warnings: ['Tests cover the search handler, not the deployment environment.'],
           errors: [],
         }

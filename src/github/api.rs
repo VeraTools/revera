@@ -151,6 +151,24 @@ impl GitHubApi {
         a
     }
 
+    /// Constructor for short-lived installation tokens so they are registered as
+    /// expiring secrets rather than accumulating in the permanent redaction set.
+    pub fn with_base_expiring(base: &str, token: &str, lifetime: Duration) -> Self {
+        let http = crate::tls::with_bundled_roots(reqwest::Client::builder())
+            .user_agent("revera")
+            .timeout(Duration::from_secs(60))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap_or_default();
+        crate::redact::register_expiring(token, lifetime);
+        Self {
+            base: base.trim_end_matches('/').to_string(),
+            token: token.to_string(),
+            http,
+            retry: RetryPolicy::default(),
+        }
+    }
+
     /// Send once and parse a JSON body. Non-JSON success bodies are errors:
     /// a malformed acknowledgement must never read as success.
     async fn send_once(&self, req: reqwest::RequestBuilder) -> Result<(Value, Option<Duration>)> {

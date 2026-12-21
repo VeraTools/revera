@@ -28,9 +28,15 @@ pub async fn run(profile: &sandbox::Profile, command: &[String], tree_copy: &Pat
         };
     }
     let status = sandbox::probe().await;
+    let tree_copy = match std::fs::symlink_metadata(tree_copy) {
+        Ok(m) if !m.file_type().is_symlink() => tree_copy
+            .canonicalize()
+            .unwrap_or_else(|_| tree_copy.to_path_buf()),
+        _ => tree_copy.to_path_buf(),
+    };
     let p = sandbox::Profile {
         net: false,
-        binds_rw: vec![(tree_copy.into(), "/work".into())],
+        binds_rw: vec![(tree_copy, "/work".into())],
         limits: profile.limits.clone(),
         ..Default::default()
     };
@@ -59,6 +65,13 @@ pub async fn run_copy(
     tree: &Path,
     copy: &Path,
 ) -> anyhow::Result<TestResult> {
+    if command.is_empty() {
+        return Ok(TestResult {
+            outcome: Outcome::NotConfigured,
+            output: None,
+            reason: None,
+        });
+    }
     workspace::copy_tree(tree, copy)?;
     let result = run(profile, command, copy).await;
     std::fs::remove_dir_all(copy)?;

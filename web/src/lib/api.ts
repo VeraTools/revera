@@ -171,7 +171,13 @@ export const api = {
   fixAction: (
     id: string,
     action: FixAction,
-    body?: { once?: boolean; delivery?: FixDelivery; note?: string },
+    body?: {
+      once?: boolean;
+      delivery?: FixDelivery;
+      note?: string;
+      attempt?: number;
+      patch_sha256?: string;
+    },
   ) => request<{ fix: FixRecord }>(`/api/fixes/${encodeURIComponent(id)}/${action}`, 'POST', body),
   fixArtifact: (id: string, artifact: 'patch.diff' | 'instructions.md') =>
     request<string>(`/api/fixes/${encodeURIComponent(id)}/${artifact}`),

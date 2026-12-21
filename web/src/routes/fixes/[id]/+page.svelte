@@ -88,7 +88,11 @@
         detail.fix.id,
         which,
         which === 'approve'
-          ? { delivery }
+          ? {
+              delivery,
+              attempt: detail.fix.attempt,
+              ...(detail.fix.patch?.sha256 ? { patch_sha256: detail.fix.patch.sha256 } : {}),
+            }
           : which === 'confirm'
             ? { once: !executionEnabled && once }
             : which === 'regenerate'
