@@ -222,7 +222,7 @@ pub fn checked_suggestion(
                 || v.contains("<!--")
                 || crate::redact::text(v).as_ref() != v.as_str()
         })
-        || crate::tools::glob_set(crate::config::SENSITIVE_GLOBS).is_match(&f.file)
+        || crate::tools::is_sensitive_path(&f.file)
     {
         return None;
     }

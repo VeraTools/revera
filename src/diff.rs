@@ -49,7 +49,8 @@ impl DiffSet {
     pub fn file(&self, path: &str) -> Option<&FileDiff> {
         self.files
             .iter()
-            .find(|f| f.new_path == path || f.old_path == path)
+            .find(|f| f.new_path == path)
+            .or_else(|| self.files.iter().find(|f| f.old_path == path))
     }
 
     pub fn head_side_lines(&self, path: &str) -> BTreeSet<u32> {
@@ -77,7 +78,7 @@ impl DiffSet {
                 .iter()
                 .any(|l| l.new_no == Some(line) && l.kind != DiffLineKind::Del);
             if in_range {
-                return Some(Self::render_hunk(f, h));
+                return Some(Self::render_hunk_around(f, h, Some(line)));
             }
         }
         None
@@ -107,7 +108,7 @@ impl DiffSet {
                 return Ok(format!(
                     "Requested line {path}:{line} is outside the diff; showing head-side range {}.\n{}",
                     Self::head_range(h),
-                    Self::render_hunk(f, h)
+                    Self::render_hunk_around(f, h, Some(line))
                 ));
             }
         }
@@ -141,12 +142,37 @@ impl DiffSet {
         }
     }
 
-    fn render_hunk(f: &FileDiff, h: &Hunk) -> String {
+    fn render_hunk_around(f: &FileDiff, h: &Hunk, target: Option<u32>) -> String {
+        const MAX_HUNK_LINES: usize = 200;
+        const WINDOW_HALF: usize = 80;
         let mut s = format!(
             "@@ -{},{} +{},{} @@ {}\n",
             h.old_start, h.old_len, h.new_start, h.new_len, f.new_path
         );
-        for l in &h.lines {
+        let (slice, before, after) = if h.lines.len() > MAX_HUNK_LINES
+            && let Some(line) = target
+        {
+            let center = h
+                .lines
+                .iter()
+                .position(|l| l.new_no == Some(line))
+                .unwrap_or_else(|| {
+                    h.lines
+                        .iter()
+                        .enumerate()
+                        .min_by_key(|(_, l)| l.new_no.map_or(u32::MAX, |n| n.abs_diff(line)))
+                        .map_or(0, |(i, _)| i)
+                });
+            let start = center.saturating_sub(WINDOW_HALF);
+            let end = (center + WINDOW_HALF + 1).min(h.lines.len());
+            (&h.lines[start..end], start, h.lines.len() - end)
+        } else {
+            (h.lines.as_slice(), 0, 0)
+        };
+        if before > 0 {
+            s.push_str(&format!("...[{before} earlier hunk lines omitted]\n"));
+        }
+        for l in slice {
             let (pfx, nums) = match l.kind {
                 DiffLineKind::Add => ('+', format!("    ->{}", l.new_no.unwrap_or(0))),
                 DiffLineKind::Del => ('-', format!("{}->    ", l.old_no.unwrap_or(0))),
@@ -156,6 +182,9 @@ impl DiffSet {
                 ),
             };
             s.push_str(&format!("{} {:>12} {}\n", pfx, nums, l.text));
+        }
+        if after > 0 {
+            s.push_str(&format!("...[{after} later hunk lines omitted]\n"));
         }
         s
     }
@@ -181,15 +210,24 @@ impl DiffSet {
         let mut used = 0usize;
         for i in order {
             let f = &self.files[i];
-            let bytes = Self::render_file(f).len();
+            let bytes = Self::render_file_len(f);
             if used.saturating_add(bytes) <= max_bytes {
                 selected[i] = true;
                 used += bytes;
             } else {
-                used = used.saturating_add(Self::omitted_note(f).len());
+                used = used.saturating_add(Self::omitted_note_len(f));
             }
         }
         selected
+    }
+
+    fn omitted_note_len(f: &FileDiff) -> usize {
+        "diff --git a/".len()
+            + f.old_path.len()
+            + " b/".len()
+            + f.new_path.len()
+            + "\n[file diff omitted: exceeds max_diff_bytes; hunks still available through diff_context]\n"
+                .len()
     }
 
     fn omitted_note(f: &FileDiff) -> String {
@@ -199,17 +237,83 @@ impl DiffSet {
         )
     }
 
-    /// Render truncated to `max_bytes` (per-file note when a file doesn't fit).
+    /// Render truncated to `max_bytes` (per-file note when a file doesn't fit,
+    /// collapsing excess omission notices into a single summary when many files
+    /// are omitted so the rendered diff stays bounded).
     pub fn render_truncated(&self, max_bytes: usize) -> String {
-        let mut s = String::new();
-        for (f, selected) in self.files.iter().zip(self.selected_files(max_bytes)) {
-            s.push_str(&if selected {
-                Self::render_file(f)
+        let selected = self.selected_files(max_bytes);
+        let selected_bytes: usize = self
+            .files
+            .iter()
+            .zip(&selected)
+            .filter(|(_, keep)| **keep)
+            .map(|(f, _)| Self::render_file_len(f))
+            .sum();
+        let omitted_total = selected.iter().filter(|&&keep| !keep).count();
+        let mut s = String::with_capacity(selected_bytes.min(max_bytes));
+        let mut extra_omitted = 0usize;
+        let mut notice_budget = max_bytes.saturating_sub(selected_bytes);
+        // Preserve per-file omission notes for small PRs; on very wide PRs,
+        // bound omission notices to the remaining byte budget with one trailer.
+        const SMALL_OMIT_LIMIT: usize = 20;
+        const TRAILER_RESERVE: usize = 96;
+        for (f, keep) in self.files.iter().zip(selected) {
+            if keep {
+                s.push_str(&Self::render_file(f));
+            } else if omitted_total <= SMALL_OMIT_LIMIT {
+                s.push_str(&Self::omitted_note(f));
             } else {
-                Self::omitted_note(f)
-            });
+                let note = Self::omitted_note(f);
+                if extra_omitted == 0
+                    && note.len() <= notice_budget
+                    && notice_budget - note.len() >= TRAILER_RESERVE
+                {
+                    s.push_str(&note);
+                    notice_budget -= note.len();
+                } else {
+                    extra_omitted += 1;
+                }
+            }
+        }
+        if extra_omitted > 0 {
+            let trailer = format!(
+                "...[{extra_omitted} more file(s) omitted: exceeds max_diff_bytes; use diff_context or read_file]\n"
+            );
+            s.push_str(&trailer);
         }
         s
+    }
+
+    fn decimal_len(mut n: u32) -> usize {
+        if n == 0 {
+            return 1;
+        }
+        let mut d = 0;
+        while n > 0 {
+            d += 1;
+            n /= 10;
+        }
+        d
+    }
+
+    fn render_file_len(f: &FileDiff) -> usize {
+        let mut total =
+            "diff --git a/".len() + f.old_path.len() + " b/".len() + f.new_path.len() + 1;
+        for h in &f.hunks {
+            total += 4
+                + Self::decimal_len(h.old_start)
+                + 1
+                + Self::decimal_len(h.old_len)
+                + 2
+                + Self::decimal_len(h.new_start)
+                + 1
+                + Self::decimal_len(h.new_len)
+                + 4;
+            for l in &h.lines {
+                total += 1 + l.text.len() + 1;
+            }
+        }
+        total
     }
 
     fn render_file(f: &FileDiff) -> String {
@@ -544,9 +648,13 @@ pub fn parse_unified(text: &str) -> DiffSet {
     let mut hunk: Option<Hunk> = None;
     let mut old_no = 0u32;
     let mut new_no = 0u32;
+    let mut rem_old = 0u32;
+    let mut rem_new = 0u32;
 
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
+    for raw in text.lines() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        let in_hunk_body = hunk.is_some() && (rem_old > 0 || rem_new > 0);
+        if !in_hunk_body && let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(mut f) = cur.take() {
                 if let Some(h) = hunk.take() {
                     f.hunks.push(h);
@@ -564,9 +672,56 @@ pub fn parse_unified(text: &str) -> DiffSet {
                 status: FileStatus::Modified,
                 hunks: vec![],
             });
+            rem_old = 0;
+            rem_new = 0;
             continue;
         }
         let Some(f) = cur.as_mut() else { continue };
+        if in_hunk_body {
+            if let Some(h) = hunk.as_mut() {
+                if line.starts_with('\\') {
+                    // "\ No newline at end of file" — annotate previous line, skip.
+                    continue;
+                }
+                let (kind, text) = match line.as_bytes().first() {
+                    Some(b'+') => (DiffLineKind::Add, &line[1..]),
+                    Some(b'-') => (DiffLineKind::Del, &line[1..]),
+                    _ => (DiffLineKind::Ctx, line.strip_prefix(' ').unwrap_or(line)),
+                };
+                let (o, n) = match kind {
+                    DiffLineKind::Add => {
+                        let r = (None, Some(new_no));
+                        new_no += 1;
+                        rem_new = rem_new.saturating_sub(1);
+                        r
+                    }
+                    DiffLineKind::Del => {
+                        let r = (Some(old_no), None);
+                        old_no += 1;
+                        rem_old = rem_old.saturating_sub(1);
+                        r
+                    }
+                    DiffLineKind::Ctx => {
+                        let r = (Some(old_no), Some(new_no));
+                        old_no += 1;
+                        new_no += 1;
+                        rem_old = rem_old.saturating_sub(1);
+                        rem_new = rem_new.saturating_sub(1);
+                        r
+                    }
+                };
+                h.lines.push(DiffLine {
+                    kind,
+                    old_no: o,
+                    new_no: n,
+                    text: text.to_string(),
+                });
+            }
+            continue;
+        }
+        if line.starts_with('\\') && hunk.is_some() {
+            continue;
+        }
         if let Some(p) = line.strip_prefix("rename from ") {
             f.old_path = normalize_diff_path(p);
             continue;
@@ -585,7 +740,7 @@ pub fn parse_unified(text: &str) -> DiffSet {
             continue;
         }
         if line.starts_with("--- ") {
-            let p = line.trim_start_matches("-").trim();
+            let p = line.trim_start_matches('-').trim();
             if p != "/dev/null" {
                 f.old_path = normalize_diff_path(p);
             } else {
@@ -594,7 +749,7 @@ pub fn parse_unified(text: &str) -> DiffSet {
             continue;
         }
         if line.starts_with("+++ ") {
-            let p = line.trim_start_matches("+").trim();
+            let p = line.trim_start_matches('+').trim();
             if p != "/dev/null" {
                 f.new_path = normalize_diff_path(p);
             } else {
@@ -609,6 +764,8 @@ pub fn parse_unified(text: &str) -> DiffSet {
                 }
                 old_no = os;
                 new_no = ns;
+                rem_old = ol;
+                rem_new = nl;
                 hunk = Some(Hunk {
                     old_start: os,
                     old_len: ol,
@@ -618,41 +775,6 @@ pub fn parse_unified(text: &str) -> DiffSet {
                 });
             }
             continue;
-        }
-        if let Some(h) = hunk.as_mut() {
-            if line.starts_with('\\') {
-                // "\ No newline at end of file" — annotate previous line, skip.
-                continue;
-            }
-            let (kind, text) = match line.as_bytes().first() {
-                Some(b'+') => (DiffLineKind::Add, &line[1..]),
-                Some(b'-') => (DiffLineKind::Del, &line[1..]),
-                _ => (DiffLineKind::Ctx, line.strip_prefix(' ').unwrap_or(line)),
-            };
-            let (o, n) = match kind {
-                DiffLineKind::Add => {
-                    let r = (None, Some(new_no));
-                    new_no += 1;
-                    r
-                }
-                DiffLineKind::Del => {
-                    let r = (Some(old_no), None);
-                    old_no += 1;
-                    r
-                }
-                DiffLineKind::Ctx => {
-                    let r = (Some(old_no), Some(new_no));
-                    old_no += 1;
-                    new_no += 1;
-                    r
-                }
-            };
-            h.lines.push(DiffLine {
-                kind,
-                old_no: o,
-                new_no: n,
-                text: text.to_string(),
-            });
         }
     }
     if let Some(f) = cur.take() {

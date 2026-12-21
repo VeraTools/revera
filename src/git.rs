@@ -38,6 +38,8 @@ fn git_cmd(repo: &Path) -> Command {
 }
 
 /// Run a git command with bounded time and output; returns (status, stdout, stderr).
+/// Drains stderr to EOF (retaining up to 64 KiB) and kills the child immediately
+/// on stdout overflow so pipes never deadlock.
 async fn run_bounded(mut cmd: Command, what: &str) -> Result<(Option<i32>, Vec<u8>, String)> {
     let mut child = cmd
         .spawn()
@@ -45,47 +47,70 @@ async fn run_bounded(mut cmd: Command, what: &str) -> Result<(Option<i32>, Vec<u
     let mut stdout = child.stdout.take().context("git stdout")?;
     let mut stderr = child.stderr.take().context("git stderr")?;
     let work = async {
-        let mut out = Vec::new();
-        let mut err = Vec::new();
-        let read_out = async {
+        let read_out = async move {
+            let mut out = Vec::new();
             let mut buf = vec![0u8; 64 * 1024];
             loop {
                 let n = stdout.read(&mut buf).await?;
                 if n == 0 {
-                    return Ok::<bool, std::io::Error>(false);
+                    return Ok::<(bool, Vec<u8>), std::io::Error>((false, out));
                 }
                 if out.len() + n > GIT_MAX_OUTPUT {
-                    return Ok(true);
+                    return Ok((true, out));
                 }
                 out.extend_from_slice(&buf[..n]);
             }
         };
-        let read_err = async {
-            let mut buf = Vec::new();
-            (&mut stderr).take(64 * 1024).read_to_end(&mut buf).await?;
-            err = buf;
-            Ok::<(), std::io::Error>(())
+        let read_err = async move {
+            let mut err = Vec::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let n = stderr.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok::<Vec<u8>, std::io::Error>(err);
+                }
+                if err.len() < 64 * 1024 {
+                    let keep = (64 * 1024 - err.len()).min(n);
+                    err.extend_from_slice(&buf[..keep]);
+                }
+            }
         };
-        let (over, _) = tokio::try_join!(read_out, read_err)?;
-        Ok::<(bool, Vec<u8>, Vec<u8>), std::io::Error>((over, out, err))
+        tokio::pin!(read_out);
+        tokio::pin!(read_err);
+        let mut err_done: Option<Vec<u8>> = None;
+        let (over, out, err) = loop {
+            tokio::select! {
+                res = &mut read_out => {
+                    let (over, out) = res?;
+                    if over {
+                        let _ = child.kill().await;
+                        let _ = child.wait().await;
+                        return Ok::<(bool, Option<i32>, Vec<u8>, Vec<u8>), std::io::Error>((true, None, out, err_done.unwrap_or_default()));
+                    }
+                    let err = match err_done {
+                        Some(e) => e,
+                        None => read_err.await?,
+                    };
+                    break (false, out, err);
+                }
+                res = &mut read_err, if err_done.is_none() => {
+                    err_done = Some(res?);
+                }
+            }
+        };
+        let status = child.wait().await?;
+        Ok((over, status.code(), out, err))
     };
-    let (over, out, err) = match tokio::time::timeout(GIT_TIMEOUT, work).await {
+    let (over, code, out, err) = match tokio::time::timeout(GIT_TIMEOUT, work).await {
         Ok(r) => r.with_context(|| format!("{what}: reading output"))?,
         Err(_) => {
-            let _ = child.kill().await;
             bail!("{what} timed out after {}s", GIT_TIMEOUT.as_secs());
         }
     };
     if over {
-        let _ = child.kill().await;
         bail!("{what} output exceeds {} bytes", GIT_MAX_OUTPUT);
     }
-    let status = child.wait().await?;
-    Ok((
-        status.code(),
-        out,
-        String::from_utf8_lossy(&err).trim().to_string(),
-    ))
+    Ok((code, out, String::from_utf8_lossy(&err).trim().to_string()))
 }
 
 async fn git(repo: &Path, args: &[&str]) -> Result<String> {
@@ -168,7 +193,7 @@ pub async fn read_blob_with_env(
     }
     let listing = git_with_env(
         repo,
-        &["ls-tree", "-z", "--full-tree", rev, "--", path],
+        &["ls-tree", "-z", "-l", "--full-tree", rev, "--", path],
         env,
     )
     .await?;
@@ -181,15 +206,12 @@ pub async fn read_blob_with_env(
         return Ok(None);
     }
     let mut parts = meta.split_whitespace();
-    let (mode, kind, oid) = (parts.next(), parts.next(), parts.next());
+    let (mode, kind, oid, size_str) = (parts.next(), parts.next(), parts.next(), parts.next());
     if kind != Some("blob") || !matches!(mode, Some("100644") | Some("100755")) {
         return Ok(None);
     }
     let oid = oid.context("malformed ls-tree output")?;
-    let size: usize = git_with_env(repo, &["cat-file", "-s", oid], env)
-        .await?
-        .trim()
-        .parse()?;
+    let size: usize = size_str.context("malformed ls-tree size")?.parse()?;
     if size > max_bytes {
         bail!("{path} at {rev} is {size} bytes (limit {max_bytes})");
     }
@@ -357,44 +379,86 @@ pub async fn diff(repo: &Path, base: &str, head: &str) -> Result<String> {
             "--no-color",
             "--no-ext-diff",
             "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--no-relative",
             "--unified=3",
             "--end-of-options",
             &mb,
             head,
+            "--",
         ],
     )
     .await
 }
 
-/// `git patch-id --stable` of the base...head diff.
-pub async fn patch_id(repo: &Path, base: &str, head: &str) -> Result<String> {
-    let diff_text = diff(repo, base, head).await?;
+/// `git patch-id --stable` of an already-computed unified diff, piped
+/// concurrently inside `GIT_TIMEOUT` so stdin/stdout never deadlock.
+pub async fn patch_id_of_diff(repo: &Path, diff_text: &str) -> Result<String> {
+    use tokio::io::AsyncWriteExt;
     let mut child = git_cmd(repo)
         .args(["patch-id", "--stable"])
         .stdin(Stdio::piped())
         .spawn()
         .context("git patch-id")?;
-    use tokio::io::AsyncWriteExt;
-    child
-        .stdin
-        .as_mut()
-        .unwrap()
-        .write_all(diff_text.as_bytes())
-        .await
-        .context("feed diff to patch-id")?;
-    drop(child.stdin.take());
-    let out = child.wait_with_output().await?;
-    if !out.status.success() {
+    let mut stdin = child.stdin.take().context("git patch-id stdin")?;
+    let mut stdout = child.stdout.take().context("git patch-id stdout")?;
+    let mut stderr = child.stderr.take().context("git patch-id stderr")?;
+    let bytes = diff_text.as_bytes();
+    let work = async {
+        let write_in = async {
+            if let Err(e) = stdin.write_all(bytes).await
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(e);
+            }
+            drop(stdin);
+            Ok::<(), std::io::Error>(())
+        };
+        let read_out = async {
+            let mut out = Vec::new();
+            (&mut stdout).take(64 * 1024).read_to_end(&mut out).await?;
+            Ok::<Vec<u8>, std::io::Error>(out)
+        };
+        let read_err = async {
+            let mut err = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                let n = stderr.read(&mut buf).await?;
+                if n == 0 {
+                    return Ok::<Vec<u8>, std::io::Error>(err);
+                }
+                if err.len() < 64 * 1024 {
+                    let keep = (64 * 1024 - err.len()).min(n);
+                    err.extend_from_slice(&buf[..keep]);
+                }
+            }
+        };
+        let (_, out, err) = tokio::try_join!(write_in, read_out, read_err)?;
+        let status = child.wait().await?;
+        Ok::<(std::process::ExitStatus, Vec<u8>, Vec<u8>), std::io::Error>((status, out, err))
+    };
+    let (status, out, err) = match tokio::time::timeout(GIT_TIMEOUT, work).await {
+        Ok(r) => r.context("git patch-id I/O")?,
+        Err(_) => bail!("git patch-id timed out after {}s", GIT_TIMEOUT.as_secs()),
+    };
+    if !status.success() {
         bail!(
             "git patch-id failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
+            String::from_utf8_lossy(&err).trim()
         );
     }
-    Ok(String::from_utf8_lossy(&out.stdout)
+    Ok(String::from_utf8_lossy(&out)
         .split_whitespace()
         .next()
         .unwrap_or("")
         .to_string())
+}
+
+/// `git patch-id --stable` of the base...head diff.
+pub async fn patch_id(repo: &Path, base: &str, head: &str) -> Result<String> {
+    let diff_text = diff(repo, base, head).await?;
+    patch_id_of_diff(repo, &diff_text).await
 }
 
 /// Tree object id of `rev` — identifies exact content regardless of
@@ -409,6 +473,112 @@ fn exclude_pathspecs(exclude: &[String]) -> Vec<String> {
         .filter(|g| !g.trim().is_empty())
         .map(|g| format!(":(exclude,glob){g}"))
         .collect()
+}
+
+/// `git grep -n -I -E` over tracked files at `rev` (or the checked-out tree
+/// when `rev` is `None`), streaming output so callers can stop after enough
+/// eligible matches without buffering up to 256 MiB.
+pub async fn grep_at<F>(
+    repo: &Path,
+    rev: Option<&str>,
+    pattern: &str,
+    path_glob: Option<&str>,
+    exclude: &[String],
+    limit: usize,
+    mut allow_path: F,
+) -> Result<(Vec<String>, bool)>
+where
+    F: FnMut(&str) -> bool,
+{
+    use tokio::io::AsyncBufReadExt;
+    let mut args: Vec<String> = vec![
+        "grep".into(),
+        "-n".into(),
+        "-I".into(),
+        "-E".into(),
+        "--no-color".into(),
+        "-z".into(),
+        "-e".into(),
+        pattern.to_string(),
+    ];
+    if let Some(r) = rev {
+        if !is_oid(r) {
+            bail!("git grep requires a resolved object id");
+        }
+        args.push(r.to_string());
+    }
+    args.push("--".into());
+    match path_glob {
+        Some(g) if !g.trim().is_empty() => args.push(format!(":(glob){g}")),
+        _ => args.push(".".into()),
+    }
+    args.extend(exclude_pathspecs(exclude));
+    let mut cmd = git_cmd(repo);
+    cmd.args(&args);
+    let mut child = cmd.spawn().context("failed to run git grep")?;
+    let stdout = child.stdout.take().context("git grep stdout")?;
+    let mut stderr = child.stderr.take().context("git grep stderr")?;
+    let mut reader = tokio::io::BufReader::new(stdout);
+    let mut kept = Vec::new();
+    let mut more = false;
+    let mut buf = Vec::new();
+    let rev_prefix = rev.map(|r| format!("{r}:"));
+    let read_err = tokio::spawn(async move {
+        let mut err = Vec::new();
+        let mut b = [0u8; 4096];
+        loop {
+            match stderr.read(&mut b).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if err.len() < 64 * 1024 {
+                        let keep = (64 * 1024 - err.len()).min(n);
+                        err.extend_from_slice(&b[..keep]);
+                    }
+                }
+            }
+        }
+        err
+    });
+    loop {
+        buf.clear();
+        let n = reader.read_until(b'\n', &mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        let line = String::from_utf8_lossy(&buf);
+        let line = line.trim_end_matches(['\r', '\n']);
+        // With `-z`, git grep emits `<rev>:<path>\0<line>\0<text>` (or `<path>\0<line>\0<text>`).
+        let mut parts = line.splitn(3, '\0');
+        let Some(raw_path) = parts.next() else {
+            continue;
+        };
+        let Some(lineno) = parts.next() else {
+            continue;
+        };
+        let text = parts.next().unwrap_or("");
+        let path = match &rev_prefix {
+            Some(pfx) => raw_path.strip_prefix(pfx.as_str()).unwrap_or(raw_path),
+            None => raw_path,
+        };
+        if !allow_path(path) {
+            continue;
+        }
+        if kept.len() >= limit {
+            more = true;
+            let _ = child.kill().await;
+            break;
+        }
+        kept.push(format!("{path}:{lineno}:{text}"));
+    }
+    let status = child.wait().await?;
+    let err = read_err.await.unwrap_or_default();
+    if more {
+        return Ok((kept, true));
+    }
+    match status.code() {
+        Some(0) | Some(1) => Ok((kept, false)),
+        _ => bail!("git grep failed: {}", String::from_utf8_lossy(&err).trim()),
+    }
 }
 
 /// `git grep -n -I -E` over tracked files at the checked-out head, honouring
@@ -445,9 +615,9 @@ pub async fn grep(
 }
 
 /// Tracked files at the checked-out head matching an optional glob, honouring
-/// exclusion globs.
+/// exclusion globs. Uses `-z` so non-ASCII filenames are never C-quoted.
 pub async fn ls_files(repo: &Path, glob: Option<&str>, exclude: &[String]) -> Result<Vec<String>> {
-    let mut args: Vec<String> = vec!["ls-files".into(), "--".into()];
+    let mut args: Vec<String> = vec!["ls-files".into(), "-z".into(), "--".into()];
     match glob {
         Some(g) if !g.trim().is_empty() => args.push(format!(":(glob){g}")),
         _ => args.push(".".into()),
@@ -455,7 +625,11 @@ pub async fn ls_files(repo: &Path, glob: Option<&str>, exclude: &[String]) -> Re
     args.extend(exclude_pathspecs(exclude));
     let argv: Vec<&str> = args.iter().map(String::as_str).collect();
     let out = git(repo, &argv).await?;
-    Ok(out.lines().map(|l| l.to_string()).collect())
+    Ok(out
+        .split('\0')
+        .filter(|l| !l.is_empty())
+        .map(|l| l.to_string())
+        .collect())
 }
 
 pub fn repo_root(p: &Path) -> PathBuf {

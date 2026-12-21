@@ -27,11 +27,16 @@ pub fn ensure_dir(root: &Path, rel_dir: &Path) -> Result<PathBuf> {
     for comp in rel_dir.components() {
         match comp {
             std::path::Component::Normal(c) => cur.push(c),
+            std::path::Component::CurDir => continue,
             _ => bail!("{} is not a plain relative path", rel_dir.display()),
         }
         check_dir(&cur)?;
-        if !cur.exists() {
-            std::fs::create_dir(&cur).with_context(|| format!("create {}", cur.display()))?;
+        if let Err(e) = std::fs::create_dir(&cur) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                check_dir(&cur)?;
+            } else {
+                return Err(e).with_context(|| format!("create {}", cur.display()));
+            }
         }
     }
     Ok(cur)
@@ -44,7 +49,9 @@ pub fn check_regular_target(p: &Path) -> Result<()> {
             bail!("{} is a symlink; refusing to replace it", p.display())
         }
         Ok(m) if !m.is_file() => bail!("{} exists and is not a regular file", p.display()),
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("stat {}", p.display())),
     }
 }
 
@@ -113,21 +120,36 @@ pub fn write_repo_file(root: &Path, rel: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_in(&dir, name, bytes)
 }
 
+fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// Write a caller-chosen output path (`--out`). Relative paths, and
 /// absolute paths inside `root`, get the same symlink checks as state
 /// files; other absolute paths are the operator's explicit choice, but the
 /// final component must still not be a symlink.
 pub fn write_output(root: &Path, out: &Path, bytes: &[u8]) -> Result<()> {
     if out.is_absolute() {
+        let norm_out = lexical_normalize(out);
         let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         for r in [root, canon_root.as_path()] {
-            if let Ok(rel) = out.strip_prefix(r) {
+            if let Ok(rel) = norm_out.strip_prefix(r) {
                 return write_repo_file(r, rel, bytes);
             }
         }
-        let dir = out.parent().context("output path has no parent")?;
+        let dir = norm_out.parent().context("output path has no parent")?;
         std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let name = out
+        let name = norm_out
             .file_name()
             .and_then(|n| n.to_str())
             .context("output path has no file name")?;
