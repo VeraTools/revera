@@ -3,7 +3,14 @@
 See the [retrieval reference](../../../docs/configuration.md#vera) for all keys.
 
 Lexical search over the PR head is always on. Add Vera for semantic search
-and references on larger repositories:
+and references on larger repositories. On-device backends need no API key:
+
+```yaml
+vera:
+  backend: blink-code            # zero-key on-device int8 (or `local` for Potion Code)
+```
+
+Or use a hosted API backend:
 
 ```yaml
 vera:

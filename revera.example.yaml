@@ -36,16 +36,19 @@ models:
 #   guidance: review               # off | review | agents | skills
 
 # Optional: semantic repository retrieval through Vera, on top of the
-# built-in lexical search. Needs the `vera` binary (the Action installs it)
-# and an embedding endpoint for this API-backend example. The larger-repository
-# comparison found one more defect than lexical search on a ~50k-line repository;
-# the evidence is limited (docs/evaluation.md).
+# built-in lexical search. Needs the `vera` binary (the Action installs it).
+# On-device backends (`blink-code`, or `local` for Potion Code) need no
+# embedding endpoint or API key; `api` sends chunks to an OpenAI-compatible
+# embedding endpoint. The larger-repository comparison found one more defect
+# than lexical search on a ~50k-line repository; evidence is limited (docs/evaluation.md).
 # vera:
-#   backend: api
-#   embedding:
-#     base_url: https://api.example.com/v1
-#     model: your-embedding-model
-#     api_key_env: EMBEDDING_API_KEY
+#   backend: blink-code            # blink-code | local | api
+#
+#   # For backend: api, also configure:
+#   # embedding:
+#   #   base_url: https://api.example.com/v1
+#   #   model: your-embedding-model
+#   #   api_key_env: EMBEDDING_API_KEY
 
 # Optional external evidence. Off by default. Queries go to Exa, a third party.
 # Private or unknown repositories (including local CLI runs) also need
@@ -59,4 +62,4 @@ models:
 
 # Built-in quick/deep profiles need no YAML. Use --profile quick or --profile deep
 # in the CLI, the Action's profile input, or the GitHub App's review mode.
-# They keep validation on and do not change the configured strategy.
+# They keep validation on; deep also switches baseline to a five-lane panel.

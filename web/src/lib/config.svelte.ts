@@ -42,6 +42,7 @@ export class ConfigDocument {
   }
   replace(yaml: string) {
     this.document = parseDocument(yaml);
+    this.stashedTuning = [];
     this.yaml = yaml;
     this.errors = this.document.errors.map((error) => error.message);
     this.revision++;

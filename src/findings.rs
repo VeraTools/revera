@@ -293,8 +293,11 @@ fn titles_similar(a: &str, b: &str) -> bool {
     let (a, b) = (a.to_lowercase(), b.to_lowercase());
     let total = words(&a).count().max(words(&b).count());
     let a: std::collections::HashSet<_> = words(&a).collect();
-    let b = words(&b).collect();
-    total > 0 && a.intersection(&b).count() * 5 >= total * 3
+    let b: std::collections::HashSet<_> = words(&b).collect();
+    if a.is_empty() || b.is_empty() {
+        return false;
+    }
+    a == b || a.intersection(&b).count() * 5 >= total * 3
 }
 
 /// Merge candidates: same file and (same defect_key OR overlapping line ranges

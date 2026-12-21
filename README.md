@@ -13,9 +13,11 @@ your pull request has been confirmed against the code.
 
 An investigator reads the change and proposes defects. A validator starts a
 new conversation for each finding and must establish it from the code before
-it can post. In our evaluation, the default setup posted no false positives
-across 13 small test repositories, using the same model for both roles. That
-is a small sample, not a guarantee. [Results and caveats](docs/evaluation.md).
+it can post. In our initial evaluation across 13 small test repositories,
+the default setup posted no false positives (same model for both roles); in a
+later 38-case held-out real-bug evaluation it reported 58/66 defects with 1 of
+16 clean runs receiving an inline comment. Both are small samples, not
+guarantees. [Results and caveats](docs/evaluation.md).
 
 Hosted AI reviewers usually pick the model for you and charge per seat. With
 Revera you use your own models and keys. It supports OpenAI-compatible endpoints,

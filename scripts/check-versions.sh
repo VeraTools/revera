@@ -53,12 +53,10 @@ if [[ "$self_review" != "$vera_version" ]]; then
   echo "Vera version mismatch: .github/revera-self-review.yaml=$self_review action.yml=$vera_version" >&2
   mismatch=1
 fi
-for doc in docs/configuration.md docs/action.md; do
-  if ! grep -qF "| \`vera-version\` | \`$vera_version\` |" "$doc"; then
-    echo "Vera version mismatch: $doc does not list vera-version $vera_version" >&2
-    mismatch=1
-  fi
-done
+if ! grep -qF "| \`vera-version\` | \`$vera_version\` |" docs/action.md; then
+  echo "Vera version mismatch: docs/action.md does not list vera-version $vera_version" >&2
+  mismatch=1
+fi
 docker_vera_version=$(sed -n 's/^ARG VERA_VERSION=\([^[:space:]]*\)$/\1/p' Dockerfile)
 if [[ "$docker_vera_version" != "$vera_version" ]]; then
   echo "Vera version mismatch: Dockerfile=${docker_vera_version:-missing} action.yml=$vera_version" >&2

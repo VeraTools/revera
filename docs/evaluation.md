@@ -9,6 +9,13 @@ means a true defect found, FN a missed defect, and FP a reported finding
 judged wrong. LOC means lines of code; a rep is one repeated run. Model
 names and configuration labels below identify the routes used for those runs.
 
+**Jump to results:**
+- [Held-out real bugs (2026-10-31)](#recall-and-clean-commit-precision-on-held-out-real-bugs-2026-10-31) — latest 38-case SZZ evaluation across Python, Go, Rust, and TypeScript
+- [Strategy and model comparisons](#strategy-and-retrieval-comparison-meta-muse-spark-on-every-route) — `baseline` vs `delegated` vs `panel`, Vera vs lexical, and model matrix
+- [Frozen-candidate harness](#frozen-candidate-harness) — replaying one candidate set across validators
+- [Opt-in web search](#opt-in-web-search) — paired Exa evaluation
+- [What a fair next evaluation looks like](#what-a-fair-next-evaluation-looks-like)
+
 ## Method
 
 - **Corpora.** `eval/build-corpus.sh` and `eval/build-corpus-hard.sh` build
@@ -161,7 +168,7 @@ Large subset (ripgrep cases, 1 rep, `agent_max_seconds: 300`):
 
 ## Frozen-candidate harness
 
-`eval/frozen.py` implements item 1 below. Capture candidates once with a
+`eval/frozen.py` evaluates multiple validator configurations against one frozen candidate set. Capture candidates once with a
 `review.validate: false` config (the report's `findings[]` are then
 unvalidated candidates; a validated report is refused), then:
 
@@ -292,7 +299,7 @@ variable scenarios (g1, g6): 30 scored reviews.
 g7 shows that guidance text can make the investigator drop a real
 high-severity finding while the run still reports `complete`.
 
-### E3: current engine end to end
+### E3: v0.4 engine end to end
 
 M1-glm routes (investigator GLM `glm-5.3` at `reasoning: max`, validator
 `glm-5.3-flash`), default budgets (`agent_max_seconds: 300`), warm Vera
@@ -366,7 +373,7 @@ the introducing commit's own message, which predates the fix).
 defects matched by an accepted finding, whether it was posted inline or
 listed in the summary; precision counts inline comments only.
 
-All configs ran the same models (`factory/glm-5.3` investigator,
+All configs ran the same models (Z.ai GLM `glm-5.3` investigator,
 `glm-5.3-flash` validator, Vera off) on 38 cases × 2 reps. P0 and P1 ran
 at the same time; P2 ran later on the final code, so endpoint load
 differs:
@@ -492,6 +499,7 @@ They do not establish a benefit for adding more local tools.
 | Tools | Evidence and limits |
 |---|---|
 | `read_file`, `list_changed_files`, `diff_context` | Numbered head code, changed-file inventory and diff hunks; no arbitrary untouched-base reads |
+| `read_skill` | Optional base-commit repository skills when `review.guidance: skills` |
 | `grep_repo`, `find_files` | Exact matches and path lookup in tracked head files, without an index |
 | `vera_search`, `vera_references`, `vera_grep`, `vera_overview` | Optional semantic retrieval, references, indexed matches and orientation; untracked hits are filtered and lexical tools remain available |
 | `web_search`, `web_read` | Opt-in external evidence from Exa search results; selected-result reads, shared limits and a separate privacy boundary |
@@ -499,7 +507,7 @@ They do not establish a benefit for adding more local tools.
 Repository tools are read-only, use the content exclusions and have bounded
 output. Delegated workers and panel scouts investigate with tools; planning
 has read-only repository tools with a six-call budget, while synthesis gets
-only `read_file`. Neither planning nor synthesis has web tools. Fresh validators get their own
+only `read_file` (and `read_skill` when skills are enabled). Neither planning nor synthesis has web tools. Fresh validators get their own
 conversation and share the review's web limits, with capacity reserved for
 validation. Generic shell execution, file mutation, arbitrary HTTP, browsing
 history and CI logs are not reviewer tools.
