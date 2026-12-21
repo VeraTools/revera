@@ -490,7 +490,6 @@ pub async fn grep_at<F>(
 where
     F: FnMut(&str) -> bool,
 {
-    use tokio::io::AsyncBufReadExt;
     let mut args: Vec<String> = vec![
         "grep".into(),
         "-n".into(),
@@ -519,9 +518,15 @@ where
     let stdout = child.stdout.take().context("git grep stdout")?;
     let mut stderr = child.stderr.take().context("git grep stderr")?;
     let mut reader = tokio::io::BufReader::new(stdout);
+    const MAX_GREP_FIELD_BYTES: usize = 8 * 1024;
+    const MAX_GREP_TEXT_BYTES: usize = 4 * 1024;
+    const MAX_GREP_TOTAL_BYTES: usize = 256 * 1024;
     let mut kept = Vec::new();
+    let mut kept_bytes = 0usize;
     let mut more = false;
-    let mut buf = Vec::new();
+    let mut path_buf = Vec::new();
+    let mut lineno_buf = Vec::new();
+    let mut text_buf = Vec::new();
     let rev_prefix = rev.map(|r| format!("{r}:"));
     let read_err = tokio::spawn(async move {
         let mut err = Vec::new();
@@ -539,36 +544,47 @@ where
         }
         err
     });
+    // With `-z -n`, git grep emits `<rev>:<path>\0<lineno>\0<text>\n` (or `<path>\0<lineno>\0<text>\n`).
+    // Parse NUL-delimited path and line number first so newline-bearing filenames stay intact,
+    // and bound every buffered field and total retained bytes.
     loop {
-        buf.clear();
-        let n = reader.read_until(b'\n', &mut buf).await?;
-        if n == 0 {
+        let (path_eof, _) =
+            read_until_bounded(&mut reader, b'\0', &mut path_buf, MAX_GREP_FIELD_BYTES).await?;
+        if path_eof && path_buf.is_empty() {
             break;
         }
-        let line = String::from_utf8_lossy(&buf);
-        let line = line.trim_end_matches(['\r', '\n']);
-        // With `-z`, git grep emits `<rev>:<path>\0<line>\0<text>` (or `<path>\0<line>\0<text>`).
-        let mut parts = line.splitn(3, '\0');
-        let Some(raw_path) = parts.next() else {
-            continue;
-        };
-        let Some(lineno) = parts.next() else {
-            continue;
-        };
-        let text = parts.next().unwrap_or("");
+        let (line_eof, _) =
+            read_until_bounded(&mut reader, b'\0', &mut lineno_buf, MAX_GREP_FIELD_BYTES).await?;
+        if line_eof && lineno_buf.is_empty() {
+            break;
+        }
+        let (_, text_truncated) =
+            read_until_bounded(&mut reader, b'\n', &mut text_buf, MAX_GREP_TEXT_BYTES).await?;
+        let raw_path = String::from_utf8_lossy(&path_buf);
+        let lineno = String::from_utf8_lossy(&lineno_buf);
+        let text = String::from_utf8_lossy(&text_buf);
+        let text = text.trim_end_matches('\r');
         let path = match &rev_prefix {
-            Some(pfx) => raw_path.strip_prefix(pfx.as_str()).unwrap_or(raw_path),
-            None => raw_path,
+            Some(pfx) => raw_path.strip_prefix(pfx.as_str()).unwrap_or(&raw_path),
+            None => &raw_path,
         };
         if !allow_path(path) {
             continue;
         }
-        if kept.len() >= limit {
+        let entry = if text_truncated {
+            format!("{path}:{lineno}:{text}…")
+        } else {
+            format!("{path}:{lineno}:{text}")
+        };
+        if kept.len() >= limit
+            || (!kept.is_empty() && kept_bytes.saturating_add(entry.len()) > MAX_GREP_TOTAL_BYTES)
+        {
             more = true;
             let _ = child.kill().await;
             break;
         }
-        kept.push(format!("{path}:{lineno}:{text}"));
+        kept_bytes = kept_bytes.saturating_add(entry.len() + 1);
+        kept.push(entry);
     }
     let status = child.wait().await?;
     let err = read_err.await.unwrap_or_default();
@@ -578,6 +594,41 @@ where
     match status.code() {
         Some(0) | Some(1) => Ok((kept, false)),
         _ => bail!("git grep failed: {}", String::from_utf8_lossy(&err).trim()),
+    }
+}
+
+/// Read bytes up to (and excluding) `delim`, storing at most `cap` bytes in `out`
+/// while draining any overflow up to `delim` so memory stays bounded.
+/// Returns `(reached_eof_before_delim, was_truncated)`.
+async fn read_until_bounded<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    delim: u8,
+    out: &mut Vec<u8>,
+    cap: usize,
+) -> std::io::Result<(bool, bool)> {
+    use tokio::io::AsyncBufReadExt;
+    out.clear();
+    let mut truncated = false;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok((true, truncated));
+        }
+        let (chunk, found) = match available.iter().position(|&b| b == delim) {
+            Some(pos) => (&available[..pos], true),
+            None => (available, false),
+        };
+        let room = cap.saturating_sub(out.len());
+        let take = chunk.len().min(room);
+        out.extend_from_slice(&chunk[..take]);
+        if chunk.len() > take {
+            truncated = true;
+        }
+        let consume = chunk.len() + usize::from(found);
+        reader.consume(consume);
+        if found {
+            return Ok((false, truncated));
+        }
     }
 }
 
@@ -681,5 +732,36 @@ mod tests {
         let files = tracked_files(repo.path(), &head).await.unwrap();
 
         assert_eq!(files, HashSet::from(["tracked file.rs".to_string()]));
+
+        // Newline-bearing tracked filenames must be parsed through NUL delimiters intact.
+        let nl_name = "dir\nname.rs";
+        std::fs::write(repo.path().join(nl_name), "needle_value\n").unwrap();
+        run_git(repo.path(), &["add", "--", nl_name]);
+        run_git(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-qm",
+                "newline file",
+            ],
+        );
+        let head2 = resolve_commit(repo.path(), "HEAD").await.unwrap();
+        let (hits, more) = grep_at(
+            repo.path(),
+            Some(&head2),
+            "needle_value",
+            None,
+            &[],
+            10,
+            |p| p == nl_name,
+        )
+        .await
+        .unwrap();
+        assert!(!more);
+        assert_eq!(hits, vec![format!("{nl_name}:1:needle_value")]);
     }
 }

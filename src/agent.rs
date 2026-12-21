@@ -218,6 +218,7 @@ pub async fn run_agent_checked(
     // may instead receive grace if its notice is sent after the hard deadline.
     let mut soft_timed_out = false;
     let mut hard_notice_grace = false;
+    let mut mixed_edit_retried = false;
     let wrap_up = |name: &str| {
         ChatMessage::user(format!(
             "Budget exhausted; call {name} now with what you have.{unfinished}"
@@ -461,19 +462,37 @@ pub async fn run_agent_checked(
                     )
             });
             if has_mutating_sibling {
-                for other in &msg.tool_calls {
-                    let msg = if other.id == c.id {
-                        r#"{"error":"not executed: do not combine file edits with the terminal submission in one turn; apply edits first and then submit"}"#
-                    } else {
-                        r#"{"error":"not executed: retry this edit in a turn before submitting"}"#
-                    };
-                    messages.push(ChatMessage::tool(
-                        other.id.clone(),
-                        other.name.clone(),
-                        msg.to_string(),
-                    ));
+                // Allow at most one retry before the wrap-up notice while time
+                // remains, counting it against the tool budget so repeated
+                // edit+submit turns cannot spin until wall-time expiry.
+                if !budget_notice_sent && !mixed_edit_retried && time_left() {
+                    mixed_edit_retried = true;
+                    tool_calls = tool_calls.saturating_add(1);
+                    for other in &msg.tool_calls {
+                        let msg = if other.id == c.id {
+                            r#"{"error":"not executed: do not combine file edits with the terminal submission in one turn; apply edits first and then submit"}"#
+                        } else {
+                            r#"{"error":"not executed: retry this edit in a turn before submitting"}"#
+                        };
+                        messages.push(ChatMessage::tool(
+                            other.id.clone(),
+                            other.name.clone(),
+                            msg.to_string(),
+                        ));
+                    }
+                    continue;
                 }
-                continue;
+                return Ok(AgentRun {
+                    final_call: None,
+                    transcript_len: messages.len(),
+                    tool_calls,
+                    stopped: if budget_notice_sent {
+                        budget_stop
+                    } else {
+                        StopReason::NoTerminalCall
+                    },
+                    repaired,
+                });
             }
             let Some(m) = repair_msg(c, repaired) else {
                 return Ok(AgentRun {

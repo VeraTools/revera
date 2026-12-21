@@ -496,7 +496,17 @@ mod tests {
 
     #[test]
     fn invalid_files_and_front_matter() {
-        for name in ["", "Logic", "../logic", "-logic", &"a".repeat(41)] {
+        for name in [
+            "",
+            "Logic",
+            "../logic",
+            "-logic",
+            "general",
+            "other",
+            "data",
+            "cross-file",
+            &"a".repeat(41),
+        ] {
             assert!(validate_skill(name, &skill(name, true, "body")).is_err());
         }
         for text in [

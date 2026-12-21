@@ -120,18 +120,33 @@ pub fn write_repo_file(root: &Path, rel: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_in(&dir, name, bytes)
 }
 
-fn lexical_normalize(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
+/// Physically resolve an absolute parent path component-by-component so
+/// `symlink/..` resolves to the parent of the symlink target (matching OS path
+/// semantics) rather than collapsing `..` lexically.
+fn resolve_physical(path: &Path) -> Result<PathBuf> {
+    let mut cur = PathBuf::new();
     for comp in path.components() {
         match comp {
             std::path::Component::CurDir => {}
             std::path::Component::ParentDir => {
-                out.pop();
+                if cur.exists() {
+                    cur = cur
+                        .canonicalize()
+                        .with_context(|| format!("resolve {}", cur.display()))?;
+                }
+                cur.pop();
             }
-            other => out.push(other.as_os_str()),
+            other => {
+                cur.push(other.as_os_str());
+            }
         }
     }
-    out
+    if cur.exists() {
+        cur = cur
+            .canonicalize()
+            .with_context(|| format!("resolve {}", cur.display()))?;
+    }
+    Ok(cur)
 }
 
 /// Write a caller-chosen output path (`--out`). Relative paths, and
@@ -140,20 +155,29 @@ fn lexical_normalize(path: &Path) -> PathBuf {
 /// final component must still not be a symlink.
 pub fn write_output(root: &Path, out: &Path, bytes: &[u8]) -> Result<()> {
     if out.is_absolute() {
-        let norm_out = lexical_normalize(out);
-        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-        for r in [root, canon_root.as_path()] {
-            if let Ok(rel) = norm_out.strip_prefix(r) {
-                return write_repo_file(r, rel, bytes);
-            }
-        }
-        let dir = norm_out.parent().context("output path has no parent")?;
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let name = norm_out
+        let name = out
             .file_name()
             .and_then(|n| n.to_str())
             .context("output path has no file name")?;
-        return write_atomic_in(dir, name, bytes);
+        let raw_parent = out.parent().context("output path has no parent")?;
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // Check both raw path (catching in-repo traversal/symlinks) and physically
+        // resolved parent (catching external symlinks that enter `root` via `..`).
+        for r in [root, canon_root.as_path()] {
+            if let Ok(rel) = out.strip_prefix(r) {
+                return write_repo_file(r, rel, bytes);
+            }
+        }
+        let resolved_parent = resolve_physical(raw_parent)?;
+        let resolved_out = resolved_parent.join(name);
+        for r in [root, canon_root.as_path()] {
+            if let Ok(rel) = resolved_out.strip_prefix(r) {
+                return write_repo_file(r, rel, bytes);
+            }
+        }
+        std::fs::create_dir_all(&resolved_parent)
+            .with_context(|| format!("create {}", resolved_parent.display()))?;
+        return write_atomic_in(&resolved_parent, name, bytes);
     }
     write_repo_file(root, out, bytes)
 }

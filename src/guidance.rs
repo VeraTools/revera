@@ -105,21 +105,32 @@ pub fn parse_skill(path: &str, text: &str) -> Skill {
     } else {
         Metadata::default()
     };
-    let collapse = |s: &str, cap| {
-        crate::redact::text(&s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .chars()
-            .take(cap)
-            .collect::<String>()
+    let collapse = |s: &str| {
+        crate::redact::text(&s.split_whitespace().collect::<Vec<_>>().join(" ")).into_owned()
     };
-    let name = collapse(&metadata.name, 120);
+    let bound_name = |raw: &str| -> String {
+        let collapsed = collapse(raw);
+        if collapsed.chars().count() <= 120 {
+            return collapsed;
+        }
+        // Keep the displayed skill name within 120 chars while preserving a
+        // deterministic collision-free suffix so distinct long names do not
+        // collapse into one entry in `select_skills`.
+        let mut h = Sha256::new();
+        h.update(collapsed.as_bytes());
+        let suffix = &hex::encode(h.finalize())[..8];
+        let prefix: String = collapsed.chars().take(111).collect();
+        format!("{prefix}-{suffix}")
+    };
+    let name = bound_name(&metadata.name);
     Skill {
         name: if name.is_empty() {
-            collapse(fallback, 120)
+            bound_name(fallback)
         } else {
             name
         },
         path: path.into(),
-        description: collapse(&metadata.description, 300),
+        description: collapse(&metadata.description).chars().take(300).collect(),
     }
 }
 

@@ -197,8 +197,7 @@ impl WebResearch {
                 self.config.max_searches_per_review,
             )
         };
-        if total >= limit
-            || (!validation && self.reserve_validation && limit > 1 && investigation >= limit / 2)
+        if total >= limit || (!validation && self.reserve_validation && investigation >= limit / 2)
         {
             return Err(WebError::Budget);
         }
@@ -552,8 +551,7 @@ pub fn screen_query(query: &str) -> Result<(), WebError> {
         let looks_like_opaque_token = w.len() >= 24
             && w.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
-            && (w.bytes().any(|b| b.is_ascii_digit() || b"+/=".contains(&b))
-                || w.bytes().all(|b| b.is_ascii_hexdigit()));
+            && !is_plain_slug_identifier(w);
         if crate::tools::is_sensitive_path(w)
             || (w.contains('@') && !scoped_package)
             || w.len() > 64
@@ -565,6 +563,43 @@ pub fn screen_query(query: &str) -> Result<(), WebError> {
         }
     }
     Ok(())
+}
+
+/// True only for low-entropy lowercase kebab-case or snake_case technical
+/// identifiers (e.g. `tokio-tungstenite-native-tls`), so 24–64-byte opaque
+/// alphabetic/mixed-case secrets remain rejected by `screen_query`.
+fn is_plain_slug_identifier(w: &str) -> bool {
+    if !(w.contains('-') || w.contains('_'))
+        || !w
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let mut segments = 0usize;
+    for seg in w.split(['-', '_']) {
+        if !(2..=20).contains(&seg.len()) {
+            return false;
+        }
+        segments += 1;
+    }
+    if segments < 2 {
+        return false;
+    }
+    let mut counts = [0usize; 256];
+    for &b in w.as_bytes() {
+        counts[b as usize] += 1;
+    }
+    let len = w.len() as f64;
+    let entropy: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / len;
+            -p * p.log2()
+        })
+        .sum();
+    entropy < 4.0
 }
 
 pub fn public_url(raw: &str) -> Result<(), WebError> {

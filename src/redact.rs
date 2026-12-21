@@ -139,13 +139,27 @@ impl Matcher {
 
     /// Masks every byte covered by any occurrence of any secret; overlapping
     /// occurrences become a single marker, so no part of either is visible.
-    /// Memory is O(matches) rather than O(s.len()).
+    /// Overlapping spans are merged incrementally so retained state stays
+    /// bounded by disjoint masked regions rather than raw overlap count.
     fn mask<'a>(&self, s: &'a str) -> Cow<'a, str> {
         let mut spans: Vec<(usize, usize)> = Vec::new();
         match &self.automaton {
             Some(automaton) => {
+                // `find_overlapping_iter` yields matches in non-decreasing `end`
+                // order, so any previously retained span with `pe > start`
+                // overlaps `(start, end)` and can be merged on the stack.
                 for m in automaton.find_overlapping_iter(s) {
-                    spans.push((m.start(), m.end()));
+                    let mut start = m.start();
+                    let end = m.end();
+                    while let Some(&(ps, pe)) = spans.last() {
+                        if pe > start {
+                            start = start.min(ps);
+                            spans.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    spans.push((start, end));
                 }
             }
             None => {
@@ -159,24 +173,18 @@ impl Matcher {
                         // Next char boundary, so overlapping occurrences are found too.
                         from = start + s[start..].chars().next().map_or(1, char::len_utf8);
                     }
+                    if spans.len() > 1 {
+                        merge_spans(&mut spans);
+                    }
                 }
             }
         }
         if spans.is_empty() {
             return Cow::Borrowed(s);
         }
-        spans.sort_unstable_by_key(|&(start, _)| start);
         let mut out = String::with_capacity(s.len());
         let mut copied = 0;
-        let mut idx = 0;
-        while idx < spans.len() {
-            let start = spans[idx].0;
-            let mut end = spans[idx].1;
-            idx += 1;
-            while idx < spans.len() && spans[idx].0 < end {
-                end = end.max(spans[idx].1);
-                idx += 1;
-            }
+        for (start, end) in spans {
             out.push_str(&s[copied..start]);
             out.push_str(REDACTED);
             copied = end;
@@ -184,6 +192,21 @@ impl Matcher {
         out.push_str(&s[copied..]);
         Cow::Owned(out)
     }
+}
+
+fn merge_spans(spans: &mut Vec<(usize, usize)>) {
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut write = 0;
+    for read in 0..spans.len() {
+        let (start, end) = spans[read];
+        if write > 0 && spans[write - 1].1 > start {
+            spans[write - 1].1 = spans[write - 1].1.max(end);
+        } else {
+            spans[write] = (start, end);
+            write += 1;
+        }
+    }
+    spans.truncate(write);
 }
 
 fn registry() -> &'static RwLock<Registry> {
@@ -284,8 +307,9 @@ pub fn secret_env(name: &str) -> Option<String> {
 pub fn text(s: &str) -> Cow<'_, str> {
     let mut out = matcher().mask(s);
     let (set, list) = pattern_set();
-    if set.is_match(&out) {
-        for idx in set.matches(&out) {
+    let matched = set.matches(&out);
+    if matched.matched_any() {
+        for idx in matched {
             out = Cow::Owned(list[idx].replace_all(&out, REDACTED).into_owned());
         }
     }

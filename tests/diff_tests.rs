@@ -282,9 +282,21 @@ fn wide_diff_truncation_stays_bounded() {
     let cap = 2000;
     let rendered = d.render_truncated(cap);
     assert!(
-        rendered.len() <= cap + 128,
+        rendered.len() <= cap,
         "rendered len {} exceeded cap {cap}",
         rendered.len()
     );
     assert!(rendered.contains("more file(s) omitted"), "{rendered}");
+
+    // Wide hunk lines must not cause diff_context_bounded to drop the requested target line.
+    let mut wide_hunk = String::from(
+        "diff --git a/wide.txt b/wide.txt\n--- /dev/null\n+++ b/wide.txt\n@@ -0,0 +1,150 @@\n",
+    );
+    for i in 1..=150 {
+        wide_hunk.push_str(&format!("+line-{i:03}-{}\n", "x".repeat(200)));
+    }
+    let wd = parse_unified(&wide_hunk);
+    let ctx = wd.diff_context_bounded("wide.txt", 140, 2000).unwrap();
+    assert!(ctx.contains("line-140-"), "{ctx}");
+    assert!(ctx.len() <= 2000, "ctx len {} exceeded 2000", ctx.len());
 }

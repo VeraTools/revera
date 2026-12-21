@@ -400,7 +400,9 @@ enabled: true
 Check concrete inputs at each changed boundary.
 ```
 
-`name` must equal the file stem and match `[a-z0-9][a-z0-9-]{0,39}`.
+`name` must equal the file stem, match `[a-z0-9][a-z0-9-]{0,39}`, and must not
+be one of the reserved focus/category names (`general`, `other`, `data`,
+`cross-file`).
 `description` is required, one line, at most 300 characters. `enabled` defaults
 to `true`; `false` disables a class. Unknown front matter keys are errors.
 Limits are 16 KiB for the reviewer, 8 KiB per skill, 64 KiB of effective

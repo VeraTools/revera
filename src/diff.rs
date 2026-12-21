@@ -71,6 +71,15 @@ impl DiffSet {
 
     /// Hunk containing head-side line `line`, rendered with +/-/space prefixes.
     pub fn hunk_containing(&self, path: &str, line: u32) -> Option<String> {
+        self.hunk_containing_bounded(path, line, None)
+    }
+
+    fn hunk_containing_bounded(
+        &self,
+        path: &str,
+        line: u32,
+        max_bytes: Option<usize>,
+    ) -> Option<String> {
         let f = self.file(path)?;
         for h in &f.hunks {
             let in_range = h
@@ -78,7 +87,7 @@ impl DiffSet {
                 .iter()
                 .any(|l| l.new_no == Some(line) && l.kind != DiffLineKind::Del);
             if in_range {
-                return Some(Self::render_hunk_around(f, h, Some(line)));
+                return Some(Self::render_hunk_around(f, h, Some(line), max_bytes));
             }
         }
         None
@@ -86,7 +95,19 @@ impl DiffSet {
 
     /// Exact diff context, or the nearest head-side hunk within 40 lines.
     pub fn diff_context(&self, path: &str, line: u32) -> Result<String, String> {
-        if let Some(context) = self.hunk_containing(path, line) {
+        self.diff_context_bounded(path, line, usize::MAX)
+    }
+
+    /// Exact diff context bounded to `max_bytes`, keeping the requested `line`
+    /// centered in the rendered window so outer tool truncation cannot drop it.
+    pub fn diff_context_bounded(
+        &self,
+        path: &str,
+        line: u32,
+        max_bytes: usize,
+    ) -> Result<String, String> {
+        let cap = (max_bytes < usize::MAX).then_some(max_bytes);
+        if let Some(context) = self.hunk_containing_bounded(path, line, cap) {
             return Ok(context);
         }
         let f = self
@@ -105,10 +126,14 @@ impl DiffSet {
                 .saturating_sub(line)
                 .max(line.saturating_sub(end));
             if distance <= 40 {
+                let prefix = format!(
+                    "Requested line {path}:{line} is outside the diff; showing head-side range {}.\n",
+                    Self::head_range(h)
+                );
+                let inner_cap = cap.map(|b| b.saturating_sub(prefix.len()));
                 return Ok(format!(
-                    "Requested line {path}:{line} is outside the diff; showing head-side range {}.\n{}",
-                    Self::head_range(h),
-                    Self::render_hunk_around(f, h, Some(line))
+                    "{prefix}{}",
+                    Self::render_hunk_around(f, h, Some(line), inner_cap)
                 ));
             }
         }
@@ -142,15 +167,38 @@ impl DiffSet {
         }
     }
 
-    fn render_hunk_around(f: &FileDiff, h: &Hunk, target: Option<u32>) -> String {
+    fn format_hunk_line(l: &DiffLine) -> String {
+        let (pfx, nums) = match l.kind {
+            DiffLineKind::Add => ('+', format!("    ->{}", l.new_no.unwrap_or(0))),
+            DiffLineKind::Del => ('-', format!("{}->    ", l.old_no.unwrap_or(0))),
+            DiffLineKind::Ctx => (
+                ' ',
+                format!("{}:{}", l.old_no.unwrap_or(0), l.new_no.unwrap_or(0)),
+            ),
+        };
+        format!("{} {:>12} {}\n", pfx, nums, l.text)
+    }
+
+    fn render_hunk_around(
+        f: &FileDiff,
+        h: &Hunk,
+        target: Option<u32>,
+        max_bytes: Option<usize>,
+    ) -> String {
         const MAX_HUNK_LINES: usize = 200;
         const WINDOW_HALF: usize = 80;
-        let mut s = format!(
+        const MARKER_RESERVE: usize = 100;
+        let header = format!(
             "@@ -{},{} +{},{} @@ {}\n",
             h.old_start, h.old_len, h.new_start, h.new_len, f.new_path
         );
-        let (slice, before, after) = if h.lines.len() > MAX_HUNK_LINES
+        let formatted: Vec<String> = h.lines.iter().map(Self::format_hunk_line).collect();
+        let total_bytes: usize = header.len() + formatted.iter().map(String::len).sum::<usize>();
+        let needs_window =
+            h.lines.len() > MAX_HUNK_LINES || max_bytes.is_some_and(|cap| total_bytes > cap);
+        let (start, end) = if needs_window
             && let Some(line) = target
+            && !h.lines.is_empty()
         {
             let center = h
                 .lines
@@ -163,25 +211,49 @@ impl DiffSet {
                         .min_by_key(|(_, l)| l.new_no.map_or(u32::MAX, |n| n.abs_diff(line)))
                         .map_or(0, |(i, _)| i)
                 });
-            let start = center.saturating_sub(WINDOW_HALF);
-            let end = (center + WINDOW_HALF + 1).min(h.lines.len());
-            (&h.lines[start..end], start, h.lines.len() - end)
+            let min_start = center.saturating_sub(WINDOW_HALF);
+            let max_end = (center + WINDOW_HALF + 1).min(h.lines.len());
+            if let Some(cap) = max_bytes {
+                let mut start = center;
+                let mut end = center + 1;
+                let mut used = header.len() + MARKER_RESERVE + formatted[center].len();
+                loop {
+                    let mut grew = false;
+                    if start > min_start {
+                        let cost = formatted[start - 1].len();
+                        if used.saturating_add(cost) <= cap {
+                            start -= 1;
+                            used += cost;
+                            grew = true;
+                        }
+                    }
+                    if end < max_end {
+                        let cost = formatted[end].len();
+                        if used.saturating_add(cost) <= cap {
+                            end += 1;
+                            used += cost;
+                            grew = true;
+                        }
+                    }
+                    if !grew {
+                        break;
+                    }
+                }
+                (start, end)
+            } else {
+                (min_start, max_end)
+            }
         } else {
-            (h.lines.as_slice(), 0, 0)
+            (0, h.lines.len())
         };
+        let before = start;
+        let after = h.lines.len() - end;
+        let mut s = header;
         if before > 0 {
             s.push_str(&format!("...[{before} earlier hunk lines omitted]\n"));
         }
-        for l in slice {
-            let (pfx, nums) = match l.kind {
-                DiffLineKind::Add => ('+', format!("    ->{}", l.new_no.unwrap_or(0))),
-                DiffLineKind::Del => ('-', format!("{}->    ", l.old_no.unwrap_or(0))),
-                DiffLineKind::Ctx => (
-                    ' ',
-                    format!("{}:{}", l.old_no.unwrap_or(0), l.new_no.unwrap_or(0)),
-                ),
-            };
-            s.push_str(&format!("{} {:>12} {}\n", pfx, nums, l.text));
+        for line_str in &formatted[start..end] {
+            s.push_str(line_str);
         }
         if after > 0 {
             s.push_str(&format!("...[{after} later hunk lines omitted]\n"));
@@ -203,7 +275,10 @@ impl DiffSet {
             .collect()
     }
 
-    fn selected_files(&self, max_bytes: usize) -> Vec<bool> {
+    const SMALL_OMIT_LIMIT: usize = 20;
+    const TRAILER_RESERVE: usize = 112;
+
+    fn select_within(&self, max_bytes: usize) -> Vec<bool> {
         let mut order: Vec<_> = (0..self.files.len()).collect();
         order.sort_by_key(|&i| file_priority(&self.files[i].new_path));
         let mut selected = vec![false; self.files.len()];
@@ -216,6 +291,24 @@ impl DiffSet {
                 used += bytes;
             } else {
                 used = used.saturating_add(Self::omitted_note_len(f));
+            }
+        }
+        selected
+    }
+
+    fn selected_files(&self, max_bytes: usize) -> Vec<bool> {
+        let selected = self.select_within(max_bytes);
+        let omitted_total = selected.iter().filter(|&&keep| !keep).count();
+        if omitted_total > Self::SMALL_OMIT_LIMIT && max_bytes >= Self::TRAILER_RESERVE {
+            let selected_bytes: usize = self
+                .files
+                .iter()
+                .zip(&selected)
+                .filter(|(_, keep)| **keep)
+                .map(|(f, _)| Self::render_file_len(f))
+                .sum();
+            if selected_bytes.saturating_add(Self::TRAILER_RESERVE) > max_bytes {
+                return self.select_within(max_bytes - Self::TRAILER_RESERVE);
             }
         }
         selected
@@ -254,19 +347,17 @@ impl DiffSet {
         let mut extra_omitted = 0usize;
         let mut notice_budget = max_bytes.saturating_sub(selected_bytes);
         // Preserve per-file omission notes for small PRs; on very wide PRs,
-        // bound omission notices to the remaining byte budget with one trailer.
-        const SMALL_OMIT_LIMIT: usize = 20;
-        const TRAILER_RESERVE: usize = 96;
+        // bound omission notices and the summary trailer strictly within max_bytes.
         for (f, keep) in self.files.iter().zip(selected) {
             if keep {
                 s.push_str(&Self::render_file(f));
-            } else if omitted_total <= SMALL_OMIT_LIMIT {
+            } else if omitted_total <= Self::SMALL_OMIT_LIMIT {
                 s.push_str(&Self::omitted_note(f));
             } else {
                 let note = Self::omitted_note(f);
                 if extra_omitted == 0
                     && note.len() <= notice_budget
-                    && notice_budget - note.len() >= TRAILER_RESERVE
+                    && notice_budget - note.len() >= Self::TRAILER_RESERVE
                 {
                     s.push_str(&note);
                     notice_budget -= note.len();
@@ -279,7 +370,9 @@ impl DiffSet {
             let trailer = format!(
                 "...[{extra_omitted} more file(s) omitted: exceeds max_diff_bytes; use diff_context or read_file]\n"
             );
-            s.push_str(&trailer);
+            if trailer.len() <= notice_budget || max_bytes < Self::TRAILER_RESERVE {
+                s.push_str(&trailer);
+            }
         }
         s
     }
