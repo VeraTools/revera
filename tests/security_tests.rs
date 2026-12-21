@@ -561,7 +561,8 @@ models:
     );
     // Empty referenced env var is rejected.
     assert!(Config::parse_with_env(yaml, "test", &|_| Some(String::new())).is_err());
-    // Reserved GitHub token interpolation is rejected.
+    // Reserved GitHub token interpolation is rejected, including when
+    // `github.token_env` itself is interpolated to a custom env var name.
     let gh_yaml = r#"
 models:
   investigator:
@@ -573,6 +574,93 @@ models:
       x-leak: "${GITHUB_TOKEN}"
 "#;
     assert!(Config::parse_with_env(gh_yaml, "test", &|_| Some("ghp_fake".into())).is_err());
+    let custom_gh_yaml = r#"
+github:
+  token_env: "${GH_TOKEN_VAR_NAME}"
+models:
+  investigator:
+    protocol: openai-chat
+    base_url: "https://api.example.com/v1"
+    api_key_env: MY_KEY
+    model: "${CUSTOM_GH_TOKEN}"
+"#;
+    assert!(
+        Config::parse_with_env(custom_gh_yaml, "test", &|name| match name {
+            "GH_TOKEN_VAR_NAME" => Some("CUSTOM_GH_TOKEN".into()),
+            "CUSTOM_GH_TOKEN" => Some("ghp_custom_secret".into()),
+            _ => None,
+        })
+        .is_err()
+    );
+    // Case-variant duplicate extra_headers keys are rejected.
+    let dup_hdr_yaml = r#"
+models:
+  investigator:
+    protocol: openai-chat
+    base_url: "https://api.example.com/v1"
+    api_key_env: MY_KEY
+    model: m
+    extra_headers:
+      X-Api-Key: first
+      x-api-key: second
+"#;
+    assert!(Config::parse_with_env(dup_hdr_yaml, "test", &|_| None).is_err());
+    // Literal config loading preserves `${...}` placeholders without re-expanding.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_path = dir.path().join("literal.json");
+    std::fs::write(
+        &cfg_path,
+        serde_json::json!({
+            "models": {
+                "investigator": {
+                    "protocol": "openai-chat",
+                    "base_url": "https://api.example.com/v1",
+                    "api_key_env": "MY_KEY",
+                    "model": "m",
+                    "extra_headers": {"x-custom": "val-with-${NEVER_EXPANDED}"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let literal = Config::load_literal(&cfg_path).unwrap();
+    assert_eq!(
+        literal.models.investigator.extra_headers["x-custom"],
+        "val-with-${NEVER_EXPANDED}"
+    );
+    // Ordinary non-interpolated header values are not registered as global secrets.
+    let ordinary_yaml = r#"
+models:
+  investigator:
+    protocol: openai-chat
+    base_url: "https://api.example.com/v1"
+    api_key_env: MY_KEY
+    model: m
+    extra_headers:
+      Content-Type: "application/json"
+      X-Tenant-Note: "nonsecret-ordinary-header-value"
+      X-Auth-Token: "hardcoded-sensitive-header-token-123"
+      X-Custom-Interpolated: "${INTERPOLATED_HDR_SECRET}"
+"#;
+    let ordinary = Config::parse_with_env(ordinary_yaml, "test", &|name| match name {
+        "INTERPOLATED_HDR_SECRET" => Some("interpolated-header-secret-456".into()),
+        _ => None,
+    })
+    .unwrap();
+    ordinary.register_extra_header_secrets();
+    assert_eq!(
+        redact::text("type=application/json note=nonsecret-ordinary-header-value"),
+        "type=application/json note=nonsecret-ordinary-header-value"
+    );
+    assert_eq!(
+        redact::text("tok=hardcoded-sensitive-header-token-123"),
+        "tok=[REDACTED]"
+    );
+    assert_eq!(
+        redact::text("hdr=interpolated-header-secret-456"),
+        "hdr=[REDACTED]"
+    );
 }
 
 #[test]
@@ -581,12 +669,18 @@ fn reranker_endpoint_path_rejects_protocol_relative_and_query() {
         "//evil.example/rerank",
         "/rerank?x=1",
         "/rerank#frag",
-        "/a\\b",
+        r"/a\b",
     ] {
+        // Single-quoted YAML scalar ensures `\b` is parsed as a literal backslash + `b`,
+        // not a YAML backspace control escape.
         let yaml = format!(
-            "models:\n  investigator: {{protocol: scripted, script: /tmp/s, model: m}}\nvera:\n  enabled: true\n  backend: api\n  embedding: {{base_url: \"https://x.example/v1\", model: e, api_key_env: K_EMB}}\n  reranker: {{base_url: \"https://x.example/v1\", model: r, api_key_env: K_RR, endpoint_path: \"{p}\"}}\n"
+            "models:\n  investigator: {{protocol: scripted, script: /tmp/s, model: m}}\nvera:\n  enabled: true\n  backend: api\n  embedding: {{base_url: \"https://x.example/v1\", model: e, api_key_env: K_EMB}}\n  reranker: {{base_url: \"https://x.example/v1\", model: r, api_key_env: K_RR, endpoint_path: '{p}'}}\n"
         );
         let c = Config::parse(&yaml, "test").unwrap();
+        assert_eq!(
+            c.vera.reranker.as_ref().unwrap().endpoint_path.as_deref(),
+            Some(p)
+        );
         assert!(c.check_trust(true).is_err(), "{p}");
     }
 }

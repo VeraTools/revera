@@ -596,6 +596,9 @@ pub struct Config {
     pub playbook: crate::playbook::Playbook,
     #[serde(skip)]
     builtin_deep: bool,
+    /// Custom header values sourced from `${VAR}` interpolation during config parse.
+    #[serde(skip)]
+    interpolated_extra_header_values: Vec<String>,
     #[serde(default)]
     pub review: ReviewConfig,
     #[serde(default)]
@@ -978,26 +981,75 @@ fn expand_json_strings(
     value: &mut serde_json::Value,
     env: &dyn Fn(&str) -> Option<String>,
     github_env: &str,
+    in_extra_headers: bool,
+    is_root: bool,
+    interpolated_headers: &mut Vec<String>,
 ) -> Result<()> {
     match value {
         serde_json::Value::String(s) => {
             if s.contains("${") {
                 *s = expand_env_checked(s, env, Some(github_env))?;
+                if in_extra_headers {
+                    interpolated_headers.push(s.clone());
+                }
             }
         }
         serde_json::Value::Array(items) => {
             for item in items {
-                expand_json_strings(item, env, github_env)?;
+                expand_json_strings(item, env, github_env, false, false, interpolated_headers)?;
             }
         }
         serde_json::Value::Object(map) => {
-            for v in map.values_mut() {
-                expand_json_strings(v, env, github_env)?;
+            for (k, v) in map.iter_mut() {
+                if is_root
+                    && k == "github"
+                    && let serde_json::Value::Object(gh) = v
+                {
+                    for (gk, gv) in gh.iter_mut() {
+                        // `github.token_env` is resolved up front before other fields.
+                        if gk == "token_env" {
+                            continue;
+                        }
+                        expand_json_strings(
+                            gv,
+                            env,
+                            github_env,
+                            false,
+                            false,
+                            interpolated_headers,
+                        )?;
+                    }
+                    continue;
+                }
+                let child_extra_headers =
+                    in_extra_headers || (k == "extra_headers" && v.is_object());
+                expand_json_strings(
+                    v,
+                    env,
+                    github_env,
+                    child_extra_headers,
+                    false,
+                    interpolated_headers,
+                )?;
             }
         }
         _ => {}
     }
     Ok(())
+}
+
+/// True when a custom HTTP header name typically carries credential material.
+pub fn is_sensitive_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
+    ) || lower.contains("key")
+        || lower.contains("token")
+        || lower.contains("secret")
+        || lower.contains("auth")
+        || lower.contains("password")
+        || lower.contains("credential")
 }
 
 fn finalize_route(r: &mut ModelRoute) {
@@ -1092,6 +1144,13 @@ fn check_route_shape(name: &str, r: &ModelRoute) -> Result<()> {
     {
         bail!("models.{name}: session_header {h:?} is not a valid HTTP header name");
     }
+    let mut seen_headers = std::collections::BTreeSet::new();
+    for h in r.extra_headers.keys() {
+        let lower = h.to_ascii_lowercase();
+        if !seen_headers.insert(lower) {
+            bail!("models.{name}: duplicate extra_headers key differing only by case: {h:?}");
+        }
+    }
     if r.protocol.is_http() && r.api_key_env.as_deref().unwrap_or_default().is_empty() {
         bail!(
             "models.{name}: protocol {:?} requires api_key_env",
@@ -1138,6 +1197,20 @@ impl Config {
         Self::parse(&text, &path.display().to_string())
     }
 
+    /// Load an already-materialized internal config (such as the fix sandbox
+    /// child config) without expanding `${VAR}` placeholders a second time.
+    pub fn load_literal(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("cannot read config {}", path.display()))?;
+        let label = path.display().to_string();
+        let raw: serde_json::Value =
+            serde_saphyr::from_str(&text).with_context(|| format!("invalid config {label}"))?;
+        let mut cfg: Config =
+            serde_json::from_value(raw).with_context(|| format!("invalid config {label}"))?;
+        cfg.expand_and_validate()?;
+        Ok(cfg)
+    }
+
     /// Parse config text (`label` names its origin in errors).
     pub fn parse(text: &str, label: &str) -> Result<Self> {
         Self::parse_with_env(text, label, &|name| std::env::var(name).ok())
@@ -1151,16 +1224,32 @@ impl Config {
     ) -> Result<Self> {
         let mut raw: serde_json::Value =
             serde_saphyr::from_str(text).with_context(|| format!("invalid config {label}"))?;
-        let github_env = raw
+        let github_env = match raw
             .get("github")
             .and_then(|g| g.get("token_env"))
             .and_then(|v| v.as_str())
-            .filter(|s| !s.contains("${"))
-            .unwrap_or("GITHUB_TOKEN")
-            .to_owned();
-        expand_json_strings(&mut raw, env, &github_env)?;
+        {
+            Some(s) if s.contains("${") => expand_env_checked(s, env, Some("GITHUB_TOKEN"))?,
+            Some(s) => s.to_owned(),
+            None => "GITHUB_TOKEN".to_owned(),
+        };
+        if let Some(slot) = raw.get_mut("github").and_then(|g| g.get_mut("token_env"))
+            && slot.is_string()
+        {
+            *slot = serde_json::Value::String(github_env.clone());
+        }
+        let mut interpolated_headers = Vec::new();
+        expand_json_strings(
+            &mut raw,
+            env,
+            &github_env,
+            false,
+            true,
+            &mut interpolated_headers,
+        )?;
         let mut cfg: Config =
             serde_json::from_value(raw).with_context(|| format!("invalid config {label}"))?;
+        cfg.interpolated_extra_header_values = interpolated_headers;
         cfg.expand_and_validate()?;
         Ok(cfg)
     }
@@ -1291,12 +1380,20 @@ impl Config {
         names.into_iter().collect()
     }
 
-    /// Register expanded custom header values with the redactor (call after trust checks).
+    /// Register credential-bearing custom header values with the redactor
+    /// (call after trust checks). Registers values produced by `${VAR}`
+    /// interpolation plus headers whose names indicate credentials, leaving
+    /// ordinary values such as `application/json` unredacted.
     pub fn register_extra_header_secrets(&self) {
+        for value in &self.interpolated_extra_header_values {
+            crate::redact::register(value);
+        }
         for (_, primary) in self.named_top_routes() {
             for route in primary.routes() {
-                for value in route.extra_headers.values() {
-                    crate::redact::register(value);
+                for (name, value) in &route.extra_headers {
+                    if is_sensitive_header_name(name) {
+                        crate::redact::register(value);
+                    }
                 }
             }
         }

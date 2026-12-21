@@ -267,8 +267,9 @@ pub async fn load_event_config(
     let abs = lexical_abs(&cwd, wanted);
     let root = crate::git::repo_root(repo);
     // a path that only resolves into the checkout through a symlink is
-    // still PR content
-    let canon = abs.canonicalize().ok();
+    // still PR content; canonicalize before lexical `..` collapse so a
+    // symlink followed by `..` resolves the same way the OS opens it
+    let canon = cwd.join(wanted).canonicalize().ok();
     let inside = abs
         .strip_prefix(&root)
         .ok()
@@ -401,7 +402,12 @@ fn is_inside_checkout(repo: &std::path::Path, path: &std::path::Path) -> bool {
     let inside = |p: &std::path::Path| p.starts_with(repo) || p.starts_with(&root);
     let abs = lexical_abs(&cwd, path);
     let abs_canon = lexical_abs(&cwd_canon, path);
-    inside(&abs) || inside(&abs_canon) || abs.canonicalize().is_ok_and(|p| inside(&p))
+    // Canonicalize the uncollapsed path first so `symlink/..` matches OS resolution.
+    let raw_canon = cwd.join(path).canonicalize().ok();
+    inside(&abs)
+        || inside(&abs_canon)
+        || raw_canon.as_deref().is_some_and(inside)
+        || abs.canonicalize().is_ok_and(|p| inside(&p))
 }
 
 async fn review(a: ReviewArgs) -> i32 {
@@ -499,6 +505,22 @@ async fn review(a: ReviewArgs) -> i32 {
             return 1;
         }
     };
+    let notes_file = match a
+        .notes_file
+        .as_deref()
+        .filter(|_| !a.private)
+        .map(std::path::Path::canonicalize)
+        .transpose()
+    {
+        Ok(path) => path,
+        Err(error) => {
+            eprintln!(
+                "error: resolve --notes-file: {}",
+                crate::redact::diagnostic(&error.to_string())
+            );
+            return 1;
+        }
+    };
     // event mode: a notes file inside the checkout is PR content, and notes
     // are trusted operator instructions
     for (flag, path) in [
@@ -506,6 +528,7 @@ async fn review(a: ReviewArgs) -> i32 {
             "--notes-file",
             a.notes_file.as_deref().filter(|_| !a.private),
         ),
+        ("--notes-file", notes_file.as_deref()),
         ("--playbook-dir", a.playbook_dir.as_deref()),
         ("--playbook-dir", playbook_dir.as_deref()),
     ] {
@@ -529,7 +552,7 @@ async fn review(a: ReviewArgs) -> i32 {
     };
     cfg.prune_disabled_focuses();
     if let Err(error) =
-        apply_guidance_overrides(&mut cfg, a.guidance, a.notes_file.as_deref(), a.private)
+        apply_guidance_overrides(&mut cfg, a.guidance, notes_file.as_deref(), a.private)
     {
         eprintln!("error: {}", crate::redact::diagnostic(&error.to_string()));
         return 1;
@@ -883,6 +906,7 @@ async fn doctor(
         }
     };
     println!("config: ok ({})", path.display());
+    let mut trust_ok = true;
     if let Err(e) = cfg.check_trust(false) {
         let msg = crate::redact::diagnostic(&format!("{e:#}"));
         if msg.contains("web_search") {
@@ -892,6 +916,7 @@ async fn doctor(
             println!("trust: FAIL — {msg}");
         }
         ok = false;
+        trust_ok = false;
     }
 
     let strategy = cfg.effective_strategy(strategy_override);
@@ -1045,6 +1070,8 @@ async fn doctor(
         println!(
             "vera: disabled (repository search is lexical-only; add a vera: block with an embedding endpoint to enable)"
         );
+    } else if !trust_ok {
+        println!("vera: SKIPPED — trust checks failed");
     } else {
         let repo_root = crate::git::repo_root(&repo);
         match crate::vera::VeraClient::from_config(&cfg.vera, &repo_root) {

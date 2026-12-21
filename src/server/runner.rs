@@ -77,6 +77,7 @@ pub fn child_env_with_secrets(
 ) -> Vec<(String, String)> {
     let mut env: Vec<_> = secrets
         .iter()
+        .filter(|(k, _)| dashboard::secret_name(k, token_env).is_ok())
         .map(|(k, v)| (k.clone(), v.clone()))
         .collect();
     env.extend(child_env(token_env, token, data, repo));

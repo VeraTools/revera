@@ -87,13 +87,10 @@ fn is_safe_ambient_env(key: &str) -> bool {
             | "no_proxy"
             | "RUST_LOG"
             | "RUST_BACKTRACE"
-            | "LD_LIBRARY_PATH"
             | "SYSTEMROOT"
     ) || key.starts_with("LC_")
         || key.starts_with("SSL_")
         || key.starts_with("XDG_")
-        || key.starts_with("DYLD_")
-        || key.starts_with("REVERA_TEST_")
 }
 
 fn key_allowed_for_verb(key: &str, verb: Option<&str>) -> bool {

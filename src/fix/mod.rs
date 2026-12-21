@@ -279,12 +279,8 @@ pub async fn run_agent(
     let route = stage.route(cfg);
     check_route(route, &cfg.github.token_env)?;
     // The child has a fresh redaction registry: registrations in the server
-    // process do not cross exec. Custom model headers may carry credentials.
-    for r in route.routes() {
-        for value in r.extra_headers.values() {
-            crate::redact::register(value);
-        }
-    }
+    // process do not cross exec. Register credential-bearing custom headers.
+    cfg.register_extra_header_secrets();
     let ledger = LedgerHandle::new();
     let started = Instant::now();
     let spec = terminal(stage);
@@ -536,10 +532,8 @@ pub async fn run_in_sandbox_with_env(
             crate::redact::register(&value);
             env.push((name.clone(), value));
         }
-        for value in r.extra_headers.values() {
-            crate::redact::register(value);
-        }
     }
+    cfg.register_extra_header_secrets();
     let mut input = serde_json::to_value(request).map_err(|e| Error::Invalid(e.to_string()))?;
     crate::redact::json(&mut input);
     let isolated = json!({"models":{"investigator":route_json(route)},"vera":{"enabled":false},"budget":{"retries":cfg.budget.retries.min(3)}});
@@ -669,7 +663,7 @@ pub async fn cli(cmd: FixCommand) -> i32 {
 }
 
 async fn cli_agent(a: AgentArgs, stage: Stage) -> Result<(), Error> {
-    let cfg = Config::load(&a.config).map_err(|e| Error::Config(e.to_string()))?;
+    let cfg = Config::load_literal(&a.config).map_err(|e| Error::Config(e.to_string()))?;
     let bytes = std::fs::read(&a.request)?;
     if bytes.len() > 2 * 1024 * 1024 {
         return Err(Error::Invalid("request exceeds 2 MB".into()));

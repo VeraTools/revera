@@ -317,11 +317,37 @@ pub fn diagnostic(s: &str) -> String {
     static QUERY_RE: OnceLock<Regex> = OnceLock::new();
     let userinfo_re = USERINFO_RE
         .get_or_init(|| Regex::new(r#"(https?://)[^\s/@?#"'<>]+@([^\s?#"'<>]+)"#).unwrap());
-    let query_re =
-        QUERY_RE.get_or_init(|| Regex::new(r#"(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*"#).unwrap());
+    let query_re = QUERY_RE.get_or_init(|| Regex::new(r#"(https?://[^\s?#"'<>]+)\?"#).unwrap());
     let stripped_userinfo = userinfo_re.replace_all(s, "$1[credentials-removed]@$2");
-    let stripped_query = query_re.replace_all(&stripped_userinfo, "$1?[query removed]");
+    let stripped_query = strip_url_queries(&stripped_userinfo, query_re);
     text(&stripped_query).into_owned()
+}
+
+/// Replace every URL query with `?[query removed]`, respecting an enclosing
+/// quote (`'` or `"`) immediately before the URL while still stripping quotes
+/// embedded inside an unquoted or differently-quoted URL query.
+fn strip_url_queries(s: &str, query_re: &Regex) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    while let Some(m) = query_re.find_at(s, cursor) {
+        out.push_str(&s[cursor..m.end()]);
+        out.push_str("[query removed]");
+        let opener = s.as_bytes()[..m.start()]
+            .last()
+            .copied()
+            .filter(|&b| b == b'\'' || b == b'"');
+        let tail = &s[m.end()..];
+        let end_rel = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '#' | '<' | '>')
+                    || opener.is_some_and(|q| c == q as char)
+            })
+            .unwrap_or(tail.len());
+        cursor = m.end() + end_rel;
+    }
+    out.push_str(&s[cursor..]);
+    out
 }
 
 /// Redact every string inside a JSON value in place.
@@ -346,6 +372,21 @@ mod tests {
         assert!(!out.contains("a(b)c"), "{out}");
         assert!(!out.contains("x=1"), "{out}");
         assert!(out.contains("https://h/v1?[query removed]"), "{out}");
+
+        let quoted_value = super::diagnostic("failed https://api.example/v1?token='secret' end");
+        assert!(!quoted_value.contains("secret"), "{quoted_value}");
+        assert_eq!(
+            quoted_value,
+            "failed https://api.example/v1?[query removed] end"
+        );
+
+        let wrapped =
+            super::diagnostic(r#"{"url":"https://api.example/v1?token='secret'","ok":1}"#);
+        assert!(!wrapped.contains("secret"), "{wrapped}");
+        assert_eq!(
+            wrapped,
+            r#"{"url":"https://api.example/v1?[query removed]","ok":1}"#
+        );
     }
 
     #[test]

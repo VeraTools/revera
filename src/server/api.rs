@@ -1472,7 +1472,9 @@ async fn change_secret(server: &Server, name: String, value: Option<String>) -> 
         })
         .map(|c| c.github.token_env)
         .unwrap_or_else(|_| "GITHUB_TOKEN".into());
-    dashboard::secret_name(&name, &token_env).map_err(invalid)?;
+    if value.is_some() || !dashboard.secrets.contains_key(&name) {
+        dashboard::secret_name(&name, &token_env).map_err(invalid)?;
+    }
     let mut secrets = dashboard.secrets.clone();
     if let Some(value) = value {
         if value.trim().is_empty() {

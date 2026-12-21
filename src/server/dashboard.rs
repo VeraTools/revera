@@ -469,8 +469,10 @@ impl Dashboard {
         let bootstrap_used =
             data.join("bootstrap-admin").exists() || !preferences.admins.is_empty();
         let secrets: BTreeMap<String, String> = read_json(data, "secrets.json")?;
-        for value in secrets.values() {
-            crate::redact::register(value);
+        for (name, value) in &secrets {
+            if !is_reserved_env_name(name) {
+                crate::redact::register(value);
+            }
         }
         let inventory: Option<Inventory> = read_json(data, "inventory.json")?;
         let inventory = inventory.unwrap_or_else(|| Inventory {
@@ -515,10 +517,9 @@ impl Dashboard {
         })
     }
     pub fn env(&self, name: &str) -> Option<String> {
-        let value = self
-            .secrets
-            .get(name)
-            .cloned()
+        let value = (!is_reserved_env_name(name))
+            .then(|| self.secrets.get(name).cloned())
+            .flatten()
             .or_else(|| std::env::var(name).ok());
         if let Some(value) = &value {
             crate::redact::register(value);
@@ -718,10 +719,9 @@ pub fn write_preferences(data: &Path, preferences: &Preferences) -> Result<()> {
     )
 }
 
-pub fn secret_name(name: &str, token_env: &str) -> Result<()> {
-    crate::config::check_credential_env("secret", name, token_env)?;
+pub fn is_reserved_env_name(name: &str) -> bool {
     let upper = name.to_ascii_uppercase();
-    if matches!(
+    matches!(
         upper.as_str(),
         "GH_TOKEN"
             | "PATH"
@@ -738,6 +738,7 @@ pub fn secret_name(name: &str, token_env: &str) -> Result<()> {
             | "LD_LIBRARY_PATH"
             | "LD_AUDIT"
             | "SSH_ASKPASS"
+            | "SSH_AUTH_SOCK"
             | "HTTP_PROXY"
             | "HTTPS_PROXY"
             | "ALL_PROXY"
@@ -749,7 +750,11 @@ pub fn secret_name(name: &str, token_env: &str) -> Result<()> {
     ) || upper.starts_with("GIT_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("LD_")
-    {
+}
+
+pub fn secret_name(name: &str, token_env: &str) -> Result<()> {
+    crate::config::check_credential_env("secret", name, token_env)?;
+    if is_reserved_env_name(name) {
         bail!("secret: {name} is a reserved process environment variable");
     }
     Ok(())
