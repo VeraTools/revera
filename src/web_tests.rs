@@ -364,13 +364,15 @@ async fn concurrent_investigators_cannot_consume_validation_search_or_read_capac
         .mount(&rest)
         .await;
     let web = research(&free, &rest, true, false, true);
-    let investigators = futures::future::join_all((0..12).map(|_| web.search(QUERY, false))).await;
+    let investigators =
+        futures_util::future::join_all((0..12).map(|_| web.search(QUERY, false))).await;
     assert_eq!(investigators.iter().filter(|r| r.is_ok()).count(), 2);
-    let validators = futures::future::join_all((0..12).map(|_| web.search(QUERY, true))).await;
+    let validators = futures_util::future::join_all((0..12).map(|_| web.search(QUERY, true))).await;
     assert_eq!(validators.iter().filter(|r| r.is_ok()).count(), 2);
-    let investigators = futures::future::join_all((0..12).map(|_| web.read("r1", false))).await;
+    let investigators =
+        futures_util::future::join_all((0..12).map(|_| web.read("r1", false))).await;
     assert_eq!(investigators.iter().filter(|r| r.is_ok()).count(), 2);
-    let validators = futures::future::join_all((0..12).map(|_| web.read("r1", true))).await;
+    let validators = futures_util::future::join_all((0..12).map(|_| web.read("r1", true))).await;
     assert_eq!(validators.iter().filter(|r| r.is_ok()).count(), 2);
     assert_eq!(web.state.lock().unwrap().urls.len(), 1);
     assert_eq!(web.stats("web_search")["exa_keyed"].calls, 4);
@@ -672,6 +674,7 @@ async fn fresh_validator_independently_retrieves_and_keeps_missing_or_conflictin
             assert!(
                 Command::new("git")
                     .current_dir(repo.path())
+                    .args(["-c", "commit.gpgsign=false"])
                     .args(args)
                     .status()
                     .unwrap()
@@ -798,6 +801,7 @@ async fn untrusted_head_cannot_enable_web_or_select_a_credential() {
         assert!(
             std::process::Command::new("git")
                 .current_dir(repo.path())
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .status()
                 .unwrap()

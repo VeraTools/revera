@@ -370,14 +370,7 @@ async fn validator_checks_suggestions_against_pinned_head_not_dirty_worktree() {
     }
     std::fs::write(repo.path().join("f.rs"), "ctx\nnew\nsecond\ntail\n").unwrap();
     for args in [vec!["add", "."], vec!["commit", "-qm", "head"]] {
-        assert!(
-            std::process::Command::new("git")
-                .current_dir(repo.path())
-                .args(args)
-                .status()
-                .unwrap()
-                .success()
-        );
+        crate::common::git(repo.path(), &args);
     }
     let head = revera::git::current_head(repo.path()).await.unwrap();
     std::fs::write(repo.path().join("f.rs"), "ctx\nDIRTY\nsecond\ntail\n").unwrap();

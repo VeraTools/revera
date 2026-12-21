@@ -11,7 +11,7 @@ use crate::report::RunReport;
 use crate::state::ReviewState;
 use crate::tools::submit_findings_spec;
 use anyhow::Result;
-use futures::stream::StreamExt;
+use futures_util::stream::StreamExt;
 
 /// Render the general section or the defect-class focus template.
 pub fn focus_addendum(focus: &str) -> Option<String> {
@@ -193,7 +193,7 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
         }
     });
     let mut stream =
-        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+        futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
 
     let mut raw: Vec<Finding> = vec![];
     let mut skipped = 0usize;

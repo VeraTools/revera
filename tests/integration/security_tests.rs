@@ -3,17 +3,9 @@
 use revera::config::{Config, PublishMode};
 use revera::{fsutil, git, redact};
 use std::path::Path;
-use std::process::Command;
 
 fn sh_git(dir: &Path, args: &[&str]) -> String {
-    let o = Command::new("git")
-        .current_dir(dir)
-        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
-    String::from_utf8(o.stdout).unwrap().trim().to_string()
+    crate::common::git(dir, args)
 }
 
 const BASE_YAML: &str = r#"
@@ -345,10 +337,7 @@ async fn event_config_comes_from_base_not_head() {
     )
     .unwrap();
     sh_git(r, &["commit", "-qam", "head"]);
-    let prev = std::env::current_dir().unwrap();
-    std::env::set_current_dir(r).unwrap();
-    let res = revera::cli::load_event_config(r, None, None, &base).await;
-    std::env::set_current_dir(prev).unwrap();
+    let res = revera::cli::load_event_config(r, Some(&r.join("revera.yaml")), None, &base).await;
     let (origin, c) = res.unwrap();
     assert!(origin.to_string().contains(&base), "{origin}");
     let e = c.vera.embedding.unwrap();

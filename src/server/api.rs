@@ -1791,14 +1791,14 @@ async fn models(State(server): State<Arc<Server>>, Json(input): Json<Role>) -> A
 async fn events(
     State(server): State<Arc<Server>>,
     axum::Extension(session): axum::Extension<auth::Session>,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let state = (
         server.events.subscribe(),
         server.stopping.subscribe(),
         server,
         session,
     );
-    let stream = futures::stream::unfold(
+    let stream = futures_util::stream::unfold(
         state,
         |(mut rx, mut stopping, server, session)| async move {
             loop {

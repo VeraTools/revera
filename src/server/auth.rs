@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
 };
 use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
-use futures::FutureExt;
+use futures_util::FutureExt;
 use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -20,7 +20,8 @@ const STATE: &str = "revera_oauth";
 /// Well under common proxy timeouts (Cloudflare gives up after 100 s).
 const SIGN_IN_RECONCILE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// A reconcile started by a first sign-in, which later sign-ins wait on.
-pub(super) type Refresh = futures::future::Shared<futures::future::BoxFuture<'static, ()>>;
+pub(super) type Refresh =
+    futures_util::future::Shared<futures_util::future::BoxFuture<'static, ()>>;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct User {

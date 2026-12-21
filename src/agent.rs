@@ -67,7 +67,7 @@ async fn run_tool_calls(
     toolbox: &dyn AgentTools,
     calls: &[ToolCall],
 ) -> Vec<(String, String, String)> {
-    futures::future::join_all(calls.iter().map(|c| {
+    futures_util::future::join_all(calls.iter().map(|c| {
         let name = c.name.clone();
         let args = c.arguments.clone();
         let id = c.id.clone();

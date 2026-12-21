@@ -618,6 +618,7 @@ fn child_environment_is_token_scoped() {
 fn git(directory: &Path, args: &[&str]) {
     let output = std::process::Command::new("git")
         .current_dir(directory)
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();

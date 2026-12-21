@@ -1337,7 +1337,7 @@ async fn fix_mentions_reply_or_react_once_with_durable_claims_and_live_authoriza
         .mount(&mock)
         .await;
     let payload = fix_comment("@revera-test fix", 33, "maintainer");
-    futures::future::join_all((0..4).map(|_| invoke_fix(&s, &payload))).await;
+    futures_util::future::join_all((0..4).map(|_| invoke_fix(&s, &payload))).await;
     let r = s
         .fixes
         .lock()

@@ -11,7 +11,7 @@ use crate::report::RunReport;
 use crate::state::ReviewState;
 use crate::tools::{submit_findings_spec, submit_worker_result_spec, terminal_submit_plan_spec};
 use anyhow::Result;
-use futures::stream::StreamExt;
+use futures_util::stream::StreamExt;
 use serde::Deserialize;
 
 /// Tools a delegated worker may call: read-only inspection plus both
@@ -242,7 +242,7 @@ async fn delegated_candidates(
         }
     });
     let mut lanes =
-        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+        futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut skipped = 0usize;
     let mut reports: Vec<WorkerReport> = Vec::new();
     while let Some((i, qid, worker_model, run, lane_start)) = lanes.next().await {

@@ -528,13 +528,13 @@ impl ModelClient for FixedLatencyResearcher {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn adaptive_deadline_cuts_second_research_turn_and_preserves_submission() {
     let client = FixedLatencyResearcher {
         started: Mutex::new(vec![]),
         completed: Mutex::new(vec![]),
     };
-    let start = std::time::Instant::now();
+    let start = tokio::time::Instant::now();
     let run = run_agent(
         &client,
         "s",
@@ -563,9 +563,9 @@ async fn adaptive_deadline_cuts_second_research_turn_and_preserves_submission() 
 /// reserve is spent on a low-effort wrap-up turn, so candidates are
 /// submitted instead of the whole investigation being discarded. The run
 /// still ends within the hard budget.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn slow_turn_at_the_deadline_still_submits() {
-    let t0 = std::time::Instant::now();
+    let t0 = tokio::time::Instant::now();
     let client = SlowThenSubmit {
         calls: Mutex::new(0),
         capped: Mutex::new(0),
@@ -819,12 +819,12 @@ impl ModelClient for LateThenHang {
 
 /// The notice sent after the soft deadline gets only what is left of the
 /// hard budget, not the extra grace that applies once it is already spent.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn wrap_up_after_the_soft_deadline_stays_inside_the_hard_budget() {
     let client = LateThenHang {
         terminal_requested: Mutex::new(false),
     };
-    let t0 = std::time::Instant::now();
+    let t0 = tokio::time::Instant::now();
     let r = run_agent(
         &client,
         "s",
@@ -963,7 +963,7 @@ async fn already_spent_hard_budget_still_allows_one_grace_submission() {
     assert_eq!(run.stopped, StopReason::Terminal);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn time_budget_notice_comes_while_a_reply_still_fits() {
     let b = AgentBudget {
         max_tool_calls: 100,
