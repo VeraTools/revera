@@ -77,6 +77,11 @@ run 2 "$corrupt" never;  expect "2/corrupt" 0 failed 0 ""
 shapeless="$tmp/shapeless.json"
 echo '{"findings": "nope"}' > "$shapeless"
 run 0 "$shapeless" failed; expect "0/shapeless" 1 failed 0 ""
+nonobj="$tmp/nonobj.json"
+echo '{"findings": [null], "plan": {"summary_markdown": "## Revera review\n"}}' > "$nonobj"
+run 0 "$nonobj" failed; expect "0/non-object-finding" 1 failed 0 ""
+mkdir "$tmp/dir-report.json"
+run 0 "$tmp/dir-report.json" failed; expect "0/dir-report" 1 failed 0 ""
 
 # Index runs have no report, never findings, and only exit 0 is complete.
 run 0 - failed;  expect "index/0/failed" 0 complete 0 ""
@@ -94,6 +99,15 @@ if ! grep -q 'Status: complete' "$tmp/summary" || grep -q 'Status: failed' "$tmp
     fails=$((fails + 1))
 fi
 
+# Complete reviews append the plan's summary_markdown to GITHUB_STEP_SUMMARY.
+: > "$tmp/review-summary"
+GITHUB_STEP_SUMMARY="$tmp/review-summary" GITHUB_OUTPUT="$tmp/out.txt" \
+    "$HERE/action-outcome.sh" 0 "$good" failed >/dev/null
+if ! grep -qx '## Revera review' "$tmp/review-summary"; then
+    echo "FAIL: complete review summary_markdown not appended" >&2
+    fails=$((fails + 1))
+fi
+
 mkdir "$tmp/checkout"
 cd "$tmp/checkout"
 for path in .revera .vera .revera/vera-cache.json .revera/report.json; do
@@ -105,12 +119,6 @@ for path in .revera .vera .revera/vera-cache.json .revera/report.json; do
     fi
     rm "$path"
 done
-mkdir -p .revera/report.json
-if "$HERE/action-mode.sh" pull_request >/dev/null 2>&1; then
-    echo "FAIL: accepted directory at .revera/report.json" >&2
-    fails=$((fails + 1))
-fi
-rmdir .revera/report.json
 for event in pull_request pull_request_target push schedule workflow_dispatch; do
     case "$event" in pull_request*) want=review ;; *) want=index ;; esac
     if ! mode=$("$HERE/action-mode.sh" "$event") || [ "$mode" != "$want" ]; then

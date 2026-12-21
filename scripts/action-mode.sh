@@ -13,10 +13,6 @@ for path in .revera .vera .revera/vera-cache.json .revera/report.json; do
     exit 1
   fi
 done
-if [[ -e .revera/report.json && ! -f .revera/report.json ]]; then
-  echo "revera: refusing non-regular path at .revera/report.json" >&2
-  exit 1
-fi
 case "$event" in
   pull_request|pull_request_target) echo review ;;
   push|schedule|workflow_dispatch) echo index ;;

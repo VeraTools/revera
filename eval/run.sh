@@ -67,9 +67,26 @@ for rep in $(seq "$REP_START" "$REP_END"); do
         | awk '$1 != "-" { n += $1 + $2 } END { print n + 0 }')"
     if [ -f "$OUT" ]; then
         cp "$OUT" "$REPORTS/${CONFIG_NAME}-${CORPUS}-${rep}.json"
+        SCORE_RC=0
         python3 -I "$HERE/score.py" "$OUT" "$TRUTH" \
-            "$CONFIG_NAME" "$CORPUS" "$rep" "$DIFF_LINES" > "$TMP/row.json"
-        append_locked "$RESULTS" "$TMP/row.json"
+            "$CONFIG_NAME" "$CORPUS" "$rep" "$DIFF_LINES" > "$TMP/row.json" || SCORE_RC=$?
+        if [ "$SCORE_RC" -eq 0 ] && [ -s "$TMP/row.json" ]; then
+            append_locked "$RESULTS" "$TMP/row.json"
+        else
+            echo "score.py failed (exit $SCORE_RC): $CONFIG_NAME $CORPUS rep $rep" >&2
+            python3 -I - "$CONFIG_NAME" "$CORPUS" "$rep" "$RC" "$SCORE_RC" "$TMP/stderr.log" <<'PY' > "$TMP/row.json"
+import json, sys
+config, corpus, rep, rc, score_rc, errlog = sys.argv[1:7]
+err = open(errlog).read()[-300:]
+print(json.dumps({"config": config, "corpus": corpus, "rep": int(rep),
+    "status": "failed", "reason": f"score.py exited {score_rc} (review exited {rc}): {err}",
+    "tp": 0, "fp": 0, "fn": -1, "requests": 0, "prompt_tokens": 0,
+    "completion_tokens": 0, "cached_prompt_tokens": 0,
+    "cache_write_tokens": 0, "cache_hit_rate": None,
+    "wall_ms": 0, "est_cost": 0}))
+PY
+            append_locked "$RESULTS" "$TMP/row.json"
+        fi
     else
         python3 -I - "$CONFIG_NAME" "$CORPUS" "$rep" "$RC" "$TMP/stderr.log" <<'PY' > "$TMP/row.json"
 import json, sys

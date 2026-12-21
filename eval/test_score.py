@@ -34,11 +34,14 @@ def comment(f, **fields):
     }
 
 
-def score_report(findings, comments, truth):
+def score_report(findings, comments, truth, stats=None):
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "report.json"
         truth_path = Path(tmp) / "truth.json"
-        report.write_text(json.dumps({"findings": findings, "plan": {"inline": comments}}))
+        payload = {"findings": findings, "plan": {"inline": comments}}
+        if stats is not None:
+            payload["stats"] = stats
+        report.write_text(json.dumps(payload))
         truth_path.write_text(json.dumps(truth))
         return json.loads(
             subprocess.check_output(
@@ -160,6 +163,70 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(cells["T"]["clean-PR inline"], "1")
         self.assertEqual(cells["T"]["inline FP"], "0")
         self.assertEqual(cells["legacy"]["clean-PR inline"], "-")
+
+    def test_miss_stage_tracks_deduplicated_and_candidate_only_runs(self):
+        truth_single = {
+            "defects": [{"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]}]
+        }
+        dup = finding("null-dup", line=20, title="null deref", duplicate_of="0123456789ab")
+        row = score_report([dup], [], truth_single, stats={"funnel": {}})
+        self.assertEqual((row["tp"], row["fn"], row["miss_stages"]), (0, 1, ["deduplicated"]))
+
+        truth_two = {
+            "defects": [
+                {"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]},
+                {"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]},
+            ]
+        }
+        cand = finding("null-cand", line=20, title="null deref", validation_status=None)
+        row_cand = score_report(
+            [cand], [], truth_two, stats={"validation": "disabled", "funnel": {}}
+        )
+        self.assertEqual(
+            (row_cand["tp"], row_cand["fn"], row_cand["miss_stages"]),
+            (1, 1, ["matched_other_defect"]),
+        )
+
+    def test_summarize_renders_dash_when_all_runs_crashed(self):
+        crashed = {
+            "config": "crashed-cfg",
+            "corpus": "crossfile",
+            "rep": 1,
+            "status": "failed",
+            "reason": "boom",
+            "tp": 0,
+            "fp": 0,
+            "fn": -1,
+            "requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "wall_ms": 0,
+            "est_cost": 0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            results = Path(tmp) / "results.jsonl"
+            results.write_text(json.dumps(crashed) + "\n")
+            summary = subprocess.check_output(
+                [sys.executable, str(HERE / "summarize.py"), str(results)], text=True
+            )
+        lines = summary.splitlines()
+        headers = [h.strip() for h in lines[0].split("|")[1:-1]]
+        values = [v.strip() for v in lines[2].split("|")[1:-1]]
+        row = dict(zip(headers, values, strict=True))
+        self.assertEqual(row["FN"], "- (+1 err)")
+        self.assertEqual(row["incomplete"], "1")
+        for col in (
+            "TP",
+            "TP high/crit",
+            "FP",
+            "xf",
+            "clean-PR commented",
+            "rejected",
+            "uncertain",
+            "incomplete phases",
+            "total cost",
+        ):
+            self.assertEqual(row[col], "-", col)
 
     def test_rescore_writes_separate_output_for_exact_config_labels(self):
         with tempfile.TemporaryDirectory() as tmp:

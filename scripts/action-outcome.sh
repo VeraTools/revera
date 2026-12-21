@@ -4,8 +4,9 @@
 #
 #   action-outcome.sh CODE REPORT_PATH FAIL_ON
 #
-# Writes status / report-path / findings to $GITHUB_OUTPUT (when set) and
-# exits 0 or 1 according to FAIL_ON.
+# Writes status / report-path / findings to $GITHUB_OUTPUT (when set),
+# appends the review or status summary to $GITHUB_STEP_SUMMARY (when set),
+# and exits 0 or 1 according to FAIL_ON.
 #   CODE 0 -> complete, 2 -> partial, anything else -> failed
 #   (101 = Rust panic, 127 = binary missing, 137 = SIGKILL, ...)
 # The report is only trusted for complete/partial runs; a failed process
@@ -41,8 +42,7 @@ try:
     accepted = [
         f
         for f in rep["findings"]
-        if isinstance(f, dict)
-        and f.get("validation_status") == "accepted"
+        if f.get("validation_status") == "accepted"
         and f.get("duplicate_of") is None
     ]
     summary_path = sys.argv[2]

@@ -73,11 +73,15 @@ fi
 [ -x "$BIN" ] || { echo "no revera binary at $BIN (cargo build first)" >&2; exit 1; }
 
 mkdir -p "$CACHE/repos" "$CACHE/index" "$WORK" "$REPORTS"
-CFG_KEY="$(python3 -I - "$CONFIG" <<'PY'
+cache_key_args=(cache-key --config "$CONFIG")
+[ -n "$PROFILE" ] && cache_key_args+=(--profile "$PROFILE")
+if ! CFG_KEY="$("$BIN" "${cache_key_args[@]}" 2>/dev/null)" || [ -z "$CFG_KEY" ]; then
+    CFG_KEY="$(python3 -I - "$CONFIG" <<'PY'
 import hashlib, sys
 print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest()[:12])
 PY
-)"
+    )"
+fi
 
 with_lock() {
     local lockfile="$1"
@@ -121,7 +125,8 @@ checkout() { # case dir
     git -C "$dir" checkout -q --detach "$head"
 }
 
-# Warm one index per case+config (serially: concurrent first runs would each embed).
+# Warm one index per case+index-key (serially: concurrent first runs would each embed).
+if [ "$CFG_KEY" != "disabled" ]; then
 for c in "${CASES[@]}"; do
     idx="$CACHE/index/$CFG_KEY-$c"
     [ -d "$idx/.vera" ] && continue
@@ -139,7 +144,9 @@ for c in "${CASES[@]}"; do
         break
     done
     echo "warming index: $c" >&2
-    if "$BIN" index --repo "$dir" --config "$CONFIG" > "$WORK/warm-$CFG_KEY-$c.log" 2>&1; then
+    index_args=(index --repo "$dir" --config "$CONFIG")
+    [ -n "$PROFILE" ] && index_args+=(--profile "$PROFILE")
+    if "$BIN" "${index_args[@]}" > "$WORK/warm-$CFG_KEY-$c.log" 2>&1; then
         mkdir -p "$idx/.revera"
         cp -a "$dir/.vera" "$idx/.vera"
         cp -a "$dir/.revera/vera-cache.json" "$idx/.revera/" 2>/dev/null || true
@@ -149,6 +156,7 @@ for c in "${CASES[@]}"; do
     fi
     rm -rf "$dir"
 done
+fi
 
 failed_record() {
     python3 - "$LABEL" "$1" "$2" "$3" "${4:-}" <<'PY'
@@ -173,7 +181,7 @@ run_one() {
         mv "$row.tmp" "$row"
         return 1
     }
-    if [ -d "$CACHE/index/$CFG_KEY-$c/.vera" ]; then
+    if [ "$CFG_KEY" != "disabled" ] && [ -d "$CACHE/index/$CFG_KEY-$c/.vera" ]; then
         cp -a "$CACHE/index/$CFG_KEY-$c/.vera" "$dir/repo/.vera"
         mkdir -p "$dir/repo/.revera"
         cp -a "$CACHE/index/$CFG_KEY-$c/.revera/." "$dir/repo/.revera/" 2>/dev/null || true
@@ -208,7 +216,7 @@ cases_pending=() reps_pending=()
 for c in "${CASES[@]}"; do
     for rep in $(seq 1 "$REPS"); do
         while [ "$(jobs -rp | wc -l)" -ge "$PARALLEL" ]; do
-            if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then wait -n || true; else sleep 0.2; fi
+            if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then wait -n || true; else sleep 0.2; fi
         done
         row="$rows/${#cases_pending[@]}.json"
         cases_pending+=("$c") reps_pending+=("$rep")

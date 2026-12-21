@@ -116,7 +116,7 @@ for cfg in $CONFIGS; do
     for c in $CORPORA; do
         for rep in $(seq 1 "$REPS"); do
             while [ "$(jobs_running)" -ge 3 ]; do
-                if [ "${BASH_VERSINFO[0]:-0}" -ge 4 ]; then wait -n || true; else sleep 0.2; fi
+                if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then wait -n || true; else sleep 0.2; fi
             done
             bash "$HERE/run.sh" "$cfg" "$c" 1 "$rep" &
         done

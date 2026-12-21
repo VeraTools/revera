@@ -38,22 +38,36 @@ DROP_STAGE = {
 def miss_stage(r, defect):
     """Where a missed defect was lost: the validator verdict of a matching
     candidate, an accepted finding that the matching gave to another defect,
-    the pre-validation drop reason recorded in stats.funnel, or never_proposed
-    when no candidate matched at all. Reports without stats.funnel (engines
-    that do not record pre-validation drops) cannot tell a candidate that was
-    never proposed from one dropped before validation: those are
-    unattributed."""
+    a finding collapsed by post-validation deduplication, the pre-validation
+    drop reason recorded in stats.funnel, or never_proposed when no candidate
+    matched at all. Reports without stats.funnel (engines that do not record
+    pre-validation drops) cannot tell a candidate that was never proposed from
+    one dropped before validation: those are unattributed."""
+    candidate_only = (r.get("stats") or {}).get("validation") == "disabled"
     for f in r.get("findings", []):
         st = f.get("validation_status")
         if st in ("rejected", "uncertain") and is_tp(f, defect):
             return st
     for f in r.get("findings", []):
         if (
-            f.get("validation_status") == "accepted"
+            (
+                f.get("validation_status") == "accepted"
+                or (candidate_only and f.get("validation_status") is None)
+            )
             and not f.get("duplicate_of")
             and is_tp(f, defect)
         ):
             return "matched_other_defect"
+    for f in r.get("findings", []):
+        if (
+            (
+                f.get("validation_status") == "accepted"
+                or (candidate_only and f.get("validation_status") is None)
+            )
+            and f.get("duplicate_of")
+            and is_tp(f, defect)
+        ):
+            return "deduplicated"
     funnel = (r.get("stats") or {}).get("funnel")
     for d in (funnel or {}).get("dropped", []):
         if is_tp(

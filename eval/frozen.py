@@ -166,6 +166,8 @@ def score(findings, truth, min_sev, candidate_fixes):
     }
     cases = []
     for f in findings:
+        if f.get("duplicate_of"):
+            continue
         label = truth.get(f.get("defect_key"))
         st = f.get("validation_status")
         rationale = f.get("rationale") or ""
@@ -175,9 +177,7 @@ def score(findings, truth, min_sev, candidate_fixes):
             or rationale == "run time budget exhausted"
         )
         surfaced = (
-            st == "accepted"
-            and not f.get("duplicate_of")
-            and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
+            st == "accepted" and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
         )
         fix = f.get("validated_fix")
         cases.append(

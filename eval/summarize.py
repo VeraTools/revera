@@ -47,15 +47,22 @@ for cfg in order + sorted(set(agg) - set(order)):
         continue
     measured = [r for r in rs if r.get("fn", 0) >= 0]
     crashed = len(rs) - len(measured)
-    tp = sum(r["tp"] for r in measured)
-    fn_val = sum(r["fn"] for r in measured)
-    fn = f"{fn_val} (+{crashed} err)" if crashed else str(fn_val)
-    fp = sum(r["fp"] for r in measured)
-    xf = sum(r.get("xf", 0) for r in measured)
-    tp_high = sum(r.get("tp_high", 0) for r in measured)
-    rejected = sum(r.get("rejected", 0) for r in measured)
-    uncertain = sum(r.get("uncertain", 0) for r in measured)
-    clean_commented = sum(1 for r in measured if is_clean(r) and r["fp"] > 0)
+    if measured:
+        tp = sum(r["tp"] for r in measured)
+        fn_val = sum(r["fn"] for r in measured)
+        fn = f"{fn_val} (+{crashed} err)" if crashed else str(fn_val)
+        fp = sum(r["fp"] for r in measured)
+        xf = sum(r.get("xf", 0) for r in measured)
+        tp_high = sum(r.get("tp_high", 0) for r in measured)
+        rejected = sum(r.get("rejected", 0) for r in measured)
+        uncertain = sum(r.get("uncertain", 0) for r in measured)
+        clean_commented = sum(1 for r in measured if is_clean(r) and r["fp"] > 0)
+        inc_phases = sum(r.get("incomplete_phases") or 0 for r in measured)
+        cost_str = f"${sum(r['est_cost'] for r in measured):.4f}"
+    else:
+        tp = tp_high = fp = xf = clean_commented = rejected = uncertain = inc_phases = "-"
+        fn = f"- (+{crashed} err)" if crashed else "-"
+        cost_str = "-"
     # rows scored before inline placement was measured carry no inline
     # fields: show "-" for them rather than a measured-looking zero
     inline_rs = [r for r in measured if "tp_inline" in r]
@@ -75,7 +82,6 @@ for cfg in order + sorted(set(agg) - set(order)):
     wall_str = f"{statistics.median(walls):.1f}" if walls else "-"
     fv = [r["first_validated_s"] for r in measured if r.get("first_validated_s") is not None]
     fv_str = f"{statistics.median(fv):.1f}" if fv else "-"
-    inc_phases = sum(r.get("incomplete_phases") or 0 for r in measured)
     reqs = [r["requests"] for r in measured]
     req_str = f"{statistics.mean(reqs):.1f}" if reqs else "-"
     toks = [r["prompt_tokens"] + r["completion_tokens"] for r in measured]
@@ -86,12 +92,11 @@ for cfg in order + sorted(set(agg) - set(order)):
         if cache_prompt_tokens
         else "-"
     )
-    cost = sum(r["est_cost"] for r in measured)
     row = (
         f"| {cfg} | {tp} | {tp_high} | {fn} | {fp} | {xf} | {clean_commented} | {clean_inline} | {tp_inline} | {fp_inline} | {rejected} | {uncertain} | {incomplete} | "
         f"{wall_str} | {fv_str} | {inc_phases} | "
         f"{req_str} | "
-        f"{tok_str} | {cache_hit} | ${cost:.4f} |"
+        f"{tok_str} | {cache_hit} | {cost_str} |"
     )
     assert len(row.split("|")) == len(HEADER.split("|")), row
     print(row)
@@ -103,6 +108,7 @@ STAGES = [
     "never_proposed",
     "unattributed",
     "matched_other_defect",
+    "deduplicated",
     "merged_away",
     "severity_dropped",
     "already_tracked",
