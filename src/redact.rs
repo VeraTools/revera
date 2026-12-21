@@ -220,16 +220,24 @@ fn matcher() -> Arc<Matcher> {
 }
 
 /// Keep a short-lived credential redacted without retaining it after its use.
-pub struct ScopedSecret(String);
+/// Enforces the same minimum length as [`register`] so short values do not mask
+/// unrelated substrings across concurrent output.
+pub struct ScopedSecret(Option<String>);
 impl ScopedSecret {
     pub fn new(value: &str) -> Self {
-        write_registry().add_scoped(value);
-        Self(value.into())
+        let v = value.trim();
+        if v.len() < MIN_SECRET_LEN {
+            return Self(None);
+        }
+        write_registry().add_scoped(v);
+        Self(Some(v.into()))
     }
 }
 impl Drop for ScopedSecret {
     fn drop(&mut self) {
-        write_registry().remove_scoped(&self.0);
+        if let Some(v) = &self.0 {
+            write_registry().remove_scoped(v);
+        }
     }
 }
 

@@ -217,6 +217,9 @@ pub struct RunLedger {
     /// Route-scoped compatibility adjustments confirmed by a usable success,
     /// shared across recreated clients (e.g. per-candidate validators).
     pub learned_compat: std::collections::HashMap<(String, String), http::LearnedCompat>,
+    /// Shared counter for Gemini synthesized tool call IDs so fallback Gemini
+    /// adapters in the same run never collide on `<tool>-0`.
+    pub gemini_call_counter: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -266,6 +269,9 @@ impl LedgerHandle {
             .entry((route.to_string(), model.to_string()))
             .or_default()
             .merge(update);
+    }
+    pub fn gemini_call_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.0.lock().unwrap().gemini_call_counter.clone()
     }
     pub fn request_count(&self) -> u32 {
         self.0.lock().unwrap().entries.len() as u32

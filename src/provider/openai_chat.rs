@@ -1,7 +1,7 @@
 use super::http::{
     AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
     capped_effort, detect_400_fallback, from_route_api_key, join_endpoint_url, parse_json_response,
-    route_headers,
+    route_compat_key, route_headers,
 };
 use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
 use crate::config::{ModelRoute, ReasoningEffort, ReasoningField};
@@ -97,6 +97,14 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         format!(
             "openai-chat:{}",
             crate::config::identity_url(self.route.base_url.as_deref().unwrap_or(""))
+        )
+    }
+
+    fn compat_key(&self) -> String {
+        route_compat_key(
+            "openai-chat",
+            self.route.base_url.as_deref().unwrap_or(""),
+            &self.route,
         )
     }
 

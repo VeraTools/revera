@@ -33,16 +33,33 @@ pub fn shared_http_client() -> Result<reqwest::Client, ProviderError> {
         return build();
     };
     static CLIENTS: OnceLock<
-        Mutex<std::collections::HashMap<tokio::runtime::Id, reqwest::Client>>,
+        Mutex<std::collections::VecDeque<(tokio::runtime::Id, reqwest::Client)>>,
     > = OnceLock::new();
-    let map = CLIENTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    const MAX_CACHED_RUNTIMES: usize = 8;
+    let cache = CLIENTS.get_or_init(|| Mutex::new(std::collections::VecDeque::new()));
     let id = handle.id();
-    if let Some(client) = map.lock().unwrap().get(&id).cloned() {
-        return Ok(client);
+    {
+        let mut guard = cache.lock().unwrap();
+        if let Some(pos) = guard.iter().position(|(k, _)| *k == id) {
+            let entry = guard.remove(pos).unwrap();
+            let client = entry.1.clone();
+            guard.push_back(entry);
+            return Ok(client);
+        }
     }
     let client = build()?;
-    let mut guard = map.lock().unwrap();
-    Ok(guard.entry(id).or_insert(client).clone())
+    let mut guard = cache.lock().unwrap();
+    if let Some(pos) = guard.iter().position(|(k, _)| *k == id) {
+        let entry = guard.remove(pos).unwrap();
+        let existing = entry.1.clone();
+        guard.push_back(entry);
+        return Ok(existing);
+    }
+    if guard.len() >= MAX_CACHED_RUNTIMES {
+        guard.pop_front();
+    }
+    guard.push_back((id, client.clone()));
+    Ok(client)
 }
 
 /// Stable id for this process run, used by routes that set `session_header`
@@ -58,15 +75,34 @@ pub fn from_route_api_key(route: &ModelRoute) -> Result<String, ProviderError> {
     crate::redact::secret_env(&env_name).ok_or(ProviderError::MissingKey(env_name))
 }
 
+/// True for header names likely to carry authentication credentials.
+fn is_secret_header_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "auth",
+        "key",
+        "secret",
+        "token",
+        "cookie",
+        "password",
+        "credential",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// Headers shared by all four HTTP adapters: the route's extra_headers plus
-/// its `session_header` carrying the per-run id. Non-empty `extra_headers`
-/// values are registered for redaction.
+/// its `session_header` carrying the per-run id. Values of credential-bearing
+/// `extra_headers` are registered for redaction without redacting public
+/// routing headers (e.g. `x-model` or `anthropic-beta`) out of JSON bodies.
 pub fn route_headers(route: &ModelRoute) -> Vec<(String, String)> {
     let mut headers: Vec<(String, String)> = route
         .extra_headers
         .iter()
         .map(|(k, v)| {
-            crate::redact::register(v);
+            if is_secret_header_name(k) {
+                crate::redact::register(v);
+            }
             (k.clone(), v.clone())
         })
         .collect();
@@ -74,6 +110,53 @@ pub fn route_headers(route: &ModelRoute) -> Vec<(String, String)> {
         headers.push((name.clone(), run_session_id().to_string()));
     }
     headers
+}
+
+/// Stable, opaque cache key for route-scoped learned compatibility, hashing
+/// the full configured base URL (including query values), model, and sorted
+/// extra headers so distinct gateway targets never alias and raw secrets
+/// never appear in cache keys.
+pub fn route_compat_key(protocol: &str, base: &str, route: &ModelRoute) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(protocol.as_bytes());
+    h.update([0]);
+    h.update(base.as_bytes());
+    h.update([0]);
+    h.update(route.model.as_bytes());
+    let mut headers: Vec<(&String, &String)> = route.extra_headers.iter().collect();
+    headers.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in headers {
+        h.update([0]);
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.as_bytes());
+    }
+    hex::encode(h.finalize())
+}
+
+/// Strip a trailing path slash and optional duplicate version suffix (e.g.
+/// `/v1` or `/v1beta`) from `base` without mutating any query string.
+pub fn normalize_base_url(base: &str, strip_suffix: Option<&str>) -> String {
+    if let Ok(mut parsed) = url::Url::parse(base) {
+        let mut path = parsed.path().trim_end_matches('/').to_string();
+        if let Some(suffix) = strip_suffix
+            && let Some(stripped) = path.strip_suffix(suffix)
+        {
+            path = stripped.to_string();
+        }
+        parsed.set_path(&path);
+        let out = parsed.to_string();
+        if parsed.query().is_none() && parsed.fragment().is_none() {
+            return out.trim_end_matches('/').to_string();
+        }
+        return out;
+    }
+    let trimmed = base.trim_end_matches('/');
+    match strip_suffix {
+        Some(suffix) => trimmed.strip_suffix(suffix).unwrap_or(trimmed).to_string(),
+        None => trimmed.to_string(),
+    }
 }
 
 /// Append `endpoint_path` to `base` while preserving any query string
@@ -106,11 +189,13 @@ pub fn join_endpoint_url(base: &str, strip_suffix: Option<&str>, endpoint_path: 
 
 /// Reconcile a thinking-token budget with `max_out`, keeping at least 1024
 /// tokens of headroom for the answer and at least `min_budget` tokens for
-/// thinking (raising `max_out` to `budget + max_out` when needed).
+/// thinking (raising `max_out` to `budget + max(max_out, 1024)` when needed).
 pub fn reconcile_thinking_budget(requested: u64, max_out: u64, min_budget: u64) -> (u64, u64) {
     let budget = requested.min(max_out.saturating_sub(1024)).max(min_budget);
-    let effective_max = if max_out <= budget + 1024 {
-        budget.saturating_add(max_out)
+    let effective_max = if budget == 0 {
+        max_out
+    } else if max_out <= budget.saturating_add(1024) {
+        budget.saturating_add(max_out.max(1024))
     } else {
         max_out
     };
@@ -122,6 +207,7 @@ pub fn reconcile_thinking_budget(requested: u64, max_out: u64, min_budget: u64) 
 pub fn ensure_json_object(value: &Value) -> Value {
     match value {
         Value::Object(_) => value.clone(),
+        Value::Null => serde_json::json!({}),
         other => serde_json::json!({"_value": other}),
     }
 }
@@ -174,7 +260,9 @@ impl LearnedCompat {
         self.drop_temperature |= attempt.drop_temperature;
         self.drop_cache_hint |= attempt.drop_cache_hint;
         self.drop_provider_state |= attempt.drop_provider_state;
-        if self.anthropic_budget_mode.is_none() {
+        if attempt.drop_reasoning {
+            self.anthropic_budget_mode = None;
+        } else if self.anthropic_budget_mode.is_none() {
             self.anthropic_budget_mode = attempt.anthropic_budget_mode;
         }
     }
@@ -213,6 +301,10 @@ pub struct AttemptState {
     /// Omit echoed opaque `provider_state` items (e.g. encrypted reasoning)
     /// when a load-balanced endpoint cannot decrypt items from another key.
     pub drop_provider_state: bool,
+    /// Per-request fallback: omit echoed prior reasoning items for this
+    /// failing transcript only (e.g. dangling item without following output),
+    /// without disabling encrypted reasoning on future fresh transcripts.
+    pub drop_reasoning_items: bool,
     /// Per-attempt marker: true only when `build()` actually emitted prior
     /// opaque `provider_state` items in the outbound payload.
     pub sent_provider_state: bool,
@@ -239,6 +331,7 @@ impl Default for AttemptState {
             drop_reasoning: false,
             drop_cache_hint: false,
             drop_provider_state: false,
+            drop_reasoning_items: false,
             sent_provider_state: false,
             sent_temperature: None,
             sent_reasoning: None,
@@ -355,6 +448,10 @@ pub struct HttpRequestSpec {
 /// responses. No I/O — HttpTransport owns the socket and retry loop.
 pub trait ProtocolAdapter: Send + Sync {
     fn label(&self) -> String;
+    /// Opaque route identity used to scope shared `LearnedCompat` entries.
+    fn compat_key(&self) -> String {
+        self.label()
+    }
     fn model(&self) -> &str;
     /// Reasoning effort the route was configured with ("none" when off).
     fn requested_reasoning(&self) -> String;
@@ -371,8 +468,8 @@ pub trait ProtocolAdapter: Send + Sync {
 }
 
 /// Construct a protocol-specific `ModelClient` for any HTTP `Protocol`.
-/// When `api_key` is `Some`, it is used verbatim (e.g. dashboard probes);
-/// otherwise the key is resolved from `route.api_key_env`.
+/// When `api_key` is `Some`, it is trimmed and registered directly (e.g.
+/// dashboard probes); otherwise the key is resolved from `route.api_key_env`.
 pub fn build_client(
     route: ModelRoute,
     api_key: Option<String>,
@@ -398,10 +495,14 @@ pub fn build_client(
             adapter: super::anthropic::AnthropicAdapter::with_api_key(route, key),
             transport,
         })),
-        Protocol::Gemini => Ok(Arc::new(HttpClient {
-            adapter: super::gemini::GeminiAdapter::with_api_key(route, key),
-            transport,
-        })),
+        Protocol::Gemini => {
+            let counter = transport.ledger.gemini_call_counter();
+            Ok(Arc::new(HttpClient {
+                adapter: super::gemini::GeminiAdapter::with_api_key(route, key)
+                    .with_id_counter(counter),
+                transport,
+            }))
+        }
         Protocol::Scripted => Err(ProviderError::Other(
             "build_client requires an HTTP protocol".into(),
         )),
@@ -414,13 +515,13 @@ pub enum BodyReadError {
 }
 
 /// Stream a response body up to `max_bytes`. When `truncate` is true (used for
-/// non-2xx error bodies), reading stops early once `max_bytes` are buffered;
+/// non-2xx error bodies), reading stops as soon as `max_bytes` are buffered;
 /// when false (2xx JSON payloads), exceeding `max_bytes` fails cleanly.
-pub async fn read_bounded_body(
+pub async fn read_bounded_bytes(
     mut resp: reqwest::Response,
     max_bytes: usize,
     truncate: bool,
-) -> Result<String, BodyReadError> {
+) -> Result<Vec<u8>, BodyReadError> {
     let mut buf = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(BodyReadError::Reqwest)? {
         if buf.len().saturating_add(chunk.len()) > max_bytes {
@@ -432,7 +533,20 @@ pub async fn read_bounded_body(
             return Err(BodyReadError::TooLarge(max_bytes));
         }
         buf.extend_from_slice(&chunk);
+        if truncate && buf.len() >= max_bytes {
+            break;
+        }
     }
+    Ok(buf)
+}
+
+/// Stream a response body as lossy UTF-8 up to `max_bytes`.
+pub async fn read_bounded_body(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    truncate: bool,
+) -> Result<String, BodyReadError> {
+    let buf = read_bounded_bytes(resp, max_bytes, truncate).await?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
@@ -609,6 +723,7 @@ impl HttpTransport {
             model: adapter.model().to_string(),
             requested: adapter.requested_reasoning(),
         };
+        let compat_key = adapter.compat_key();
         let mut attempt = AttemptState {
             reasoning_cap: cap,
             ..AttemptState::default()
@@ -628,7 +743,7 @@ impl HttpTransport {
             // Pick up adjustments learned on this client or sibling clients sharing the ledger.
             self.learned.lock().unwrap().apply_to(&mut attempt);
             self.ledger
-                .learned_compat(&tel.label, &tel.model)
+                .learned_compat(&compat_key, &tel.model)
                 .apply_to(&mut attempt);
 
             let spec = match adapter.build(messages, tools, &mut attempt) {
@@ -825,10 +940,13 @@ impl HttpTransport {
                     };
                     match parsed {
                         Parse::Ok(message, usage) => {
+                            if attempt.drop_reasoning {
+                                pending.anthropic_budget_mode = None;
+                            }
                             if !pending.is_empty() {
                                 self.learned.lock().unwrap().merge(&pending);
                                 self.ledger
-                                    .merge_learned_compat(&tel.label, &tel.model, &pending);
+                                    .merge_learned_compat(&compat_key, &tel.model, &pending);
                             }
                             let latency = attempt_start.elapsed().as_millis() as u64;
                             guard.record(LedgerEntry {
@@ -946,13 +1064,23 @@ fn is_quota_or_policy(lower_body: &str, code: Option<&str>) -> bool {
         || lower_body.contains("usage policy")
 }
 
+fn error_numeric_code(body: &str) -> Option<u64> {
+    let v: Value = serde_json::from_str(body).ok()?;
+    v["error"]["code"].as_u64().or_else(|| v["code"].as_u64())
+}
+
 fn wrapped_upstream_failure(body: &str) -> Option<FallbackReason> {
     let lower = body.to_ascii_lowercase();
     let code = error_code(body);
-    if lower.contains("status 402") || is_quota_or_policy(&lower, code.as_deref()) {
+    let num = error_numeric_code(body);
+    if lower.contains("status 402")
+        || num == Some(402)
+        || is_quota_or_policy(&lower, code.as_deref())
+    {
         Some(FallbackReason::QuotaOrPolicy)
     } else if lower.contains("status 401")
         || lower.contains("status 403")
+        || matches!(num, Some(401 | 403))
         || matches!(
             code.as_deref(),
             Some("authentication_error" | "permission_denied")
@@ -960,6 +1088,7 @@ fn wrapped_upstream_failure(body: &str) -> Option<FallbackReason> {
     {
         Some(FallbackReason::Authentication)
     } else if lower.contains("status 404")
+        || num == Some(404)
         || matches!(
             code.as_deref(),
             Some("model_not_found" | "not_found_error" | "not_found")
@@ -971,6 +1100,7 @@ fn wrapped_upstream_failure(body: &str) -> Option<FallbackReason> {
         || lower.contains("status 502")
         || lower.contains("status 503")
         || lower.contains("status 504")
+        || matches!(num, Some(429 | 500..=599))
         || matches!(
             code.as_deref(),
             Some(
@@ -978,6 +1108,11 @@ fn wrapped_upstream_failure(body: &str) -> Option<FallbackReason> {
                     | "rate_limit_error"
                     | "resource_exhausted"
                     | "overloaded_error"
+                    | "unavailable"
+                    | "service_unavailable"
+                    | "server_error"
+                    | "internal"
+                    | "deadline_exceeded"
             )
         )
     {
@@ -1071,6 +1206,7 @@ mod tests {
             drop_reasoning: true,
             drop_cache_hint: true,
             drop_provider_state: true,
+            drop_reasoning_items: true,
             sent_provider_state: true,
             sent_temperature: Some(true),
             sent_reasoning: Some(true),
@@ -1167,5 +1303,33 @@ mod tests {
         );
         assert!(p.is_none());
         assert!(!no_temp.drop_temperature);
+    }
+
+    #[test]
+    fn ensure_json_object_and_thinking_budget_headroom_and_wrapped_503() {
+        assert_eq!(ensure_json_object(&Value::Null), serde_json::json!({}));
+        assert_eq!(
+            ensure_json_object(&serde_json::json!(42)),
+            serde_json::json!({"_value": 42})
+        );
+        assert_eq!(reconcile_thinking_budget(1024, 512, 1024), (1024, 2048));
+        assert_eq!(reconcile_thinking_budget(1024, 0, 1024), (1024, 2048));
+        assert_eq!(reconcile_thinking_budget(16384, 4000, 1024), (2976, 6976));
+        assert_eq!(
+            wrapped_upstream_failure(
+                r#"{"error":{"code":503,"status":"UNAVAILABLE","message":"Service temporarily unavailable"}}"#
+            ),
+            Some(FallbackReason::RateLimitOrServer)
+        );
+        assert_eq!(
+            normalize_base_url(
+                "https://gateway.example/v1?upstream=https://example.org/",
+                Some("/v1")
+            ),
+            "https://gateway.example/?upstream=https://example.org/"
+        );
+        // Short ScopedSecret must not mask matching substrings.
+        let _short = crate::redact::ScopedSecret::new("short");
+        assert_eq!(crate::redact::text("short text"), "short text");
     }
 }

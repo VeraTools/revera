@@ -1,7 +1,7 @@
 use super::http::{
     AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
     capped_effort, detect_400_fallback, from_route_api_key, join_endpoint_url, parse_json_response,
-    route_headers,
+    route_compat_key, route_headers,
 };
 use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
 use crate::config::{ModelRoute, ReasoningEffort};
@@ -26,12 +26,7 @@ impl OpenAiResponsesAdapter {
     pub fn with_api_key(route: ModelRoute, api_key: String) -> Self {
         let api_key = api_key.trim().to_string();
         crate::redact::register(&api_key);
-        let base = route
-            .base_url
-            .as_deref()
-            .unwrap_or("")
-            .trim_end_matches('/')
-            .to_string();
+        let base = route.base_url.as_deref().unwrap_or("").to_string();
         Self {
             route,
             api_key,
@@ -148,6 +143,10 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         )
     }
 
+    fn compat_key(&self) -> String {
+        route_compat_key("openai-responses", &self.base, &self.route)
+    }
+
     fn model(&self) -> &str {
         &self.route.model
     }
@@ -176,7 +175,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
     ) -> Result<HttpRequestSpec, ProviderError> {
         let (instructions, input, sent_provider_state) = to_input(
             messages,
-            attempt.drop_provider_state,
+            attempt.drop_provider_state || attempt.drop_reasoning_items,
             attempt.drop_reasoning,
         );
         attempt.sent_provider_state = sent_provider_state;
@@ -250,16 +249,26 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
             attempt.drop_cache_hint = true;
             return Parse::RetrySameSlot("400: retrying without prompt cache hint".into());
         }
-        if status == 400 && attempt.sent_provider_state && !attempt.drop_provider_state && {
+        if status == 400 && attempt.sent_provider_state {
             let lower = body.to_ascii_lowercase();
-            body.contains("invalid_encrypted_content")
-                || lower.contains("encrypted content could not be decrypted")
-                || lower.contains("without its required following item")
-        } {
-            attempt.drop_provider_state = true;
-            return Parse::RetrySameSlot(
-                "400: retrying without prior encrypted reasoning items".into(),
-            );
+            if !attempt.drop_provider_state
+                && (body.contains("invalid_encrypted_content")
+                    || lower.contains("encrypted content could not be decrypted"))
+            {
+                attempt.drop_provider_state = true;
+                return Parse::RetrySameSlot(
+                    "400: retrying without prior encrypted reasoning items".into(),
+                );
+            }
+            if !attempt.drop_provider_state
+                && !attempt.drop_reasoning_items
+                && lower.contains("without its required following item")
+            {
+                attempt.drop_reasoning_items = true;
+                return Parse::RetrySameSlot(
+                    "400: retrying without dangling prior reasoning items".into(),
+                );
+            }
         }
         // temperature or reasoning 400 -> drop the named field, same slot
         if let Some(p) = detect_400_fallback(

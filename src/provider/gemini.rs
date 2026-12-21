@@ -1,19 +1,23 @@
 use super::http::{
     AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
     detect_400_fallback, ensure_json_object, from_route_api_key, join_endpoint_url,
-    parse_json_response, reconcile_thinking_budget, route_headers,
+    normalize_base_url, parse_json_response, reconcile_thinking_budget, route_compat_key,
+    route_headers,
 };
 use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
 use crate::config::{ModelRoute, ReasoningEffort};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// Google AI (Gemini) generateContent adapter.
 pub struct GeminiAdapter {
     route: ModelRoute,
     api_key: String,
     base: String,
-    id_counter: AtomicU64,
+    id_counter: Arc<AtomicU64>,
 }
 
 pub type GeminiClient = HttpClient<GeminiAdapter>;
@@ -31,14 +35,18 @@ impl GeminiAdapter {
             .base_url
             .as_deref()
             .unwrap_or("https://generativelanguage.googleapis.com")
-            .trim_end_matches('/')
             .to_string();
         Self {
             route,
             api_key,
             base,
-            id_counter: AtomicU64::new(0),
+            id_counter: Arc::new(AtomicU64::new(0)),
         }
+    }
+
+    pub fn with_id_counter(mut self, counter: Arc<AtomicU64>) -> Self {
+        self.id_counter = counter;
+        self
     }
 
     fn normalized_model(&self) -> &str {
@@ -49,21 +57,7 @@ impl GeminiAdapter {
     }
 
     fn normalized_base(&self) -> String {
-        if let Ok(mut parsed) = url::Url::parse(&self.base) {
-            let stripped = parsed
-                .path()
-                .trim_end_matches('/')
-                .strip_suffix("/v1beta")
-                .unwrap_or(parsed.path().trim_end_matches('/'))
-                .to_string();
-            parsed.set_path(&stripped);
-            parsed.to_string().trim_end_matches('/').to_string()
-        } else {
-            self.base
-                .trim_end_matches('/')
-                .trim_end_matches("/v1beta")
-                .to_string()
-        }
+        normalize_base_url(&self.base, Some("/v1beta"))
     }
 }
 
@@ -76,8 +70,9 @@ impl HttpClient<GeminiAdapter> {
         role: &str,
     ) -> Result<Self, ProviderError> {
         let timeout_secs = route.timeout_secs;
+        let counter = ledger.gemini_call_counter();
         Ok(Self {
-            adapter: GeminiAdapter::from_route(route)?,
+            adapter: GeminiAdapter::from_route(route)?.with_id_counter(counter),
             transport: HttpTransport::new(ledger, max_requests, retries, role, timeout_secs)?,
         })
     }
@@ -239,6 +234,10 @@ impl ProtocolAdapter for GeminiAdapter {
             "gemini:{}",
             crate::config::identity_url(&self.normalized_base())
         )
+    }
+
+    fn compat_key(&self) -> String {
+        route_compat_key("gemini", &self.normalized_base(), &self.route)
     }
 
     fn model(&self) -> &str {
@@ -422,10 +421,18 @@ impl ProtocolAdapter for GeminiAdapter {
         }
         let has_text = text_parts.iter().any(|t| !t.trim().is_empty());
         if calls.is_empty() && !has_text {
+            let mut sanitized = parsed.clone();
+            if let Some(candidates) = sanitized["candidates"].as_array_mut() {
+                for cand in candidates {
+                    if let Some(parts) = cand["content"]["parts"].as_array_mut() {
+                        parts.retain(|p| p["thought"].as_bool() != Some(true));
+                    }
+                }
+            }
             return Parse::ErrWithUsage(
                 ProviderError::Other(format!(
                     "no candidates[0].content.parts in response: {}",
-                    crate::text::excerpt_bytes(&parsed.to_string(), 500)
+                    crate::text::excerpt_bytes(&sanitized.to_string(), 500)
                 )),
                 usage,
             );

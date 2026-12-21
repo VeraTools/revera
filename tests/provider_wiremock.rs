@@ -4330,3 +4330,167 @@ async fn transport_blocks_redirects_and_probe_models_strips_gemini_prefix() {
     assert_eq!(listed, vec!["gemini-2.5-pro", "gemini-3-flash-preview"]);
     gem.verify().await;
 }
+
+#[tokio::test]
+async fn dangling_reasoning_item_recovery_stays_local_to_failing_transcript() {
+    let server = MockServer::start().await;
+    // First attempt on bad transcript returns dangling-item 400.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "message": "Item 'rs_bad' of type 'reasoning' was provided without its required following item."
+            }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Retry without dangling reasoning items succeeds; subsequent fresh client also succeeds.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": [
+                {"type":"reasoning","id":"rs_fresh","encrypted_content":"ENC_FRESH","summary":[]},
+                {"type":"message","content":[{"type":"output_text","text":"ok"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 5}
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let ledger = LedgerHandle::new();
+    let rt = route_reasoning(
+        &server.uri(),
+        Protocol::OpenaiResponses,
+        "o3",
+        spec(ReasoningEffort::High, None, ReasoningField::Auto),
+    );
+    let c1 = HttpClient {
+        adapter: OpenAiResponsesAdapter::from_route(rt.clone()).unwrap(),
+        transport: HttpTransport::new(ledger.clone(), 10, 0, "v1", 300).unwrap(),
+    };
+    let bad_turn = ChatMessage {
+        role: revera::provider::Role::Assistant,
+        content: Some("prior".into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        name: None,
+        provider_state: Some(json!([{"type":"reasoning","id":"rs_bad","encrypted_content":"OLD"}])),
+    };
+    c1.complete(
+        &[ChatMessage::user("hi"), bad_turn, ChatMessage::user("next")],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // A fresh client sharing the same ledger must still request encrypted reasoning and replay items.
+    let c2 = HttpClient {
+        adapter: OpenAiResponsesAdapter::from_route(rt).unwrap(),
+        transport: HttpTransport::new(ledger, 10, 0, "v2", 300).unwrap(),
+    };
+    let good_turn = ChatMessage {
+        role: revera::provider::Role::Assistant,
+        content: Some("fresh".into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        name: None,
+        provider_state: Some(json!([{"type":"reasoning","id":"rs_ok","encrypted_content":"OK"}])),
+    };
+    c2.complete(
+        &[
+            ChatMessage::user("start"),
+            good_turn,
+            ChatMessage::user("cont"),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 3);
+    let fresh_body: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+    assert_eq!(
+        fresh_body["include"],
+        json!(["reasoning.encrypted_content"]),
+        "dangling-item recovery must not disable encrypted reasoning globally: {fresh_body}"
+    );
+    assert!(
+        fresh_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "rs_ok"),
+        "fresh client must still replay reasoning items: {fresh_body}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn public_routing_extra_headers_do_not_redact_model_in_request_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut rt = route_for(&server.uri(), Protocol::OpenaiChat, "gpt-4o-mini-routing");
+    rt.extra_headers
+        .insert("x-model".into(), "gpt-4o-mini-routing".into());
+    let c = OpenAiChatClient::new(rt, LedgerHandle::new(), 5, 0, "test").unwrap();
+    c.complete(&[ChatMessage::user("use gpt-4o-mini-routing")], &[])
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["model"], "gpt-4o-mini-routing");
+    assert_eq!(body["messages"][0]["content"], "use gpt-4o-mini-routing");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_thought_only_error_omits_thoughts_and_probe_rejects_invalid_utf8() {
+    let gem = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "TOP_SECRET_INTERNAL_THOUGHT", "thought": true}
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 0, "thoughtsTokenCount": 9}
+        })))
+        .expect(1)
+        .mount(&gem)
+        .await;
+    let rt = route_for(&gem.uri(), Protocol::Gemini, "gemini-2.5-pro");
+    let c = HttpClient {
+        adapter: GeminiAdapter::from_route(rt).unwrap(),
+        transport: HttpTransport::new(LedgerHandle::new(), 5, 0, "test", 300).unwrap(),
+    };
+    let err = c
+        .complete(&[ChatMessage::user("hi")], &[])
+        .await
+        .expect_err("thought-only response must fail as empty");
+    assert!(
+        !err.to_string().contains("TOP_SECRET_INTERNAL_THOUGHT"),
+        "filtered thought text leaked into error: {err}"
+    );
+
+    let bad = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"{\"data\":[{\"id\":\"bad-\xff-model\"}]}".to_vec()),
+        )
+        .expect(1)
+        .mount(&bad)
+        .await;
+    let probe_rt = route_for(&bad.uri(), Protocol::OpenaiChat, "m");
+    assert!(
+        revera::provider::probe::models(&probe_rt, "probe-secret-key")
+            .await
+            .is_err(),
+        "invalid UTF-8 in model list JSON must fail"
+    );
+}

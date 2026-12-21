@@ -1,7 +1,8 @@
 //! Dashboard connectivity probes reuse the review adapters and HTTP transport.
 use super::http::{
     AttemptState, BodyReadError, HttpClient, HttpRequestSpec, HttpTransport, MAX_RESPONSE_BYTES,
-    Parse, ProtocolAdapter, build_client, join_endpoint_url, read_bounded_body, shared_http_client,
+    Parse, ProtocolAdapter, build_client, join_endpoint_url, read_bounded_bytes,
+    shared_http_client,
 };
 use super::{ChatMessage, LedgerHandle, ModelClient, ProviderError, Usage};
 use crate::config::{ModelRoute, Protocol, VeraEndpoint};
@@ -98,15 +99,11 @@ pub async fn models(route: &ModelRoute, key: &str) -> Result<Vec<String>, Provid
     let key = key.trim();
     let _secret_guard = crate::redact::ScopedSecret::new(key);
     let http = shared_http_client()?;
-    let base = route
-        .base_url
-        .as_deref()
-        .unwrap_or(match route.protocol {
-            Protocol::Anthropic => "https://api.anthropic.com",
-            Protocol::Gemini => "https://generativelanguage.googleapis.com",
-            _ => "",
-        })
-        .trim_end_matches('/');
+    let base = route.base_url.as_deref().unwrap_or(match route.protocol {
+        Protocol::Anthropic => "https://api.anthropic.com",
+        Protocol::Gemini => "https://generativelanguage.googleapis.com",
+        _ => "",
+    });
     let (url, auth) = match route.protocol {
         Protocol::OpenaiChat | Protocol::OpenaiResponses => (
             join_endpoint_url(base, None, "/models"),
@@ -141,7 +138,7 @@ pub async fn models(route: &ModelRoute, key: &str) -> Result<Vec<String>, Provid
             response.status()
         )));
     }
-    let body = read_bounded_body(response, MAX_RESPONSE_BYTES, false)
+    let body = read_bounded_bytes(response, MAX_RESPONSE_BYTES, false)
         .await
         .map_err(|e| match e {
             BodyReadError::Reqwest(err) => {
@@ -151,7 +148,7 @@ pub async fn models(route: &ModelRoute, key: &str) -> Result<Vec<String>, Provid
                 ProviderError::Http(format!("model list exceeded {limit} byte limit"))
             }
         })?;
-    let value: Value = serde_json::from_str(&body)
+    let value: Value = serde_json::from_slice(&body)
         .map_err(|e| ProviderError::Http(crate::redact::diagnostic(&e.to_string())))?;
     let items = value["data"]
         .as_array()

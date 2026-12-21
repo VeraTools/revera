@@ -1,7 +1,8 @@
 use super::http::{
     AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
     detect_400_fallback, ensure_json_object, from_route_api_key, join_endpoint_url,
-    parse_json_response, reconcile_thinking_budget, route_headers,
+    normalize_base_url, parse_json_response, reconcile_thinking_budget, route_compat_key,
+    route_headers,
 };
 use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
 use crate::config::{ModelRoute, ReasoningEffort};
@@ -54,7 +55,6 @@ impl AnthropicAdapter {
             .base_url
             .as_deref()
             .unwrap_or("https://api.anthropic.com")
-            .trim_end_matches('/')
             .to_string();
         Self {
             route,
@@ -65,21 +65,7 @@ impl AnthropicAdapter {
     }
 
     fn normalized_base(&self) -> String {
-        if let Ok(mut parsed) = url::Url::parse(&self.base) {
-            let stripped = parsed
-                .path()
-                .trim_end_matches('/')
-                .strip_suffix("/v1")
-                .unwrap_or(parsed.path().trim_end_matches('/'))
-                .to_string();
-            parsed.set_path(&stripped);
-            parsed.to_string().trim_end_matches('/').to_string()
-        } else {
-            self.base
-                .trim_end_matches('/')
-                .trim_end_matches("/v1")
-                .to_string()
-        }
+        normalize_base_url(&self.base, Some("/v1"))
     }
 }
 
@@ -249,6 +235,10 @@ impl ProtocolAdapter for AnthropicAdapter {
             "anthropic:{}",
             crate::config::identity_url(&self.normalized_base())
         )
+    }
+
+    fn compat_key(&self) -> String {
+        route_compat_key("anthropic", &self.normalized_base(), &self.route)
     }
 
     fn model(&self) -> &str {
