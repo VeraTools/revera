@@ -253,7 +253,7 @@ async fn concurrent_duplicate_mentions_admit_one_review_or_help_reply() {
                 .await;
         }
         let payload = comment(&format!("@revera-test {command}"));
-        futures::future::join_all((0..8).map(|_| invoke(&server, payload.clone()))).await;
+        futures_util::future::join_all((0..8).map(|_| invoke(&server, payload.clone()))).await;
         assert_eq!(
             mock.received_requests().await.unwrap().len(),
             if command == "review" { 3 } else { 2 }

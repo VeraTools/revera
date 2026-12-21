@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "fs", "net", "io-util", "signal"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip"] }
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -31,7 +31,7 @@ aho-corasick = "1"
 globset = "0.4"
 uuid = { version = "1", features = ["v4"] }
 async-trait = "0.1"
-futures = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 url = "2"
 axum = "0.8.9"
 hmac = "0.13.0"
@@ -40,6 +40,9 @@ nix = { version = "0.32", features = ["signal", "process"] }
 rust-embed = { version = "8.14.0", features = ["debug-embed"] }
 mime_guess = "2.0.5"
 getrandom = "0.4.3"
+
+[target.'cfg(target_env = "musl")'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
@@ -54,3 +57,8 @@ unsafe_code = "forbid"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

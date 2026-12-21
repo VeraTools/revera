@@ -50,7 +50,7 @@ edition = "2021"
 EOF
     git -C "$dir" init -q -b main
     git -C "$dir" add -A
-    git -C "$dir" -c user.email=t@t -c user.name=t commit -qm base
+    git -C "$dir" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm base
     git -C "$dir" tag base
 }
 
@@ -78,7 +78,7 @@ fn gold_is_twenty_percent() {
 }
 EOF
 git -C "$CF" add -A
-git -C "$CF" -c user.email=t@t -c user.name=t commit -qm "break: discount returns percent"
+git -C "$CF" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm "break: discount returns percent"
 git -C "$CF" tag break
 
 # fix: checkout divides by 100.
@@ -92,7 +92,7 @@ pub fn final_price(base: f64, tier: &str) -> f64 {
 }
 EOF
 git -C "$CF" add -A
-git -C "$CF" -c user.email=t@t -c user.name=t commit -qm "fix: convert percent to fraction at call site"
+git -C "$CF" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm "fix: convert percent to fraction at call site"
 git -C "$CF" tag fix
 
 # --- clean ---
@@ -110,7 +110,7 @@ pub fn discount_for_tier(tier: &str) -> f64 {
 }
 EOF
 git -C "$CL" add -A
-git -C "$CL" -c user.email=t@t -c user.name=t commit -qm "docs: clarify discount_for_tier contract"
+git -C "$CL" -c user.email=t@t -c user.name=t -c commit.gpgsign=false commit -qm "docs: clarify discount_for_tier contract"
 git -C "$CL" tag docs
 
 echo "fixtures written to $ROOT"

@@ -11,7 +11,7 @@ use crate::report::RunReport;
 use crate::state::ReviewState;
 use crate::tools::submit_findings_spec;
 use anyhow::Result;
-use futures::stream::StreamExt;
+use futures_util::stream::StreamExt;
 
 /// Render the general section or the defect-class focus template.
 pub fn focus_addendum(focus: &str) -> Option<String> {

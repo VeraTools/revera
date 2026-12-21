@@ -13,6 +13,7 @@ fn temp() -> tempfile::TempDir {
 fn git(repo: &Path, args: &[&str]) -> String {
     let o = std::process::Command::new("git")
         .current_dir(repo)
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();

@@ -52,12 +52,7 @@ impl Respond for Rerank {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let s = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(s.status.success(), "{}", String::from_utf8_lossy(&s.stderr));
+    crate::common::git(dir, args);
 }
 
 fn fixture_repo() -> tempfile::TempDir {

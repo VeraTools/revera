@@ -319,7 +319,7 @@ fn fork_event_detected() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("fork.json");
     let mut v: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/pr_event.json")).unwrap();
+        serde_json::from_str(include_str!("../fixtures/pr_event.json")).unwrap();
     v["pull_request"]["head"]["repo"]["full_name"] = json!("contributor/widgets");
     std::fs::write(&p, v.to_string()).unwrap();
     let e = parse_event(&p).unwrap();

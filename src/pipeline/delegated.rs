@@ -11,7 +11,7 @@ use crate::report::RunReport;
 use crate::state::ReviewState;
 use crate::tools::{submit_findings_spec, submit_worker_result_spec, terminal_submit_plan_spec};
 use anyhow::Result;
-use futures::stream::StreamExt;
+use futures_util::stream::StreamExt;
 use serde::Deserialize;
 
 /// Tools a delegated worker may call: read-only inspection plus both
