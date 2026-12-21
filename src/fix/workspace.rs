@@ -113,9 +113,12 @@ fn write_scratch_file(root: &Path, relative: &Path, bytes: &[u8], mode: u32) -> 
     Ok(())
 }
 
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const EMPTY_TREE_SHA256: &str = "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 const MAX_TREE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_BLOB_BYTES: u64 = 16 * 1024 * 1024;
+const BATCH_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+const BATCH_TOTAL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Debug, thiserror::Error)]
 #[error("fix workspace operation failed: {0}")]
@@ -220,11 +223,18 @@ async fn output(mut c: Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
         .context("fix Git operation timed out")?
 }
 impl Workspace {
+    fn empty_tree(&self) -> &'static str {
+        if self.sha.len() == 64 {
+            EMPTY_TREE_SHA256
+        } else {
+            EMPTY_TREE_SHA1
+        }
+    }
     fn cmd(&self) -> Command {
         let mut c = git_base();
         c.arg(format!("--git-dir={}", self.git.display()))
             .arg(format!("--work-tree={}", self.tree.display()));
-        c.arg(format!("--attr-source={EMPTY_TREE}"));
+        c.arg(format!("--attr-source={}", self.empty_tree()));
         c.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &self.objects);
         c.env("GIT_INDEX_FILE", self.root.join("index"));
         c
@@ -550,7 +560,11 @@ async fn prepare_inner(checkout_git_dir: &Path, sha: &str, dir: &Path) -> Result
     let objects =
         PathBuf::from(std::str::from_utf8(&output(c, None).await?)?.trim()).canonicalize()?;
     let mut c = git_base();
-    c.args(["init", "--bare", "--template="]).arg(&git);
+    c.args(["init", "--bare", "--template="]);
+    if sha.len() == 64 {
+        c.arg("--object-format=sha256");
+    }
+    c.arg(&git);
     output(c, None).await?;
     let ws = Workspace {
         tree,
@@ -596,7 +610,9 @@ async fn prepare_inner(checkout_git_dir: &Path, sha: &str, dir: &Path) -> Result
             let mut total = 0u64;
             for (path, e) in blob_entries {
                 header.clear();
-                let n = reader.read_line(&mut header).await?;
+                let n = tokio::time::timeout(BATCH_IDLE_TIMEOUT, reader.read_line(&mut header))
+                    .await
+                    .context("fix Git batch export stalled waiting for header")??;
                 ensure!(n > 0, "unexpected EOF from git cat-file --batch");
                 let parts: Vec<&str> = header.trim_end_matches(['\r', '\n']).split(' ').collect();
                 ensure!(
@@ -608,9 +624,13 @@ async fn prepare_inner(checkout_git_dir: &Path, sha: &str, dir: &Path) -> Result
                 total += size;
                 ensure!(total <= MAX_TREE_BYTES, "tree exceeds 256 MB export limit");
                 let mut bytes = vec![0u8; size as usize];
-                reader.read_exact(&mut bytes).await?;
+                tokio::time::timeout(BATCH_IDLE_TIMEOUT, reader.read_exact(&mut bytes))
+                    .await
+                    .context("fix Git batch export stalled reading blob")??;
                 let mut lf = [0u8; 1];
-                reader.read_exact(&mut lf).await?;
+                tokio::time::timeout(BATCH_IDLE_TIMEOUT, reader.read_exact(&mut lf))
+                    .await
+                    .context("fix Git batch export stalled reading delimiter")??;
                 match e.mode {
                     0o100644 | 0o100755 => {
                         write_scratch_file(&tree_root, Path::new(&path), &bytes, e.mode)?;
@@ -634,7 +654,7 @@ async fn prepare_inner(checkout_git_dir: &Path, sha: &str, dir: &Path) -> Result
             ensure!(status.success(), "git cat-file --batch failed");
             Ok::<_, anyhow::Error>(())
         };
-        tokio::time::timeout(std::time::Duration::from_secs(60), operation)
+        tokio::time::timeout(BATCH_TOTAL_TIMEOUT, operation)
             .await
             .context("fix Git batch export timed out")??;
     }

@@ -2576,3 +2576,47 @@ async fn sandbox_full_worker_generate_tests_verify_approve_deliver_followup() {
         "def add(a, b):\n    return a - b"
     );
 }
+
+#[tokio::test]
+async fn approve_requires_matching_attempt_digest_and_recorded_test_command() {
+    let (_data, s, mock, job) = fixture().await;
+    let id = ready(&s, &job).await;
+    for body in [
+        json!({"delivery": "draft_pr"}),
+        json!({"delivery": "draft_pr", "attempt": 0}),
+        json!({"delivery": "draft_pr", "attempt": 0, "patch_sha256": ""}),
+        json!({"delivery": "draft_pr", "attempt": 1, "patch_sha256": "0".repeat(64)}),
+        json!({"delivery": "draft_pr", "attempt": 0, "patch_sha256": "0".repeat(64)}),
+    ] {
+        let (status, _) = call(
+            s.clone(),
+            reqwest::Method::POST,
+            &format!("/api/fixes/{id}/approve"),
+            Some(body),
+            true,
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(entry(&s, &id).await.unwrap().record.state, "ready");
+    }
+    s.dashboard.lock().await.preferences.fixes.test_command =
+        vec!["/usr/bin/python3".into(), "test_bug.py".into()];
+    Mock::given(method("GET"))
+        .and(path("/app/installations/9"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(
+                json!({"id":9,"suspended_at":null,"permissions":{"contents":"write"}}),
+            ),
+        )
+        .mount(&mock)
+        .await;
+    let record = publish(&s, &id, "admin", Delivery::DraftPr).await.unwrap();
+    assert_eq!(record.state, "publish_failed");
+    assert!(
+        record
+            .reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("approved test command changed")
+    );
+}

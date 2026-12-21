@@ -25,14 +25,17 @@
   );
   const canPublish = $derived(
     detail?.actions.approve &&
+      !!detail.fix.patch?.sha256 &&
       delivery !== 'patch' &&
       detail.delivery.some((c) => c.mode === delivery && c.available),
   );
   const publishReason = $derived(
     detail?.reasons.approve ||
-      (delivery === 'patch'
-        ? 'Patch preview does not write to GitHub. Choose an available write destination to publish.'
-        : detail?.delivery.find((c) => c.mode === delivery)?.reason || ''),
+      (!detail?.fix.patch?.sha256
+        ? 'Patch digest unavailable; reload or regenerate this preview before publishing.'
+        : delivery === 'patch'
+          ? 'Patch preview does not write to GitHub. Choose an available write destination to publish.'
+          : detail?.delivery.find((c) => c.mode === delivery)?.reason || ''),
   );
   async function load(id: string) {
     const current = ++generation;
@@ -91,7 +94,7 @@
           ? {
               delivery,
               attempt: detail.fix.attempt,
-              ...(detail.fix.patch?.sha256 ? { patch_sha256: detail.fix.patch.sha256 } : {}),
+              patch_sha256: detail.fix.patch?.sha256 ?? '',
             }
           : which === 'confirm'
             ? { once: !executionEnabled && once }

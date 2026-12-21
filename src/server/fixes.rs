@@ -1319,8 +1319,14 @@ async fn detail(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome
         });
     let state = e.record.state.as_str();
     let regen = regenerable(&e.record);
+    let mut record = e.record.clone();
+    if let Some(sha) = patch_sha256(&s, &record)
+        && let Some(obj) = record.patch.as_mut().and_then(Value::as_object_mut)
+    {
+        obj.entry("sha256").or_insert_with(|| json!(sha));
+    }
     Ok(Json(
-        json!({"fix":e.record,"patch":patch,"delivery":delivery,"actions":{"confirm":state=="awaiting_confirmation","approve":approve,"regenerate":regen,"cancel":matches!(state,"awaiting_confirmation"|"queued"|"generating"|"validating"),"discard":matches!(state,"ready"|"failed"|"validation_failed"|"unsupported"|"stale"|"publish_failed"|"cancelled")},"reasons":{"approve":if approve{""}else{"Needs a ready patch, fresh open PR, and an available write destination"},"regenerate":if regen{""}else{"Attempt limit reached or this state cannot regenerate"}}}),
+        json!({"fix":record,"patch":patch,"delivery":delivery,"actions":{"confirm":state=="awaiting_confirmation","approve":approve,"regenerate":regen,"cancel":matches!(state,"awaiting_confirmation"|"queued"|"generating"|"validating"),"discard":matches!(state,"ready"|"failed"|"validation_failed"|"unsupported"|"stale"|"publish_failed"|"cancelled")},"reasons":{"approve":if approve{""}else{"Needs a ready patch, fresh open PR, and an available write destination"},"regenerate":if regen{""}else{"Attempt limit reached or this state cannot regenerate"}}}),
     ))
 }
 fn read_patch(s: &Server, id: &str) -> Result<String> {
@@ -2144,16 +2150,34 @@ async fn generate_until(
         if generated.stopped != fix::Stop::Terminal || generated.submission.is_none() {
             errors.push("fixer did not submit a terminal result".into());
         }
+        // Redact diff lines and old_content before persisting artifacts so
+        // secret-removal fixes never write raw credentials to patch.diff or patch.json.
+        let mut persisted_patch = patch.clone();
+        persisted_patch.unified = crate::redact::text(&persisted_patch.unified).into_owned();
+        for f in &mut persisted_patch.files {
+            f.old_content = f
+                .old_content
+                .as_deref()
+                .map(|old| crate::redact::text(old).into_owned());
+        }
         let patch_sha256 = {
             use sha2::{Digest, Sha256};
-            hex::encode(Sha256::digest(patch.unified.as_bytes()))
+            hex::encode(Sha256::digest(persisted_patch.unified.as_bytes()))
         };
-        let meta = json!({"files":patch.files.iter().map(|f|json!({"path":f.path,"status":f.status,"additions":f.additions,"deletions":f.deletions})).collect::<Vec<_>>(),"bytes":patch.unified.len(),"sha256":patch_sha256,"warnings":messages(&policy_report.warnings),"errors":errors});
+        let meta = json!({"files":patch.files.iter().map(|f|json!({"path":f.path,"status":f.status,"additions":f.additions,"deletions":f.deletions})).collect::<Vec<_>>(),"bytes":persisted_patch.unified.len(),"sha256":patch_sha256,"warnings":messages(&policy_report.warnings),"errors":errors});
         change(s, id, |e| e.record.patch = Some(meta)).await?;
         time_left(deadline)?;
         if safe && policy_report.allowed() && !patch.files.is_empty() {
-            crate::fsutil::write_atomic_in(&root, "patch.diff", patch.unified.as_bytes())?;
-            crate::fsutil::write_atomic_in(&root, "patch.json", &serde_json::to_vec(&patch)?)?;
+            crate::fsutil::write_atomic_in(
+                &root,
+                "patch.diff",
+                persisted_patch.unified.as_bytes(),
+            )?;
+            crate::fsutil::write_atomic_in(
+                &root,
+                "patch.json",
+                &serde_json::to_vec(&persisted_patch)?,
+            )?;
         } else {
             for name in ["patch.diff", "patch.json"] {
                 let path = root.join(name);
@@ -2315,9 +2339,38 @@ async fn approve(
         .await?
     })))
 }
+fn patch_sha256(s: &Server, record: &Record) -> Option<String> {
+    record
+        .patch
+        .as_ref()
+        .and_then(|p| p["sha256"].as_str())
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let path = dir(&s.settings.data_dir, &record.id)
+                .ok()?
+                .join("patch.diff");
+            crate::fsutil::check_regular_target(&path).ok()?;
+            let bytes = std::fs::read(path).ok()?;
+            use sha2::{Digest, Sha256};
+            Some(hex::encode(Sha256::digest(&bytes)))
+        })
+}
 #[cfg(test)]
 async fn publish(s: &Server, id: &str, actor: &str, mode: Delivery) -> Outcome<Record> {
-    publish_authorized(s, id, PublishAuthority::Admin(actor), mode, None, None).await
+    let (attempt, sha) = match entry(s, id).await {
+        Ok(e) => (Some(e.record.attempt), patch_sha256(s, &e.record)),
+        Err(_) => (None, None),
+    };
+    publish_authorized(
+        s,
+        id,
+        PublishAuthority::Admin(actor),
+        mode,
+        attempt,
+        sha.as_deref(),
+    )
+    .await
 }
 #[derive(Clone, Copy)]
 enum PublishAuthority<'a> {
@@ -2354,12 +2407,7 @@ async fn auto_publish(s: &Server, id: &str) -> Outcome<Record> {
         return Ok(e.record);
     }
     let expected_attempt = Some(e.record.attempt);
-    let expected_sha = e
-        .record
-        .patch
-        .as_ref()
-        .and_then(|v| v["sha256"].as_str())
-        .map(str::to_owned);
+    let expected_sha = patch_sha256(s, &e.record);
     match publish_authorized(
         s,
         id,
@@ -2405,34 +2453,27 @@ async fn publish_authorized(
     if e.record.state != "ready" {
         return Err(conflict("only a ready patch can be approved"));
     }
-    // Bind approval to the exact reviewed attempt and patch digest when supplied.
-    if expected_attempt.is_some_and(|want| want != e.record.attempt) {
+    // Require explicit attempt and patch digest bindings before entering publishing.
+    let Some(want_attempt) = expected_attempt else {
+        return Err(conflict(
+            "approval must include the reviewed attempt and patch digest; reload and review before approving",
+        ));
+    };
+    if want_attempt != e.record.attempt {
         return Err(conflict(
             "fix attempt changed since preview was loaded; reload and review before approving",
         ));
     }
-    if let Some(want_sha) = expected_patch_sha256
-        && !want_sha.is_empty()
-    {
-        let actual_sha = e
-            .record
-            .patch
-            .as_ref()
-            .and_then(|p| p["sha256"].as_str())
-            .map(str::to_owned)
-            .or_else(|| {
-                let path = dir(&s.settings.data_dir, &e.record.id)
-                    .ok()?
-                    .join("patch.diff");
-                let bytes = std::fs::read(path).ok()?;
-                use sha2::{Digest, Sha256};
-                Some(hex::encode(Sha256::digest(&bytes)))
-            });
-        if actual_sha.as_deref() != Some(want_sha) {
-            return Err(conflict(
-                "patch digest changed since preview was loaded; reload and review before approving",
-            ));
-        }
+    let Some(want_sha) = expected_patch_sha256.filter(|s| !s.is_empty()) else {
+        return Err(conflict(
+            "approval must include the reviewed attempt and patch digest; reload and review before approving",
+        ));
+    };
+    let actual_sha = patch_sha256(s, &e.record);
+    if actual_sha.as_deref() != Some(want_sha) {
+        return Err(conflict(
+            "patch digest changed since preview was loaded; reload and review before approving",
+        ));
     }
     if automatic
         && (mode != Delivery::DraftPr
@@ -2566,9 +2607,7 @@ async fn verify_delivery_grants(
             .as_ref()
             .and_then(|v| v.get("command"))
             .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
-        if let Some(recorded) = recorded
-            && recorded != p.test_command
-        {
+        if recorded.as_ref() != Some(&p.test_command) {
             bail!("approved test command changed since verification; regenerate before publishing");
         }
     }

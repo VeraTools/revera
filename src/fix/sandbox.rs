@@ -145,16 +145,14 @@ static PROBE_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, SandboxStatus)>
 
 pub async fn probe() -> SandboxStatus {
     let cache = PROBE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((at, status)) = guard.as_ref()
+        && at.elapsed() < PROBE_CACHE_TTL
     {
-        let guard = cache.lock().await;
-        if let Some((at, status)) = guard.as_ref()
-            && at.elapsed() < PROBE_CACHE_TTL
-        {
-            return status.clone();
-        }
+        return status.clone();
     }
     let status = probe_uncached().await;
-    *cache.lock().await = Some((Instant::now(), status.clone()));
+    *guard = Some((Instant::now(), status.clone()));
     status
 }
 
@@ -367,23 +365,26 @@ pub async fn run(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner),
             );
-            let mut stderr = crate::text::excerpt_bytes(
-                &crate::redact::text(&String::from_utf8_lossy(&err)),
-                32 * 1024,
-            );
+            const TIMEOUT_NOTE: &str = "wall-clock limit exceeded";
+            const OUTPUT_CAP: usize = 32 * 1024;
+            let err_lossy = String::from_utf8_lossy(&err);
+            let redacted_err = crate::redact::text(&err_lossy);
+            let prefix_cap = OUTPUT_CAP.saturating_sub(TIMEOUT_NOTE.len() + 1);
+            let mut stderr = crate::text::excerpt_bytes(&redacted_err, prefix_cap);
+            let err_trimmed = redacted_err.len() > prefix_cap;
             if !stderr.is_empty() && !stderr.ends_with('\n') {
                 stderr.push('\n');
             }
-            stderr.push_str("wall-clock limit exceeded");
+            stderr.push_str(TIMEOUT_NOTE);
             Ok(Output {
                 code: None,
                 timed_out: true,
                 stdout: crate::text::excerpt_bytes(
                     &crate::redact::text(&String::from_utf8_lossy(&out)),
-                    32 * 1024,
+                    OUTPUT_CAP,
                 ),
-                stderr: crate::text::excerpt_bytes(&stderr, 32 * 1024),
-                truncated: ot || et,
+                stderr,
+                truncated: ot || et || err_trimmed,
             })
         }
     }
