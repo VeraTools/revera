@@ -399,7 +399,10 @@ impl ReviewState {
     /// and any validator-corrected severity or line bounds while preserving
     /// its posting history.
     pub fn apply_recheck(&mut self, rc: &Finding, status: FindingState) {
-        let id = rc.id();
+        self.apply_recheck_by_id(&rc.id(), rc, status);
+    }
+
+    pub fn apply_recheck_by_id(&mut self, id: &str, rc: &Finding, status: FindingState) {
         if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
             f.status = status;
             f.severity = rc.severity;

@@ -58,6 +58,9 @@
           ...overview.health.models
             .filter((model) => model.ok !== true)
             .map((model) => model.error || `${model.role} connection needs a test`),
+          ...(overview.health.vera.enabled && !overview.health.vera.version
+            ? ['Vera is unavailable']
+            : []),
         ]
       : [],
   );
@@ -125,8 +128,8 @@
           />
         </span>{/each}
       {#if overview.health.vera.enabled}<Status
-          status="complete"
-          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ''}`}
+          status={overview.health.vera.version ? 'complete' : 'failed'}
+          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ' unavailable'}`}
         />{/if}
     </div>
   </div>

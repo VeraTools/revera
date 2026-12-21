@@ -441,12 +441,7 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
     if let Some(cfg) = &config
         && enabled
     {
-        let mut vera = crate::vera::VeraClient::disabled(&server.settings.data_dir);
-        vera.exe = cfg.vera.executable.clone().into();
-        version = tokio::time::timeout(Duration::from_secs(5), vera.version())
-            .await
-            .ok()
-            .and_then(Result::ok);
+        version = cached_vera_version(&cfg.vera.executable, &server.settings.data_dir).await;
     }
     Ok(output(json!({
         "app": {"name": if app.name.is_empty() { &app.slug } else { &app.name },
@@ -458,6 +453,36 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
         "queue": {"running": running, "queued": queued}, "last_24h": last_24h,
         "last_7d": last_7d, "history_since": history_since, "recent": recent
     })))
+}
+
+async fn cached_vera_version(exe: &str, cwd: &std::path::Path) -> Option<String> {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    type CacheEntry = (String, Instant, Option<String>);
+    static CACHE: OnceLock<tokio::sync::Mutex<Option<CacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = cache.lock().await;
+    if let Some((cached_exe, at, ver)) = guard.as_ref()
+        && cached_exe == exe
+    {
+        let ttl = if ver.is_some() {
+            Duration::from_secs(60)
+        } else {
+            Duration::from_secs(5)
+        };
+        if at.elapsed() < ttl {
+            return ver.clone();
+        }
+    }
+    let version = tokio::time::timeout(
+        Duration::from_secs(5),
+        crate::vera::VeraClient::probe_version(exe, cwd),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    *guard = Some((exe.to_string(), Instant::now(), version.clone()));
+    version
 }
 
 #[derive(Default, Deserialize)]
@@ -1062,13 +1087,13 @@ async fn repos(State(server): State<Arc<Server>>) -> Json<Value> {
                 let running = jobs.iter().any(|j| {
                     j.repo == info.repo.full_name && j.kind == "index" && j.status == "running"
                 });
-                let ready = server
-                    .settings
-                    .data_dir
-                    .join("repos")
-                    .join(&info.repo.full_name)
-                    .join(".vera/vectors.manifest")
-                    .exists();
+                let ready = crate::vera::VeraClient::is_index_ready(
+                    &server
+                        .settings
+                        .data_dir
+                        .join("repos")
+                        .join(&info.repo.full_name),
+                );
                 let last = jobs.iter().find(|j| j.repo == info.repo.full_name);
                 let reviews: Vec<_> = jobs
                     .iter()

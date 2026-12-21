@@ -754,6 +754,7 @@ async fn clean_preserves_index_identity_but_removes_review_state() {
             ".revera/vera-cache.json",
             "{\"index_key\":\"warm-identity\"}",
         ),
+        (".revera/vera-pending-key", "pending-identity"),
         (".revera/state.json", "untrusted state"),
         (".revera/other", "stale data"),
     ] {
@@ -773,6 +774,10 @@ async fn clean_preserves_index_identity_but_removes_review_state() {
     assert_eq!(
         std::fs::read_to_string(ws.join(".revera/vera-cache.json")).unwrap(),
         "{\"index_key\":\"warm-identity\"}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join(".revera/vera-pending-key")).unwrap(),
+        "pending-identity"
     );
     assert_eq!(
         std::fs::read_to_string(ws.join(".vera/index")).unwrap(),

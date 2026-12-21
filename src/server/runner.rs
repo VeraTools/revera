@@ -65,6 +65,15 @@ pub fn child_env(token_env: &str, token: &str, data: &Path, repo: &str) -> Vec<(
             "XDG_CACHE_HOME".into(),
             data.join("cache").join(repo).display().to_string(),
         ),
+        (
+            "REVERA_VERA_HOME".into(),
+            data.join("cache")
+                .join(repo)
+                .join("revera/vera-home")
+                .display()
+                .to_string(),
+        ),
+        ("REVERA_SERVER_JOB".into(), "1".into()),
     ]
 }
 
@@ -339,9 +348,11 @@ pub const CLEAN_ARGS: &[&str] = &[
     "clean",
     "-ffdx",
     "-e",
-    ".vera",
+    "/.vera",
     "-e",
-    ".revera/vera-cache.json",
+    "/.revera/vera-cache.json",
+    "-e",
+    "/.revera/vera-pending-key",
     // finished embeddings of an interrupted build, resumed by the next run
     "-e",
     "/.vera.resume",
@@ -369,6 +380,7 @@ fn anonymous_env(data: &Path, repo_id: u64) -> Vec<(String, String)> {
             "REVERA_VERA_HOME".into(),
             root.join("cache/vera-home").display().to_string(),
         ),
+        ("REVERA_SERVER_JOB".into(), "1".into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
         ("GIT_CONFIG_GLOBAL".into(), "/dev/null".into()),
         ("GIT_TERMINAL_PROMPT".into(), "0".into()),
@@ -820,7 +832,18 @@ async fn execute(
         Kind::Remove => unreachable!(),
     }
     command.arg("--config").arg(config_path);
-    logged(&mut command, log).await
+    let prev_cache_stamp =
+        matches!(job.kind, Kind::Index).then(|| crate::vera::VeraClient::cache_stamp(&ws));
+    let exit = logged(&mut command, log).await?;
+    if let Some(prev) = prev_cache_stamp {
+        let updated = exit == 0
+            && crate::vera::VeraClient::is_index_ready(&ws)
+            && crate::vera::VeraClient::cache_stamp(&ws) != prev;
+        if !updated {
+            execution.indexed_sha = None;
+        }
+    }
+    Ok(exit)
 }
 
 pub async fn run(server: Arc<Server>, job: &Job, cancel: watch::Receiver<bool>) {
@@ -1025,14 +1048,14 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
         }
         if exit == 0 || !matches!(job.kind, Kind::Index) {
             // With retrieval disabled `revera index` succeeds without building
-            // an index; only a ready index counts as the commit being indexed.
-            let ready = server
-                .settings
-                .data_dir
-                .join("repos")
-                .join(&job.repo.full_name)
-                .join(".vera/vectors.manifest")
-                .is_file();
+            // an index; only a ready index updated by this run counts.
+            let ready = crate::vera::VeraClient::is_index_ready(
+                &server
+                    .settings
+                    .data_dir
+                    .join("repos")
+                    .join(&job.repo.full_name),
+            );
             let indexed = execution.indexed_sha.as_deref().filter(|_| ready);
             record_finish(server, job, cancelled, indexed).await?;
         } else if !cancelled {

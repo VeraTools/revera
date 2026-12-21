@@ -178,10 +178,19 @@ fn load_cfg_unvalidated(
     Ok((p, c))
 }
 
+/// True when the server runner is enforcing a per-repo isolated Vera home.
+fn server_isolated_vera_home() -> bool {
+    std::env::var_os("REVERA_SERVER_JOB").as_deref() == Some(std::ffi::OsStr::new("1"))
+        && std::env::var_os("REVERA_VERA_HOME").is_some_and(|v| !v.is_empty())
+}
+
 async fn index(repo: PathBuf, config: Option<PathBuf>, profile: Option<String>) -> i32 {
     let result: anyhow::Result<()> = async {
-        let (_, cfg) = load_cfg_unvalidated(config.as_deref(), profile.as_deref())
+        let (_, mut cfg) = load_cfg_unvalidated(config.as_deref(), profile.as_deref())
             .map_err(anyhow::Error::msg)?;
+        if server_isolated_vera_home() {
+            cfg.vera.home = None;
+        }
         if !cfg.vera.enabled {
             println!("vera is disabled by config; nothing to index");
             return Ok(());
@@ -560,7 +569,10 @@ async fn review(a: ReviewArgs) -> i32 {
     if a.private {
         cfg.review.guidance = crate::config::GuidanceMode::Off;
         cfg.review.publish = PublishMode::DryRun;
-        // Server sets a target-isolated cache home; do not share configured Vera homes.
+    }
+    if a.private || matches!(origin, ConfigOrigin::Base { .. }) || server_isolated_vera_home() {
+        // Untrusted base-commit configs and server-managed jobs must not override
+        // the isolated per-repo VERA_HOME; standalone external operator configs keep vera.home.
         cfg.vera.home = None;
     }
     eprintln!("config: {origin}");
