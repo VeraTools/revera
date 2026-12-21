@@ -327,6 +327,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     // Validate before state reuse, retrieval, rechecks or any model calls.
     if strategy_name == "panel" {
         super::panel::validate_focuses(&cfg.panel.focuses, &cfg.playbook)?;
+        cfg.check_panel_lanes()?;
     }
     let wall = Instant::now();
     let timing = Recorder::default();
@@ -350,7 +351,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             "working tree has uncommitted changes to tracked files; commit or stash them so the reviewed tree matches {head_sha} (HEAD is {current_head})"
         );
     }
-    let raw_diff = git::diff(&repo, &req.base, head_rev).await?;
+    let raw_diff = git::diff(&repo, &base_sha, &head_sha).await?;
     let mut parsed = parse_unified(&raw_diff);
     // credential-bearing files never reach a model, even as diff text
     let mut policy_gaps = vec![];
@@ -358,7 +359,10 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         let hit = crate::tools::is_sensitive_path(&f.new_path)
             || crate::tools::is_sensitive_path(&f.old_path);
         if hit {
-            policy_gaps.push(format!("`{}` excluded by the content policy", f.new_path));
+            policy_gaps.push(format!(
+                "{} excluded by the content policy",
+                crate::report::public_code_span(&f.new_path)
+            ));
         }
         !hit
     });
@@ -366,12 +370,21 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     let patch_id = git::patch_id_of_diff(&repo, &raw_diff)
         .await
         .unwrap_or_default();
-    let head_tree = git::tree_id(&repo, head_rev).await?;
+    let head_tree = git::tree_id(&repo, &head_sha).await?;
+    let intent = super::validate::pr_intent(req.title.as_deref(), &req.body);
+    let intent_hash = {
+        use sha2::{Digest, Sha256};
+        hex::encode(Sha256::digest(intent.as_bytes()))
+    };
     let key = review_key(
         &base_sha,
         &head_tree,
         &patch_id,
-        &json!({"config": cfg.review_fingerprint(strategy_name), "repository_public": req.repository_public}),
+        &json!({
+            "config": cfg.review_fingerprint(strategy_name),
+            "repository_public": req.repository_public,
+            "intent": intent_hash,
+        }),
     );
     let ledger = LedgerHandle::new();
 
@@ -386,22 +399,37 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         state.reviewed_head = head_sha.clone();
         state.save(&repo)?;
         let plan_state = state.public_projection(cfg.review.publish_uncertain);
-        let carried = crate::report::carried_findings(&state, &[]);
         let reason = "reused completed review of identical content";
         // lower-severity findings live only in the summary, so the reused
         // summary must list them again or they vanish from the pull request
-        let lower_owned = summary_only_open(&state, cfg.review.inline_min_severity);
-        let lower: Vec<&Finding> = lower_owned.iter().collect();
+        let mut reused_summary_findings = summary_only_open(
+            &state,
+            cfg.review.min_severity,
+            cfg.review.inline_min_severity,
+        );
+        let lower_len = reused_summary_findings.len();
+        if cfg.review.publish_uncertain {
+            reused_summary_findings.extend(summary_uncertain_open(&state, cfg.review.min_severity));
+        }
+        // Keep posted lower-severity findings in `report.carried` so handoffs
+        // and fix requests still see them; count only inline-eligible carried
+        // findings in the summary headline to avoid double-counting.
+        let carried = crate::report::carried_findings(&state, &[]);
+        let carried_open = carried
+            .iter()
+            .filter(|c| c.severity >= cfg.review.inline_min_severity)
+            .count();
+        let lower: Vec<&Finding> = reused_summary_findings[..lower_len].iter().collect();
         let summary = summary_markdown(&Summary {
             // counted in the headline; listed once, under their own heading
-            findings: &lower_owned,
+            findings: &reused_summary_findings,
             lower_severity: &lower,
             coverage: "",
             status: Some(RunStatus::Complete),
             strategy: strategy_name,
             publish_uncertain: cfg.review.publish_uncertain,
             reused: true,
-            carried_open: carried.len(),
+            carried_open,
             ..Default::default()
         });
         let rep = RunReport {
@@ -621,7 +649,6 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     // ---- recheck prior open findings ----
     // validation-disabled runs are evaluation-only: no validator sessions,
     // and no prior finding may be re-accepted into this run's output
-    let intent = super::validate::pr_intent(req.title.as_deref(), &req.body);
     let (prior_recheck_ids, mut rechecks) = if cfg.review.validate {
         let ids: Vec<String> = state.open_findings().iter().map(|f| f.id.clone()).collect();
         (ids, recheck_candidates(&state))
@@ -657,7 +684,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 if st == FindingState::Resolved {
                     resolved_titles.push(rc.title.clone());
                 }
-                state.mark(prior_id, st);
+                state.apply_recheck_by_id(prior_id, rc, st);
             }
         }
     }
@@ -677,7 +704,10 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             cfg.review.max_diff_bytes
         ));
         for f in &omitted {
-            coverage_gaps.push(format!("`{f}` diff omitted (exceeds max_diff_bytes)"));
+            coverage_gaps.push(format!(
+                "{} diff omitted (exceeds max_diff_bytes)",
+                crate::report::public_code_span(f)
+            ));
         }
     }
     let stats = RunStats {
@@ -714,8 +744,8 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         timing,
         intent,
     });
-    // A subsecond window still admits queued lanes, but the agent's
-    // whole-second budget permits only a terminal submission, no research.
+    // A subsecond window still admits queued lanes (which are hard-bounded by
+    // `timeout_at(investigation_deadline)`), while marking the run partial.
     let budget = prep.budget(
         cfg.budget.agent_max_tool_calls,
         cfg.budget.agent_max_seconds,
@@ -805,13 +835,23 @@ pub async fn finish(
         .cloned()
         .collect();
     let reenter_ids: std::collections::HashSet<String> = reenter.iter().map(|f| f.id()).collect();
+    // Unposted rechecks that fell below `min_severity` will not survive the
+    // severity gate, so let an above-threshold rediscovery reach validation.
+    let below_threshold_unposted_recheck_ids: std::collections::HashSet<String> = reenter
+        .iter()
+        .filter(|f| f.severity < cfg.review.min_severity)
+        .map(Finding::id)
+        .collect();
     // dedupe against findings still tracked as open/uncertain (posted or
-    // awaiting recheck). Resolved/rejected ids are *not* filtered: the same
-    // defect coming back is a reintroduction and must be validated again.
+    // awaiting recheck) as well as unposted rechecks already validated in this
+    // run. Resolved/rejected ids are *not* filtered: the same defect coming
+    // back is a reintroduction and must be validated again.
     // Validation-disabled runs skip this so every candidate is scored.
     collapsed.retain(|f| {
         let id = f.id();
-        !(cfg.review.validate && prep.state.is_tracked_open(&id) && !reenter_ids.contains(&id))
+        !(cfg.review.validate
+            && !below_threshold_unposted_recheck_ids.contains(&id)
+            && (prep.state.is_tracked_open(&id) || reenter_ids.contains(&id)))
     });
     prep.stats.candidates = collapsed.len();
 
@@ -856,21 +896,6 @@ pub async fn finish(
     // the validator may lower severity: the threshold applies to the
     // corrected finding, not the investigator's claim
     let before = collapsed.len();
-    // Posted rechecks bypass `reenter`, but must obey the same threshold.
-    let mut below_threshold_prior: std::collections::BTreeMap<_, _> = prep
-        .rechecks
-        .iter()
-        .filter(|f| {
-            f.validation_status == Some(crate::findings::ValidationStatus::Accepted)
-                && f.severity < cfg.review.min_severity
-        })
-        .map(|f| (f.id(), f.clone()))
-        .collect();
-    // Unposted ones re-entered `collapsed` and are counted by the retain below.
-    let rechecks_below = below_threshold_prior
-        .keys()
-        .filter(|id| !reenter_ids.contains(*id))
-        .count();
     // Closed (resolved/rejected) findings stay closed; only still-open ones
     // are moved out of the carried set.
     let still_open = |id: &str| {
@@ -878,6 +903,8 @@ pub async fn finish(
             .find(id)
             .is_some_and(|f| matches!(f.status, FindingState::Open | FindingState::Uncertain))
     };
+    let mut below_threshold_prior: std::collections::BTreeMap<String, Finding> =
+        std::collections::BTreeMap::new();
     collapsed.retain(|f| {
         let keep = f.severity >= cfg.review.min_severity;
         if !keep && still_open(&f.id()) {
@@ -885,7 +912,44 @@ pub async fn finish(
         }
         keep
     });
+    let surviving_ids: std::collections::HashSet<String> =
+        collapsed.iter().map(Finding::id).collect();
+    // Posted rechecks bypass `reenter`, but must obey the same threshold.
+    let mut rechecks_below = 0usize;
+    for f in prep.rechecks.iter().filter(|f| {
+        f.validation_status == Some(crate::findings::ValidationStatus::Accepted)
+            && f.severity < cfg.review.min_severity
+    }) {
+        let id = f.id();
+        if surviving_ids.contains(&id) {
+            continue;
+        }
+        if !reenter_ids.contains(&id) {
+            rechecks_below += 1;
+        }
+        below_threshold_prior.entry(id).or_insert_with(|| f.clone());
+    }
     prep.stats.below_threshold_after_validation = before - collapsed.len() + rechecks_below;
+
+    // Apply corrected recheck metadata and below-threshold demotions to
+    // `prep.state` *before* `dedup::run` so suppressed prior findings never
+    // swallow valid new findings, and posted rechecks carry updated severity/lines.
+    if !validation_disabled {
+        for rc in &prep.rechecks {
+            if let Some(vs) = rc.validation_status
+                && !below_threshold_prior.contains_key(&rc.id())
+            {
+                prep.state.apply_recheck(rc, recheck_transition(vs));
+            }
+        }
+        for (id, f) in &below_threshold_prior {
+            if prep.state.find(id).is_some() {
+                // Preserve identity and posting history for later rechecks, but
+                // exclude this finding from carried repair context and dedup.
+                prep.state.upsert(f, FindingState::Uncertain);
+            }
+        }
+    }
 
     // Optional removal-only judgment; errors preserve every validated finding.
     if !validation_disabled {
@@ -935,16 +999,6 @@ pub async fn finish(
         .map(Finding::id)
         .collect();
     state.findings.retain(|f| !duplicate_ids.contains(&f.id));
-    for (id, f) in below_threshold_prior
-        .into_iter()
-        .filter(|_| !validation_disabled)
-    {
-        if state.find(&id).is_some() {
-            // Preserve identity and posting history for later rechecks, but
-            // exclude this finding from carried repair context now and later.
-            state.upsert(&f, FindingState::Uncertain);
-        }
-    }
     let mut reopened_titles: Vec<String> = vec![];
     for f in final_findings
         .iter()
@@ -957,7 +1011,12 @@ pub async fn finish(
             _ => FindingState::Uncertain,
         };
         if state.upsert(f, st) && st == FindingState::Open {
-            reopened_titles.push(format!("`{}`:{} — {}", f.file, f.start_line, f.title));
+            reopened_titles.push(format!(
+                "{}:{} — {}",
+                crate::report::public_code_span(&f.file),
+                f.start_line,
+                f.title
+            ));
         }
     }
     let status = if prep.partial_reasons.is_empty() {
@@ -1086,14 +1145,37 @@ fn blocks_reuse(state: &ReviewState, inline_min: crate::findings::Severity) -> b
 
 /// Open findings that only ever appear in the summary's lower-severity
 /// section, rebuilt from state for a reused review.
-fn summary_only_open(state: &ReviewState, inline_min: crate::findings::Severity) -> Vec<Finding> {
+fn summary_only_open(
+    state: &ReviewState,
+    min_severity: crate::findings::Severity,
+    inline_min: crate::findings::Severity,
+) -> Vec<Finding> {
     state
         .findings
         .iter()
-        .filter(|f| f.status == FindingState::Open && !f.posted && f.severity < inline_min)
+        .filter(|f| {
+            f.status == FindingState::Open && f.severity >= min_severity && f.severity < inline_min
+        })
         .map(|f| Finding {
             // stored open means it was accepted when it was found
             validation_status: Some(crate::findings::ValidationStatus::Accepted),
+            ..crate::report::CarriedFinding::from_state(f).to_finding()
+        })
+        .collect()
+}
+
+/// Stored uncertain findings preserved in reused summaries when
+/// `review.publish_uncertain` is enabled.
+fn summary_uncertain_open(
+    state: &ReviewState,
+    min_severity: crate::findings::Severity,
+) -> Vec<Finding> {
+    state
+        .findings
+        .iter()
+        .filter(|f| f.status == FindingState::Uncertain && f.severity >= min_severity)
+        .map(|f| Finding {
+            validation_status: Some(crate::findings::ValidationStatus::Uncertain),
             ..crate::report::CarriedFinding::from_state(f).to_finding()
         })
         .collect()
@@ -1466,9 +1548,19 @@ mod tests {
             ..Default::default()
         };
         assert!(!super::blocks_reuse(&state, Severity::Medium));
-        let lower = super::summary_only_open(&state, Severity::Medium);
+        let lower = super::summary_only_open(&state, Severity::Low, Severity::Medium);
         assert_eq!(lower.len(), 1);
         assert_eq!(lower[0].title, "title low");
+        // Below-threshold uncertain findings must not resurface on reuse.
+        let mut uncertain_low = finding("u_low", Severity::Low, false);
+        uncertain_low.status = FindingState::Uncertain;
+        state.findings.push(uncertain_low);
+        assert!(super::summary_uncertain_open(&state, Severity::Medium).is_empty());
+        assert_eq!(
+            super::summary_uncertain_open(&state, Severity::Low).len(),
+            1
+        );
+        state.findings.pop();
         // the reused summary counts them in its headline and lists them once
         let refs: Vec<&crate::findings::Finding> = lower.iter().collect();
         let md = crate::report::summary_markdown(&crate::report::Summary {
@@ -1490,7 +1582,7 @@ mod tests {
         // with every finding eligible inline, the low one blocks again
         state.findings.pop();
         assert!(super::blocks_reuse(&state, Severity::Low));
-        assert!(super::summary_only_open(&state, Severity::Low).is_empty());
+        assert!(super::summary_only_open(&state, Severity::Low, Severity::Low).is_empty());
     }
 
     #[test]
@@ -1540,5 +1632,75 @@ mod tests {
 
         let expired = clamp_budget(7, 100, Instant::now() - Duration::from_secs(1));
         assert_eq!(expired.max_seconds, 0);
+    }
+
+    #[test]
+    fn rejected_then_accepted_is_not_reported_as_reopened_and_non_utf8_state_quarantines() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = ReviewState::default();
+        let f = carried_state().findings[0].to_finding();
+        assert!(!s.upsert(&f, FindingState::Rejected));
+        // Previously rejected candidate accepted later is not a reopened resolved bug.
+        assert!(!s.upsert(&f, FindingState::Open));
+        assert!(!s.has_posted(&f.id()));
+
+        // Non-UTF-8 corrupt state.json must quarantine rather than error.
+        let revera_dir = dir.path().join(".revera");
+        std::fs::create_dir_all(&revera_dir).unwrap();
+        std::fs::write(revera_dir.join("state.json"), [0xff, 0xfe, 0x00, 0x80]).unwrap();
+        assert!(ReviewState::load(dir.path()).unwrap().is_none());
+        assert!(revera_dir.join("state.json.corrupt").exists());
+    }
+
+    #[test]
+    fn handoff_excludes_duplicates_and_checked_suggestion_rejects_bidi_controls() {
+        let mut a = carried_state().findings[0].to_finding();
+        a.validation_status = Some(crate::findings::ValidationStatus::Accepted);
+        let mut dup = a.clone();
+        dup.defect_key = "dup_key".into();
+        dup.title = "duplicate finding".into();
+        dup.duplicate_of = Some(a.id());
+        let ctx = crate::handoff::Context {
+            repo: "o/r",
+            pr_url: "https://github.com/o/r/pull/1",
+            base: "b",
+            head: "h",
+            review_url: None,
+            stale: None,
+        };
+        let doc = crate::handoff::build(&ctx, &[a.clone(), dup], None);
+        assert!(doc.contains(&a.title));
+        assert!(!doc.contains("duplicate finding"));
+
+        let diff = crate::diff::parse_unified(
+            "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,1 +1,1 @@\n-old\n+new\n",
+        );
+        let mut f = a;
+        f.file = "src/a.rs".into();
+        f.start_line = 1;
+        f.end_line = None;
+        let bad = crate::findings::Suggestion {
+            start_line: 1,
+            end_line: 1,
+            original: "new\n".into(),
+            replacement: "ok\u{202E}bad\n".into(),
+        };
+        assert!(crate::findings::checked_suggestion(&f, &bad, &diff, "new\n").is_none());
+        let ansi = crate::findings::Suggestion {
+            start_line: 1,
+            end_line: 1,
+            original: "new\n".into(),
+            replacement: "ok\x1b[31m\n".into(),
+        };
+        assert!(crate::findings::checked_suggestion(&f, &ansi, &diff, "new\n").is_none());
+        for hidden in ["ok\u{200B}bad\n", "ok\u{FEFF}bad\n", "ok\u{E0001}bad\n"] {
+            let s = crate::findings::Suggestion {
+                start_line: 1,
+                end_line: 1,
+                original: "new\n".into(),
+                replacement: hidden.into(),
+            };
+            assert!(crate::findings::checked_suggestion(&f, &s, &diff, "new\n").is_none());
+        }
     }
 }

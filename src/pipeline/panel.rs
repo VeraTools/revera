@@ -118,157 +118,160 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
     let n_scouts = lanes.len();
 
     let terminal = submit_findings_spec(&cfg.playbook);
-    let user = investigator_user(req, &prep.diff, cfg.review.max_diff_bytes)
-        + &prep.guidance.prompt_block()
-        + &prep.tracked_block(cfg.review.validate);
+    let user: std::sync::Arc<str> = std::sync::Arc::from(
+        investigator_user(req, &prep.diff, cfg.review.max_diff_bytes)
+            + &prep.guidance.prompt_block()
+            + &prep.tracked_block(cfg.review.validate),
+    );
+    let fingerprint = serde_json::to_string(&cfg.review_fingerprint("panel"))
+        .expect("serializing a JSON value cannot fail");
     let max_req = cfg.budget.run_max_requests;
     let ledger0 = prep.ledger.clone();
     let tb0 = prep.toolbox.clone();
     let timing0 = prep.timing.clone();
     let wall = prep.wall;
     let investigation_deadline = prep.investigation_deadline();
-    let lane_futs = lanes.iter().map(|(focus, route)| {
-        let ledger = ledger0.clone();
-        let tb = tb0.clone();
-        let user = user.clone();
-        let terminal = terminal.clone();
-        let focus = focus.clone();
-        let route = route.clone();
-        let retries = cfg.budget.retries;
-        let timing = timing0.clone();
-        async move {
-            let lane_start = std::time::Instant::now();
-            if ledger.request_count() >= max_req || lane_start >= investigation_deadline {
-                timing.record(
-                    "lane",
-                    &format!("panel:{focus}"),
-                    lane_start,
-                    wall,
-                    "skipped",
+    let lane_futs = lanes
+        .iter()
+        .enumerate()
+        .map(|(lane_index, (focus, route))| {
+            let ledger = ledger0.clone();
+            let tb = tb0.clone();
+            let user = user.clone();
+            let terminal = terminal.clone();
+            let focus = focus.clone();
+            let route = route.clone();
+            let retries = cfg.budget.retries;
+            let timing = timing0.clone();
+            let key = super::cache_key_from_fingerprint(&fingerprint, &focus, None);
+            async move {
+                let lane_start = std::time::Instant::now();
+                if ledger.request_count() >= max_req || lane_start >= investigation_deadline {
+                    timing.record(
+                        "lane",
+                        &format!("panel:{focus}"),
+                        lane_start,
+                        wall,
+                        "skipped",
+                    );
+                    return (lane_index, focus, None, lane_start);
+                }
+                let budget = clamp_budget(
+                    cfg.scout_tool_calls(),
+                    cfg.budget.agent_max_seconds,
+                    investigation_deadline,
                 );
-                return (focus, None, lane_start);
+                let client = match make_client(
+                    &route,
+                    &focus,
+                    Some(key),
+                    ledger,
+                    max_req,
+                    retries,
+                    &terminal.name,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return (lane_index, focus, Some(Ok(Err(e))), lane_start),
+                };
+                let addendum =
+                    focus_addendum_for(&focus, &cfg.playbook).expect("validated before prepare");
+                let system = format!(
+                    "{}{}\n\n# Focus: {}\n\n{}",
+                    prompts::INVESTIGATOR,
+                    cfg.playbook.investigator_block(),
+                    focus,
+                    addendum
+                );
+                // Even the agent's terminal grace must leave validation time intact.
+                let run = tokio::time::timeout_at(
+                    investigation_deadline.into(),
+                    run_agent_checked(
+                        client.as_ref(),
+                        &system,
+                        &user,
+                        &tb,
+                        &terminal,
+                        &budget,
+                        &findings_terminal_check,
+                    ),
+                )
+                .await;
+                (lane_index, focus, Some(run), lane_start)
             }
-            let budget = clamp_budget(
-                cfg.scout_tool_calls(),
-                cfg.budget.agent_max_seconds,
-                investigation_deadline,
-            );
-            let key = super::cache_key(cfg, "panel", &focus, None);
-            let client = match make_client(
-                &route,
-                &focus,
-                Some(key),
-                ledger,
-                max_req,
-                retries,
-                &terminal.name,
-            ) {
-                Ok(c) => c,
-                Err(e) => return (focus, Some(Ok(Err(e))), lane_start),
-            };
-            let addendum =
-                focus_addendum_for(&focus, &cfg.playbook).expect("validated before prepare");
-            let system = format!(
-                "{}{}\n\n# Focus: {}\n\n{}",
-                prompts::INVESTIGATOR,
-                cfg.playbook.investigator_block(),
-                focus,
-                addendum
-            );
-            // Even the agent's terminal grace must leave validation time intact.
-            let run = tokio::time::timeout_at(
-                investigation_deadline.into(),
-                run_agent_checked(
-                    client.as_ref(),
-                    &system,
-                    &user,
-                    &tb,
-                    &terminal,
-                    &budget,
-                    &findings_terminal_check,
-                ),
-            )
-            .await;
-            (focus, Some(run), lane_start)
-        }
-    });
+        });
+    struct CompletedScout {
+        lane_index: usize,
+        findings: Vec<Finding>,
+        partial_reasons: Vec<String>,
+        coverage_gaps: Vec<String>,
+    }
     let mut stream =
         futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
-
-    let mut raw: Vec<Finding> = vec![];
+    let mut completed: Vec<CompletedScout> = vec![];
     let mut skipped = 0usize;
-    while let Some((focus, run, lane_start)) = stream.next().await {
+    while let Some((lane_index, focus, run, lane_start)) = stream.next().await {
         let Some(run) = run else {
             skipped += 1;
             continue;
         };
+        let mut lane_findings: Vec<Finding> = vec![];
+        let mut lane_partials: Vec<String> = vec![];
+        let mut lane_gaps: Vec<String> = vec![];
         let outcome = match run {
             Ok(Ok(r)) => match r.stopped {
                 crate::agent::StopReason::Terminal => {
                     prep.stats.repaired |= r.repaired;
-                    let Some(call) = &r.final_call else {
-                        prep.partial_reasons
-                            .push(format!("scout {focus} ended without a submission"));
-                        prep.timing.record(
-                            "lane",
-                            &format!("panel:{focus}"),
-                            lane_start,
-                            prep.wall,
-                            "error",
-                        );
-                        continue;
-                    };
-                    let unchecked = parse_not_checked(&call.arguments);
-                    if !unchecked.is_empty() {
-                        prep.partial_reasons.push(format!(
-                            "scout {focus} reported {} unchecked area(s)",
-                            unchecked.len()
-                        ));
-                        prep.coverage_gaps.extend(unchecked);
-                    }
-                    let parsed = parse_findings_checked(&call.arguments);
-                    prep.stats.malformed_findings += parsed.dropped;
-                    let mut fs = parsed.findings;
-                    let n = fs.len();
-                    for f in &mut fs {
-                        f.source = format!("panel:{focus}");
-                        f.sources = vec![f.source.clone()];
-                    }
-                    raw.extend(fs);
-                    match parsed.problem {
-                        Some(p) => {
-                            prep.partial_reasons
-                                .push(format!("scout {focus} submission incomplete: {p}"));
-                            "ok:malformed".to_string()
+                    if let Some(call) = &r.final_call {
+                        let unchecked = parse_not_checked(&call.arguments);
+                        if !unchecked.is_empty() {
+                            lane_partials.push(format!(
+                                "scout {focus} reported {} unchecked area(s)",
+                                unchecked.len()
+                            ));
+                            lane_gaps.extend(unchecked);
                         }
-                        None if n > 0 => "ok:candidates".to_string(),
-                        None => "ok".to_string(),
+                        let parsed = parse_findings_checked(&call.arguments);
+                        prep.stats.malformed_findings += parsed.dropped;
+                        let mut fs = parsed.findings;
+                        let n = fs.len();
+                        for f in &mut fs {
+                            f.source = format!("panel:{focus}");
+                            f.sources = vec![f.source.clone()];
+                        }
+                        lane_findings = fs;
+                        match parsed.problem {
+                            Some(p) => {
+                                lane_partials
+                                    .push(format!("scout {focus} submission incomplete: {p}"));
+                                "ok:malformed".to_string()
+                            }
+                            None if n > 0 => "ok:candidates".to_string(),
+                            None => "ok".to_string(),
+                        }
+                    } else {
+                        lane_partials.push(format!("scout {focus} ended without a submission"));
+                        "error".to_string()
                     }
                 }
                 crate::agent::StopReason::TimeBudget => {
-                    prep.partial_reasons
-                        .push(format!("scout {focus} stopped early: TimeBudget"));
+                    lane_partials.push(format!("scout {focus} stopped early: TimeBudget"));
                     "timeout".into()
                 }
                 crate::agent::StopReason::ToolBudget => {
-                    prep.partial_reasons
-                        .push(format!("scout {focus} stopped early: ToolBudget"));
+                    lane_partials.push(format!("scout {focus} stopped early: ToolBudget"));
                     "tool_budget".into()
                 }
                 other => {
-                    prep.partial_reasons
-                        .push(format!("scout {focus} stopped early: {other:?}"));
+                    lane_partials.push(format!("scout {focus} stopped early: {other:?}"));
                     "error".into()
                 }
             },
             Ok(Err(e)) => {
-                prep.partial_reasons
-                    .push(format!("scout {focus} failed: {e}"));
+                lane_partials.push(format!("scout {focus} failed: {e}"));
                 format!("error:{}", crate::text::excerpt_bytes(&e.to_string(), 60))
             }
             Err(_) => {
-                prep.partial_reasons
-                    .push(format!("scout {focus} reached investigation deadline"));
+                lane_partials.push(format!("scout {focus} reached investigation deadline"));
                 "timeout".into()
             }
         };
@@ -279,6 +282,21 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
             prep.wall,
             &outcome,
         );
+        completed.push(CompletedScout {
+            lane_index,
+            findings: lane_findings,
+            partial_reasons: lane_partials,
+            coverage_gaps: lane_gaps,
+        });
+    }
+    // Sort by configured lane index before collapsing so Finding::id() and
+    // report ordering do not depend on async completion races.
+    completed.sort_by_key(|c| c.lane_index);
+    let mut raw: Vec<Finding> = vec![];
+    for c in completed {
+        raw.extend(c.findings);
+        prep.partial_reasons.extend(c.partial_reasons);
+        prep.coverage_gaps.extend(c.coverage_gaps);
     }
     if skipped > 0 {
         prep.partial_reasons.push(format!(
@@ -286,7 +304,8 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
         ));
     }
     let n_raw = raw.len();
-    let n_unique = crate::findings::collapse(raw.clone()).len();
+    let unique = crate::findings::collapse(raw);
+    let n_unique = unique.len();
     prep.report_note = Some(format!(
         "panel: {n_scouts} scouts, {n_raw} raw candidates → {n_unique} unique"
     ));
@@ -296,7 +315,7 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
     );
 
     let labels: Vec<String> = lanes.iter().map(|(f, _)| format!("scout:{f}")).collect();
-    finish(cfg, prep, raw, &labels).await
+    finish(cfg, prep, unique, &labels).await
 }
 
 #[cfg(test)]

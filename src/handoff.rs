@@ -36,7 +36,9 @@ pub fn build(context: &Context<'_>, findings: &[Finding], finding: Option<&str>)
     let mut carried_heading = false;
     for f in findings
         .iter()
-        .filter(|f| f.validation_status == Some(ValidationStatus::Accepted))
+        .filter(|f| {
+            f.validation_status == Some(ValidationStatus::Accepted) && f.duplicate_of.is_none()
+        })
         .chain(findings.iter().filter(|f| f.is_carried()))
         .filter(|f| finding.is_none_or(|id| f.id() == id))
     {

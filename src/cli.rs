@@ -602,12 +602,6 @@ async fn review(a: ReviewArgs) -> i32 {
         return 1;
     }
     cfg.register_extra_header_secrets();
-    let body = a
-        .body_file
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
-
     // Event mode supplies base/head/title/body and GitHub-backed state.
     let api = ev.as_ref().filter(|_| !a.private).and_then(|e| {
         let token = crate::redact::secret_env(&cfg.github.token_env);
@@ -704,6 +698,16 @@ async fn review(a: ReviewArgs) -> i32 {
             let Some(b) = a.base.clone() else {
                 eprintln!("error: --base is required without --event");
                 return 1;
+            };
+            let body = match a.body_file.as_ref() {
+                Some(p) => match std::fs::read_to_string(p) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        eprintln!("error: cannot read --body-file {}: {e}", p.display());
+                        return 1;
+                    }
+                },
+                None => String::new(),
             };
             (b, a.head.clone(), a.title.clone(), body)
         }

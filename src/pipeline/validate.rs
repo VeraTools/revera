@@ -7,8 +7,9 @@ use crate::prompts;
 use crate::provider::{LedgerHandle, ToolSpec};
 use crate::timing::Recorder;
 use crate::tools::{ToolBox, terminal_submit_verdict_spec};
+use futures::stream::StreamExt;
+use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
 
 fn validator_budget_at(
     max_tool_calls: u32,
@@ -106,133 +107,172 @@ pub async fn validate_candidates(
         candidate.suggestion = None;
         candidate.validated_fix = None;
     }
-    let sem = Arc::new(Semaphore::new(cfg.review.concurrency.max(1)));
-    let mut set = tokio::task::JoinSet::new();
-    let mut skipped_from = None;
-    for (i, c) in candidates.iter().enumerate() {
-        if std::time::Instant::now() >= deadline {
-            skipped_from = Some(i);
-            break;
-        }
-        let sem = sem.clone();
-        let cfg_models = cfg.effective_validator().clone();
-        let ledger = ledger.clone();
-        let tb = Arc::new(toolbox.for_validation());
-        let diff = diff.clone();
-        let budget = cfg.budget.clone();
-        let retries = cfg.budget.retries;
-        let max_req = cfg.budget.run_max_requests;
-        let system = format!("{system_prompt}{}", toolbox.guidance_prompt());
-        let intent = intent.to_string();
-        let terminal = terminal.clone();
-        let role = role.to_string();
-        let cand = c.clone();
-        let checklist = if recheck {
-            String::new()
-        } else {
-            class_checklist(&cfg.playbook, &cand.category)
-        };
-        let cand_id = c.id();
-        let excerpt = diff.file_excerpt(&cand.file);
-        let cache_key = super::cache_key(cfg, strategy_name, &role, Some(&cand.file));
-        // create the client in candidate order (before the semaphore race)
-        // so scripted validators are matched to candidates deterministically
-        let client = make_client(
-            &cfg_models,
-            &role,
-            Some(cache_key),
-            ledger,
-            max_req,
-            retries,
-            &terminal.name,
-        );
-        set.spawn(async move {
-            let queued_at = std::time::Instant::now();
-            let _permit = sem.acquire().await.unwrap();
-            let exec_start = std::time::Instant::now();
-            let queue_ms = exec_start.duration_since(queued_at).as_millis() as u64;
-            let agent_budget = match validator_budget_at(
-                budget.agent_max_tool_calls,
-                budget.agent_max_seconds,
-                std::time::Instant::now(),
-                deadline,
-            ) {
-                Some(budget) => budget,
-                None => {
-                    return (
-                        i,
-                        Ok(AgentRun {
+    let cfg_models = cfg.effective_validator().clone();
+    let validation_tb = Arc::new(toolbox.for_validation());
+    let system: Arc<str> = Arc::from(format!("{system_prompt}{}", toolbox.guidance_prompt()));
+    let intent: Arc<str> = Arc::from(intent);
+    let fingerprint = serde_json::to_string(&cfg.review_fingerprint(strategy_name))
+        .expect("serializing a JSON value cannot fail");
+    let retries = cfg.budget.retries;
+    let max_req = cfg.budget.run_max_requests;
+    let budget_cfg = cfg.budget.clone();
+    let mut excerpts: HashMap<&str, Arc<str>> = HashMap::new();
+    for c in candidates.iter() {
+        excerpts
+            .entry(c.file.as_str())
+            .or_insert_with(|| Arc::from(diff.file_excerpt(&c.file)));
+    }
+    let candidate_items: Vec<_> = candidates
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let checklist = if recheck {
+                String::new()
+            } else {
+                class_checklist(&cfg.playbook, &c.category)
+            };
+            let excerpt = excerpts[c.file.as_str()].clone();
+            let cache_key = super::cache_key_from_fingerprint(&fingerprint, role, Some(&c.file));
+            (i, c.clone(), c.id(), excerpt, checklist, cache_key)
+        })
+        .collect();
+
+    // `buffer_unordered` polls the iterator lazily as concurrency slots free up,
+    // avoiding upfront task allocation while creating clients in candidate order
+    // (preserving deterministic scripted validator matching).
+    let lane_futs =
+        candidate_items
+            .into_iter()
+            .map(|(i, cand, cand_id, excerpt, checklist, cache_key)| {
+                let queued_at = std::time::Instant::now();
+                let over_budget = ledger.request_count() >= max_req;
+                let pre_budget = if over_budget {
+                    None
+                } else {
+                    validator_budget_at(
+                        budget_cfg.agent_max_tool_calls,
+                        budget_cfg.agent_max_seconds,
+                        queued_at,
+                        deadline,
+                    )
+                };
+                let client = if pre_budget.is_some() {
+                    Some(make_client(
+                        &cfg_models,
+                        role,
+                        Some(cache_key),
+                        ledger.clone(),
+                        max_req,
+                        retries,
+                        &terminal.name,
+                    ))
+                } else {
+                    None
+                };
+                let tb = validation_tb.clone();
+                let system = system.clone();
+                let intent = intent.clone();
+                let terminal = terminal.clone();
+                let budget_cfg = budget_cfg.clone();
+                let ledger = ledger.clone();
+                async move {
+                    let exec_start = std::time::Instant::now();
+                    let queue_ms = exec_start.duration_since(queued_at).as_millis() as u64;
+                    if ledger.request_count() >= max_req {
+                        return (
+                            i,
+                            Err(crate::provider::ProviderError::BudgetExhausted),
+                            cand_id,
+                            exec_start,
+                            queue_ms,
+                            false,
+                        );
+                    }
+                    let Some(agent_budget) = pre_budget.and_then(|_| {
+                        validator_budget_at(
+                            budget_cfg.agent_max_tool_calls,
+                            budget_cfg.agent_max_seconds,
+                            exec_start,
+                            deadline,
+                        )
+                    }) else {
+                        return (
+                            i,
+                            Ok(AgentRun {
+                                final_call: None,
+                                transcript_len: 0,
+                                tool_calls: 0,
+                                stopped: StopReason::TimeBudget,
+                                repaired: false,
+                            }),
+                            cand_id,
+                            exec_start,
+                            queue_ms,
+                            true,
+                        );
+                    };
+                    let client = match client.expect("client built when pre_budget is Some") {
+                        Ok(c) => c,
+                        Err(e) => return (i, Err(e), cand_id, exec_start, queue_ms, false),
+                    };
+                    let user = if recheck {
+                        format!(
+                            "{intent}PR diff for {}:\n\n{}\n\nPrior finding to recheck:\n{}",
+                            cand.file,
+                            excerpt,
+                            serde_json::to_string_pretty(&cand).unwrap_or_default()
+                        )
+                    } else {
+                        format!(
+                            "{intent}PR diff excerpt for {}:\n\n{}\n\nCandidate finding:\n{}",
+                            cand.file,
+                            excerpt,
+                            serde_json::to_string_pretty(&cand).unwrap_or_default()
+                        )
+                    } + &checklist;
+                    let run = match tokio::time::timeout_at(
+                        deadline.into(),
+                        run_agent_checked(
+                            client.as_ref(),
+                            &system,
+                            &user,
+                            &tb,
+                            &terminal,
+                            &agent_budget,
+                            &verdict_terminal_check,
+                        ),
+                    )
+                    .await
+                    {
+                        Ok(run) => run,
+                        Err(_) => Ok(AgentRun {
                             final_call: None,
                             transcript_len: 0,
                             tool_calls: 0,
                             stopped: StopReason::TimeBudget,
                             repaired: false,
                         }),
-                        cand_id,
-                        exec_start,
-                        queue_ms,
-                        true,
-                    );
+                    };
+                    (i, run, cand_id, exec_start, queue_ms, false)
                 }
-            };
-            let client = match client {
-                Ok(c) => c,
-                Err(e) => return (i, Err(e), cand_id, exec_start, queue_ms, false),
-            };
-            let user = if recheck {
-                format!(
-                    "{intent}PR diff for {}:\n\n{}\n\nPrior finding to recheck:\n{}",
-                    cand.file,
-                    excerpt,
-                    serde_json::to_string_pretty(&cand).unwrap_or_default()
-                )
-            } else {
-                format!(
-                    "{intent}PR diff excerpt for {}:\n\n{}\n\nCandidate finding:\n{}",
-                    cand.file,
-                    excerpt,
-                    serde_json::to_string_pretty(&cand).unwrap_or_default()
-                )
-            } + &checklist;
-            let run = run_agent_checked(
-                client.as_ref(),
-                &system,
-                &user,
-                &tb,
-                &terminal,
-                &agent_budget,
-                &verdict_terminal_check,
-            )
-            .await;
-            (i, run, cand_id, exec_start, queue_ms, false)
-        });
-    }
-    if let Some(from) = skipped_from {
-        for c in candidates.iter_mut().skip(from) {
-            timing.record(
-                phase_name,
-                &c.id(),
-                std::time::Instant::now(),
-                wall,
-                "skipped",
-            );
-            c.validation_status = Some(ValidationStatus::Uncertain);
-            c.rationale = Some("run time budget exhausted".into());
-        }
-    }
-    let mut clean = skipped_from.is_none();
-    let mut reason = skipped_from.map(|_| "run time budget exhausted".to_string());
-    while let Some(res) = set.join_next().await {
-        let (i, run, cand_id, exec_start, queue_ms, skipped) =
-            res.expect("validator task panicked");
+            });
+    let mut stream =
+        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+    let mut clean = true;
+    let mut reason: Option<String> = None;
+    let mut pending_suggestions: Vec<(usize, crate::findings::Suggestion)> = Vec::new();
+    while let Some((i, run, cand_id, exec_start, queue_ms, skipped)) = stream.next().await {
         let cand = &mut candidates[i];
         // only this run's verdict may approve a remedy
         cand.validated_fix = None;
         let outcome: String = if skipped {
-            // the deadline passed while this task queued on the semaphore
             clean = false;
             reason = Some("run time budget exhausted".into());
-            cand.validation_status = Some(ValidationStatus::Uncertain);
+            // For rechecks, leave validation_status as None so prior Open
+            // findings are preserved rather than demoted/deleted on timeout.
+            if !recheck {
+                cand.validation_status = Some(ValidationStatus::Uncertain);
+            }
             cand.rationale = Some("run time budget exhausted".into());
             "skipped".to_string()
         } else {
@@ -255,25 +295,21 @@ pub async fn validate_candidates(
                             }
                             if let Some(l) = v.start_line {
                                 cand.start_line = l;
+                                if v.end_line.is_none() {
+                                    cand.end_line = None;
+                                }
                             }
                             if let Some(l) = v.end_line {
                                 cand.end_line = Some(l);
                             }
-                            cand.validated_fix = approved_fix;
-                            if let Some(suggestion) = v.suggestion.as_ref()
-                                && let Some(head) = toolbox.reviewed_head()
-                                && let Ok(Some(bytes)) = crate::git::read_blob(
-                                    &toolbox.repo_root,
-                                    head,
-                                    &cand.file,
-                                    4 * 1024 * 1024,
-                                )
-                                .await
-                                && let Ok(text) = std::str::from_utf8(&bytes)
+                            if let Some(end) = cand.end_line
+                                && end < cand.start_line
                             {
-                                cand.suggestion = crate::findings::checked_suggestion(
-                                    cand, suggestion, diff, text,
-                                );
+                                cand.end_line = None;
+                            }
+                            cand.validated_fix = approved_fix;
+                            if let Some(suggestion) = v.suggestion {
+                                pending_suggestions.push((i, suggestion));
                             }
                             cand.rationale = Some(v.rationale);
                             if v.validation_status == ValidationStatus::Accepted {
@@ -284,7 +320,9 @@ pub async fn validate_candidates(
                         }
                         Err(e) => {
                             clean = false;
-                            cand.validation_status = Some(ValidationStatus::Uncertain);
+                            if !recheck {
+                                cand.validation_status = Some(ValidationStatus::Uncertain);
+                            }
                             cand.rationale =
                                 Some(format!("validator returned malformed verdict: {e}"));
                             "error:malformed verdict".to_string()
@@ -297,7 +335,9 @@ pub async fn validate_candidates(
                 }) => {
                     clean = false;
                     reason = Some("run time budget exhausted".into());
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
                     cand.rationale = Some("run time budget exhausted".into());
                     "timeout".to_string()
                 }
@@ -306,7 +346,9 @@ pub async fn validate_candidates(
                     ..
                 }) => {
                     clean = false;
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
                     cand.rationale = Some(format!(
                         "validator unavailable: {:?}",
                         StopReason::ToolBudget
@@ -315,19 +357,49 @@ pub async fn validate_candidates(
                 }
                 Ok(AgentRun { stopped, .. }) => {
                     clean = false;
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
                     cand.rationale = Some(format!("validator unavailable: {stopped:?}"));
                     format!("error:{stopped:?}")
                 }
                 Err(e) => {
                     clean = false;
-                    cand.validation_status = Some(ValidationStatus::Uncertain);
+                    if !recheck {
+                        cand.validation_status = Some(ValidationStatus::Uncertain);
+                    }
                     cand.rationale = Some(format!("validator unavailable: {e}"));
                     format!("error:{}", crate::text::excerpt_bytes(&e.to_string(), 60))
                 }
             }
         };
         timing.record_queued(phase_name, &cand_id, exec_start, queue_ms, wall, &outcome);
+    }
+    // Check optional suggestions after all validators finish so git blob reads
+    // never pause in-flight futures inside `buffer_unordered` or inflate timings.
+    if let Some(head) = toolbox.reviewed_head() {
+        let mut head_blobs: HashMap<String, Option<String>> = HashMap::new();
+        for (i, suggestion) in pending_suggestions {
+            let cand = &mut candidates[i];
+            if !head_blobs.contains_key(&cand.file) {
+                let text = match crate::git::read_blob(
+                    &toolbox.repo_root,
+                    head,
+                    &cand.file,
+                    4 * 1024 * 1024,
+                )
+                .await
+                {
+                    Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+                    _ => None,
+                };
+                head_blobs.insert(cand.file.clone(), text);
+            }
+            if let Some(Some(text)) = head_blobs.get(&cand.file) {
+                cand.suggestion =
+                    crate::findings::checked_suggestion(cand, &suggestion, diff, text);
+            }
+        }
     }
     if clean {
         None

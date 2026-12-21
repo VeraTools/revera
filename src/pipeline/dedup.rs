@@ -12,7 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usize {
-    let carried = crate::report::carried_findings(&prep.state, findings);
+    let carried: Vec<_> = crate::report::carried_findings(&prep.state, findings)
+        .into_iter()
+        .filter(|c| c.severity >= cfg.review.min_severity)
+        .collect();
     let items = items(findings, &carried);
     let new_count = items.iter().filter(|v| v["posted"] != true).count();
     if new_count == 0
@@ -30,6 +33,7 @@ pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usi
     if remaining.is_zero() {
         return 0;
     }
+    let dedup_start = Instant::now();
     let result = tokio::time::timeout(remaining, async {
         let client = super::make_client(
             cfg.effective_validator(), "dedup",
@@ -53,13 +57,21 @@ pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usi
         apply(findings, &carried, &calls[0].arguments)
     }).await;
     match result {
-        Ok(Ok(count)) => count,
+        Ok(Ok(count)) => {
+            prep.timing
+                .record("dedup", "", dedup_start, prep.wall, "ok");
+            count
+        }
         Ok(Err(error)) => {
+            prep.timing
+                .record("dedup", "", dedup_start, prep.wall, "error");
             tracing::warn!(error = %crate::redact::diagnostic(&format!("{error:#}")),
                 "optional deduplication failed; keeping all accepted findings");
             0
         }
         Err(error) => {
+            prep.timing
+                .record("dedup", "", dedup_start, prep.wall, "timeout");
             tracing::warn!(error = %crate::redact::diagnostic(&error.to_string()),
                 "optional deduplication timed out; keeping all accepted findings");
             0
