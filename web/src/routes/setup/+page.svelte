@@ -189,7 +189,7 @@
     initializeApiReranker();
   }
   function setEmbeddingBackend(value: string) {
-    config!.set(['vera', 'backend'], value);
+    config!.setBackend(value);
     initializeApiReranker();
   }
   async function refreshSecrets() {

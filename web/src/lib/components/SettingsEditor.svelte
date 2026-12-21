@@ -680,7 +680,7 @@
               id="vera-backend"
               value={config.get(['vera', 'backend'], 'local')}
               options={backends}
-              onchange={(value) => config!.set(['vera', 'backend'], value)}
+              onchange={(value) => config!.setBackend(value)}
             />
             <small>Local embeddings do not need an API key.</small>
           </div>

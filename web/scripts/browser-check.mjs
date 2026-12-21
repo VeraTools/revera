@@ -792,6 +792,89 @@ async function checkAgentHandoff() {
   await carried.context.close();
 }
 
+// The server rejects API-only embedding tuning with an on-device backend; switching keeps
+// everything else and restores the tuning if the API backend is chosen again.
+const embeddingTuning = { max_concurrent_requests: 4, max_in_flight_inputs: 32, timeout_secs: 120 };
+function tunedApiYaml(yaml) {
+  const doc = parseDocument(yaml);
+  doc.setIn(['vera', 'enabled'], true);
+  doc.setIn(['vera', 'backend'], 'api');
+  doc.setIn(
+    ['vera', 'embedding'],
+    doc.createNode({
+      base_url: 'https://embedding.example.com/v1',
+      model: 'embedding-model',
+      api_key_env: 'OPENAI_API_KEY',
+      ...embeddingTuning,
+    }),
+  );
+  doc.getIn(['vera', 'embedding']).items[3].key.commentBefore = ' Provider rate limit';
+  doc.setIn(
+    ['vera', 'reranker'],
+    doc.createNode({
+      base_url: 'https://rerank.example.com/v1',
+      model: 'rr',
+      api_key_env: 'RR_KEY',
+    }),
+  );
+  return doc.toString();
+}
+function withoutTuning(yaml, backend) {
+  const value = parseDocument(yaml).toJS();
+  value.vera.backend = backend;
+  for (const key of Object.keys(embeddingTuning)) delete value.vera.embedding[key];
+  return value;
+}
+async function editorYaml(page) {
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  return page.locator('#yaml-editor').inputValue();
+}
+async function checkEmbeddingTuningSwitch() {
+  const { context, page } = await open('/settings');
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
+  const seeded = tunedApiYaml((await savedConfig(page)).toString());
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  await page.locator('#yaml-editor').fill(seeded);
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  assert.deepEqual(
+    parseDocument(await editorYaml(page)).toJS(),
+    withoutTuning(seeded, 'blink-code'),
+    'Blink drops only the API-only embedding tuning',
+  );
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'API endpoint');
+  const restored = await editorYaml(page);
+  assert.deepEqual(parseDocument(restored).toJS(), parseDocument(seeded).toJS());
+  assert.ok(restored.includes('# Provider rate limit'), 'Restored tuning keeps its comment');
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'Potion Code (on-device)');
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), withoutTuning(seeded, 'blink-code'));
+
+  // Setup uses the same document: seed a tuned API config, then reach the wizard.
+  await page.evaluate(async (yaml) => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    await api.saveConfig(yaml);
+    setMockStage('configure');
+  }, seeded);
+  await page.getByRole('link', { name: 'Reviews', exact: true }).click();
+  await page.getByRole('heading', { name: 'Connect your review models', exact: true }).waitFor();
+  await page.locator('summary').filter({ hasText: 'Repository search' }).click();
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  await page.getByRole('button', { name: 'Test connections', exact: true }).click();
+  await page.getByText('All tested connections are working.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), withoutTuning(seeded, 'blink-code'));
+  await choose(page, 'Embedding backend', 'API endpoint');
+  await page.getByRole('button', { name: 'Test connections', exact: true }).click();
+  await page.getByText('All tested connections are working.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), parseDocument(seeded).toJS());
+  await context.close();
+}
+
 async function checkThemeAndRetrievalLink() {
   const { context, page } = await open('/', 'light');
   await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
@@ -1395,6 +1478,8 @@ try {
   if (!emptyYaml && !process.argv.includes('--screenshots-only')) await checkDashboardQol();
   if (!emptyYaml && !process.argv.includes('--screenshots-only')) await checkAuditSettings();
   if (!process.argv.includes('--screenshots-only')) await checkThemeAndRetrievalLink();
+  if (!emptyYaml && !process.argv.includes('--screenshots-only'))
+    await checkEmbeddingTuningSwitch();
   if (!process.argv.includes('--screenshots-only')) await checkWizardReranker();
   if (!process.argv.includes('--screenshots-only')) await checkFallbacksAndWebSearch();
   if (!emptyYaml && !process.argv.includes('--checks-only')) {

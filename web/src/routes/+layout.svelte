@@ -91,8 +91,9 @@
       error = errorMessage(cause);
     }
   }
-  afterNavigate(() => {
-    void load();
+  // Pages record filters with shallow goto; those keep the session and overview.
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) void load();
   });
   $effect(() => {
     if (session?.authenticated) return connectEvents();

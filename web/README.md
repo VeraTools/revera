@@ -40,13 +40,13 @@ npm run build
 formatting, and `npm run check` runs that check before Svelte diagnostics.
 
 The static SPA is written to `build/` with `index.html` as its fallback.
-Build without `VITE_MOCK` before compiling the release binary.
+Build without `VITE_MOCK` before compiling the binary.
 
 With the mock dev server running, `npm run check:browser` exercises the
 wizard, settings, YAML comment preservation, secrets, and repository actions.
 It also captures desktop screenshots in both themes and a mobile overview in
-`$HOME/.local/tmp/revera-server/shots/`. Set `CHROMIUM_PATH` to a local Chromium
-executable to use instead of the Playwright-managed one (`npx playwright install chromium`). Use
+`$HOME/.local/tmp/revera-server/shots/`. Set `CHROMIUM_PATH` to a local Chromium executable to use instead of the
+Playwright-managed one (`npx playwright install chromium`). Use
 `-- --screenshots-only` to capture without repeating the interaction checks.
 Release assets are produced by CI, never from mock mode.
 
