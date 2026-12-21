@@ -104,6 +104,7 @@ checkout() { # case dir
     head="$(case_field "$id" head)"
     mirror="$CACHE/repos/${repo//\//_}.git"
     lockfile="$mirror.lock"
+    # shellcheck disable=SC2016
     with_lock "$lockfile" bash -c '
         set -euo pipefail
         mirror="$1" repo="$2" base="$3" head="$4"
@@ -221,6 +222,7 @@ for i in "${!cases_pending[@]}"; do
         failed_record "${cases_pending[$i]}" "${reps_pending[$i]}" \
             "background worker exited without a score (setup or scorer failed)" > "$row" || exit 1
     fi
+    # shellcheck disable=SC2016
     with_lock "$RESULTS.lock" bash -c 'cat "$1" >> "$2"' _ "$row" "$RESULTS" || exit 1
 done
 rm -rf "$rows"
