@@ -353,17 +353,17 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     let raw_diff = git::diff(&repo, &req.base, head_rev).await?;
     let mut parsed = parse_unified(&raw_diff);
     // credential-bearing files never reach a model, even as diff text
-    let sensitive = crate::tools::glob_set(crate::config::SENSITIVE_GLOBS);
     let mut policy_gaps = vec![];
     parsed.files.retain(|f| {
-        let hit = sensitive.is_match(&f.new_path) || sensitive.is_match(&f.old_path);
+        let hit = crate::tools::is_sensitive_path(&f.new_path)
+            || crate::tools::is_sensitive_path(&f.old_path);
         if hit {
             policy_gaps.push(format!("`{}` excluded by the content policy", f.new_path));
         }
         !hit
     });
     let diff: Arc<DiffSet> = Arc::new(parsed);
-    let patch_id = git::patch_id(&repo, &req.base, head_rev)
+    let patch_id = git::patch_id_of_diff(&repo, &raw_diff)
         .await
         .unwrap_or_default();
     let head_tree = git::tree_id(&repo, head_rev).await?;

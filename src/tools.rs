@@ -90,6 +90,7 @@ pub fn glob_set<S: AsRef<str>>(globs: &[S]) -> globset::GlobSet {
         let g = g.as_ref();
         match globset::GlobBuilder::new(g)
             .literal_separator(false)
+            .case_insensitive(true)
             .build()
         {
             Ok(gl) => {
@@ -99,6 +100,19 @@ pub fn glob_set<S: AsRef<str>>(globs: &[S]) -> globset::GlobSet {
         }
     }
     b.build().unwrap_or_else(|_| globset::GlobSet::empty())
+}
+
+/// Shared, cached, case-insensitive, ancestor-aware sensitivity check covering
+/// `SENSITIVE_GLOBS` and internal Revera/Vera/Git directories.
+pub fn is_sensitive_path(path: &str) -> bool {
+    static SENSITIVE: std::sync::OnceLock<globset::GlobSet> = std::sync::OnceLock::new();
+    if ToolBox::is_internal_path(path) {
+        return true;
+    }
+    let set = SENSITIVE.get_or_init(|| glob_set(crate::config::SENSITIVE_GLOBS));
+    std::path::Path::new(path)
+        .ancestors()
+        .any(|p| !p.as_os_str().is_empty() && set.is_match(p))
 }
 
 fn obj_schema(props: Value, required: &[&str]) -> Value {
@@ -316,7 +330,10 @@ impl ToolBox {
 
     /// Whether the content policy hides `path` from every model surface.
     pub fn is_excluded(&self, path: &str) -> bool {
-        Self::is_internal_path(path) || self.excluded.is_match(path)
+        is_sensitive_path(path)
+            || std::path::Path::new(path)
+                .ancestors()
+                .any(|p| !p.as_os_str().is_empty() && self.excluded.is_match(p))
     }
 
     /// Snapshot of per-tool telemetry, sorted by tool name.
@@ -607,56 +624,90 @@ impl ToolBox {
             return Err("pattern must not be empty".into());
         }
         let limit = args["limit"].as_u64().unwrap_or(40).clamp(1, 200) as usize;
-        let out = tokio::time::timeout(
+        let (lines, more) = tokio::time::timeout(
             LOCAL_TOOL_TIMEOUT,
-            crate::git::grep(
+            crate::git::grep_at(
                 &self.repo_root,
+                self.head.as_deref(),
                 pat,
                 args["path_glob"].as_str(),
                 &self.vera.exclude,
+                limit,
+                |p| !self.is_excluded(p),
             ),
         )
         .await
         .map_err(|_| "grep_repo timed out".to_string())?
         .map_err(|e| e.to_string())?;
-        let mut lines: Vec<&str> = out
-            .lines()
-            .filter(|l| !Self::is_internal_path(l.split(':').next().unwrap_or("")))
-            .collect();
-        let total = lines.len();
-        lines.truncate(limit);
         if lines.is_empty() {
             return Ok("no matches".into());
         }
         let mut s = lines.join("\n");
         s.push('\n');
-        if total > limit {
-            s.push_str(&format!(
-                "...[{} more matching lines; narrow the pattern or path_glob]\n",
-                total - limit
-            ));
+        if more {
+            s.push_str("...[more matching lines omitted; narrow the pattern or path_glob]\n");
         }
         Ok(s)
     }
 
+    async fn head_tracked_files(&self) -> Result<Option<&HashSet<String>>, String> {
+        let Some(head) = self.head.as_deref() else {
+            return Ok(None);
+        };
+        let tracked = self
+            .head_files
+            .get_or_try_init(|| async {
+                tokio::time::timeout(
+                    LOCAL_TOOL_TIMEOUT,
+                    crate::git::tracked_files(&self.repo_root, head),
+                )
+                .await
+                .map_err(|_| anyhow::anyhow!("list tracked files at reviewed head timed out"))?
+            })
+            .await
+            .map_err(|e| format!("list tracked files at reviewed head: {e}"))?;
+        Ok(Some(tracked))
+    }
+
     async fn find_files(&self, args: &Value) -> Result<String, String> {
         let glob = args["glob"].as_str().ok_or("missing glob")?;
-        let files = tokio::time::timeout(
-            LOCAL_TOOL_TIMEOUT,
-            crate::git::ls_files(&self.repo_root, Some(glob), &self.vera.exclude),
-        )
-        .await
-        .map_err(|_| "find_files timed out".to_string())?
-        .map_err(|e| e.to_string())?;
-        let files: Vec<&String> = files
-            .iter()
-            .filter(|f| !Self::is_internal_path(f))
-            .collect();
+        let mut files: Vec<String> = if let Some(tracked) = self.head_tracked_files().await? {
+            let trimmed = glob.trim();
+            let matcher = if trimmed.is_empty() || trimmed == "**" {
+                None
+            } else {
+                // Match `git ls-files -- :(glob)<glob>` semantics: `*` stays
+                // within one path segment unless `**` is used.
+                let g = globset::GlobBuilder::new(trimmed)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|_| format!("invalid glob {glob:?}"))?;
+                Some(g.compile_matcher())
+            };
+            let mut list: Vec<String> = tracked
+                .iter()
+                .filter(|f| !self.is_excluded(f))
+                .filter(|f| matcher.as_ref().is_none_or(|m| m.is_match(f.as_str())))
+                .cloned()
+                .collect();
+            list.sort();
+            list
+        } else {
+            let raw = tokio::time::timeout(
+                LOCAL_TOOL_TIMEOUT,
+                crate::git::ls_files(&self.repo_root, Some(glob), &self.vera.exclude),
+            )
+            .await
+            .map_err(|_| "find_files timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+            raw.into_iter().filter(|f| !self.is_excluded(f)).collect()
+        };
         if files.is_empty() {
             return Ok("no files match".into());
         }
         let total = files.len();
-        let mut s: String = files.iter().take(200).map(|f| format!("{f}\n")).collect();
+        files.truncate(200);
+        let mut s: String = files.iter().map(|f| format!("{f}\n")).collect();
         if total > 200 {
             s.push_str(&format!(
                 "...[{} more files; narrow the glob]\n",
@@ -667,17 +718,7 @@ impl ToolBox {
     }
 
     async fn render_vera_results(&self, v: Value) -> Result<String, String> {
-        let tracked = match self.head.as_deref() {
-            Some(head) => Some(
-                self.head_files
-                    .get_or_try_init(|| async {
-                        crate::git::tracked_files(&self.repo_root, head).await
-                    })
-                    .await
-                    .map_err(|e| format!("list tracked files at reviewed head: {e}"))?,
-            ),
-            None => None,
-        };
+        let tracked = self.head_tracked_files().await?;
         let (items, omitted) = filter_search(&v, tracked, |path| self.is_excluded(path))?;
         let mut output = render_search(&items);
         if omitted > 0 {
@@ -753,7 +794,8 @@ impl ToolBox {
             "diff_context" => {
                 let path = args["path"].as_str().ok_or("missing path")?;
                 let line = args["line"].as_u64().ok_or("missing line")? as u32;
-                self.diff.diff_context(path, line)
+                self.diff
+                    .diff_context_bounded(path, line, self.max_output_bytes)
             }
             "vera_search" => {
                 let q = args["query"].as_str().ok_or("missing query")?;
@@ -793,7 +835,9 @@ impl ToolBox {
                 self.render_vera_results(v).await
             }
             "vera_overview" => {
-                let v = self.vera.overview().await.map_err(|e| e.to_string())?;
+                let mut v = self.vera.overview().await.map_err(|e| e.to_string())?;
+                let tracked = self.head_tracked_files().await?;
+                filter_overview(&mut v, tracked, |p| self.is_excluded(p));
                 Ok(serde_json::to_string(&v).unwrap_or_default())
             }
             other => Err(format!("unknown tool {other}")),
@@ -851,7 +895,7 @@ impl ToolBox {
             .find(|s| s.name == name)
             .ok_or("unknown skill")?;
         let file = match args.get("file") {
-            None => "SKILL.md",
+            None | Some(Value::Null) => "SKILL.md",
             Some(v) => v.as_str().ok_or("file must be a relative path")?,
         };
         if file.is_empty()
@@ -951,6 +995,116 @@ fn filter_search<'a>(
     }
     let omitted = items.len() - kept.len();
     Ok((kept, omitted))
+}
+
+/// Filter paths inside a `vera overview` JSON response against the content
+/// policy and tracked head tree so sensitive or untracked files never leak.
+fn filter_overview(
+    v: &mut Value,
+    tracked: Option<&HashSet<String>>,
+    is_excluded: impl Fn(&str) -> bool + Copy,
+) {
+    let tracked_dirs: HashSet<&str> = tracked
+        .map(|files| {
+            let mut dirs = HashSet::new();
+            for p in files {
+                let mut cur = p.as_str();
+                while let Some((dir, _)) = cur.rsplit_once('/') {
+                    if !dirs.insert(dir) {
+                        break;
+                    }
+                    cur = dir;
+                }
+            }
+            dirs
+        })
+        .unwrap_or_default();
+    filter_overview_inner(v, tracked, &tracked_dirs, false, is_excluded);
+}
+
+fn looks_like_overview_path(s: &str) -> bool {
+    if s.contains('/') {
+        return true;
+    }
+    if s.starts_with('.') && s.len() > 1 {
+        return true;
+    }
+    if let Some((stem, ext)) = s.rsplit_once('.')
+        && !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 10
+        && ext.bytes().all(|b| b.is_ascii_alphanumeric())
+        && !s.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return true;
+    }
+    matches!(s, "Makefile" | "Dockerfile" | "LICENSE" | "CHANGELOG")
+}
+
+fn is_tracked_path_or_dir(s: &str, files: &HashSet<String>, dirs: &HashSet<&str>) -> bool {
+    files.contains(s) || dirs.contains(s)
+}
+
+fn filter_overview_inner(
+    v: &mut Value,
+    tracked: Option<&HashSet<String>>,
+    tracked_dirs: &HashSet<&str>,
+    path_context: bool,
+    is_excluded: impl Fn(&str) -> bool + Copy,
+) {
+    match v {
+        Value::Array(items) => {
+            items.retain_mut(|item| {
+                if let Some(obj) = item.as_object() {
+                    let path = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("file_path").and_then(Value::as_str))
+                        .or_else(|| obj.get("file").and_then(Value::as_str));
+                    if let Some(p) = path
+                        && (is_excluded(p) || tracked.is_some_and(|files| !files.contains(p)))
+                    {
+                        return false;
+                    }
+                } else if let Some(s) = item.as_str()
+                    && (is_excluded(s)
+                        || tracked.is_some_and(|files| {
+                            (path_context || looks_like_overview_path(s))
+                                && !is_tracked_path_or_dir(s, files, tracked_dirs)
+                        }))
+                {
+                    return false;
+                }
+                filter_overview_inner(item, tracked, tracked_dirs, false, is_excluded);
+                true
+            });
+        }
+        Value::Object(map) => {
+            map.retain(|k, val| {
+                if is_excluded(k)
+                    || tracked.is_some_and(|files| {
+                        (path_context || looks_like_overview_path(k))
+                            && !is_tracked_path_or_dir(k, files, tracked_dirs)
+                    })
+                {
+                    return false;
+                }
+                let child_path_context = matches!(
+                    k.as_str(),
+                    "files"
+                        | "paths"
+                        | "entry_points"
+                        | "entries"
+                        | "top_files"
+                        | "sources"
+                        | "by_file"
+                );
+                filter_overview_inner(val, tracked, tracked_dirs, child_path_context, is_excluded);
+                true
+            });
+        }
+        _ => {}
+    }
 }
 
 #[cfg(test)]
@@ -1123,6 +1277,22 @@ JSON
             assert_eq!(filtered.len(), 1);
             assert_eq!(filtered[0].0, "tracked.rs");
         }
+        // Overview filtering must also drop untracked bare filenames and object keys
+        // while keeping schema keys and tracked directory prefixes.
+        let tracked = HashSet::from(["src/lib.rs".to_string(), "Cargo.toml".to_string()]);
+        let mut overview = json!({
+            "languages": ["rust"],
+            "directories": {"src": 1, "untracked_dir/sub": 2},
+            "files": ["src/lib.rs", "Cargo.toml", "untracked.rs", "scratch_file"],
+            "by_file": {"src/lib.rs": 10, "untracked.rs": 3},
+            "extra": {"src/untracked.rs": 1, "untracked.rs": 2, "count": 4}
+        });
+        filter_overview(&mut overview, Some(&tracked), |p| p == ".env");
+        assert_eq!(overview["languages"], json!(["rust"]));
+        assert_eq!(overview["directories"], json!({"src": 1}));
+        assert_eq!(overview["files"], json!(["src/lib.rs", "Cargo.toml"]));
+        assert_eq!(overview["by_file"], json!({"src/lib.rs": 10}));
+        assert_eq!(overview["extra"], json!({"count": 4}));
     }
 
     #[cfg(unix)]

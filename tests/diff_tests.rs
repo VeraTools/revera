@@ -245,3 +245,58 @@ fn truncation_preserves_output_and_within_class_order_and_agrees_on_omissions() 
     assert_eq!(d.omitted_files(budget), ["docs/a.md", "Cargo.lock"]);
     assert_eq!(d.render_truncated(usize::MAX), d.render());
 }
+
+#[test]
+fn hunk_lines_starting_with_triple_dash_or_plus_do_not_corrupt_paths_or_lines() {
+    let raw = "\
+diff --git a/schema.sql b/schema.sql
+--- a/schema.sql
++++ b/schema.sql
+@@ -1,3 +1,3 @@
+ SELECT 1;
+--- old sql comment
++++ count;
+ SELECT 2;
+";
+    let d = parse_unified(raw);
+    assert_eq!(d.files.len(), 1);
+    let f = &d.files[0];
+    assert_eq!(f.old_path, "schema.sql");
+    assert_eq!(f.new_path, "schema.sql");
+    assert_eq!(f.hunks[0].lines.len(), 4);
+    assert_eq!(f.hunks[0].lines[1].text, "-- old sql comment");
+    assert_eq!(f.hunks[0].lines[2].text, "++ count;");
+    assert_eq!(f.hunks[0].lines[2].new_no, Some(2));
+    assert_eq!(f.hunks[0].lines[3].new_no, Some(3));
+}
+
+#[test]
+fn wide_diff_truncation_stays_bounded() {
+    let mut raw = String::new();
+    for i in 0..300 {
+        raw.push_str(&format!(
+            "diff --git a/sql/f{i:04}.sql b/sql/f{i:04}.sql\n--- /dev/null\n+++ b/sql/f{i:04}.sql\n@@ -0,0 +1,2 @@\n+SELECT {i};\n+SELECT {i} + 1;\n"
+        ));
+    }
+    let d = parse_unified(&raw);
+    let cap = 2000;
+    let rendered = d.render_truncated(cap);
+    assert!(
+        rendered.len() <= cap,
+        "rendered len {} exceeded cap {cap}",
+        rendered.len()
+    );
+    assert!(rendered.contains("more file(s) omitted"), "{rendered}");
+
+    // Wide hunk lines must not cause diff_context_bounded to drop the requested target line.
+    let mut wide_hunk = String::from(
+        "diff --git a/wide.txt b/wide.txt\n--- /dev/null\n+++ b/wide.txt\n@@ -0,0 +1,150 @@\n",
+    );
+    for i in 1..=150 {
+        wide_hunk.push_str(&format!("+line-{i:03}-{}\n", "x".repeat(200)));
+    }
+    let wd = parse_unified(&wide_hunk);
+    let ctx = wd.diff_context_bounded("wide.txt", 140, 2000).unwrap();
+    assert!(ctx.contains("line-140-"), "{ctx}");
+    assert!(ctx.len() <= 2000, "ctx len {} exceeded 2000", ctx.len());
+}

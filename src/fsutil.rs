@@ -27,11 +27,16 @@ pub fn ensure_dir(root: &Path, rel_dir: &Path) -> Result<PathBuf> {
     for comp in rel_dir.components() {
         match comp {
             std::path::Component::Normal(c) => cur.push(c),
+            std::path::Component::CurDir => continue,
             _ => bail!("{} is not a plain relative path", rel_dir.display()),
         }
         check_dir(&cur)?;
-        if !cur.exists() {
-            std::fs::create_dir(&cur).with_context(|| format!("create {}", cur.display()))?;
+        if let Err(e) = std::fs::create_dir(&cur) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                check_dir(&cur)?;
+            } else {
+                return Err(e).with_context(|| format!("create {}", cur.display()));
+            }
         }
     }
     Ok(cur)
@@ -44,7 +49,9 @@ pub fn check_regular_target(p: &Path) -> Result<()> {
             bail!("{} is a symlink; refusing to replace it", p.display())
         }
         Ok(m) if !m.is_file() => bail!("{} exists and is not a regular file", p.display()),
-        _ => Ok(()),
+        Ok(_) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("stat {}", p.display())),
     }
 }
 
@@ -113,25 +120,64 @@ pub fn write_repo_file(root: &Path, rel: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_in(&dir, name, bytes)
 }
 
+/// Physically resolve an absolute parent path component-by-component so
+/// `symlink/..` resolves to the parent of the symlink target (matching OS path
+/// semantics) rather than collapsing `..` lexically.
+fn resolve_physical(path: &Path) -> Result<PathBuf> {
+    let mut cur = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if cur.exists() {
+                    cur = cur
+                        .canonicalize()
+                        .with_context(|| format!("resolve {}", cur.display()))?;
+                }
+                cur.pop();
+            }
+            other => {
+                cur.push(other.as_os_str());
+            }
+        }
+    }
+    if cur.exists() {
+        cur = cur
+            .canonicalize()
+            .with_context(|| format!("resolve {}", cur.display()))?;
+    }
+    Ok(cur)
+}
+
 /// Write a caller-chosen output path (`--out`). Relative paths, and
 /// absolute paths inside `root`, get the same symlink checks as state
 /// files; other absolute paths are the operator's explicit choice, but the
 /// final component must still not be a symlink.
 pub fn write_output(root: &Path, out: &Path, bytes: &[u8]) -> Result<()> {
     if out.is_absolute() {
+        let name = out
+            .file_name()
+            .and_then(|n| n.to_str())
+            .context("output path has no file name")?;
+        let raw_parent = out.parent().context("output path has no parent")?;
         let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        // Check both raw path (catching in-repo traversal/symlinks) and physically
+        // resolved parent (catching external symlinks that enter `root` via `..`).
         for r in [root, canon_root.as_path()] {
             if let Ok(rel) = out.strip_prefix(r) {
                 return write_repo_file(r, rel, bytes);
             }
         }
-        let dir = out.parent().context("output path has no parent")?;
-        std::fs::create_dir_all(dir).with_context(|| format!("create {}", dir.display()))?;
-        let name = out
-            .file_name()
-            .and_then(|n| n.to_str())
-            .context("output path has no file name")?;
-        return write_atomic_in(dir, name, bytes);
+        let resolved_parent = resolve_physical(raw_parent)?;
+        let resolved_out = resolved_parent.join(name);
+        for r in [root, canon_root.as_path()] {
+            if let Ok(rel) = resolved_out.strip_prefix(r) {
+                return write_repo_file(r, rel, bytes);
+            }
+        }
+        std::fs::create_dir_all(&resolved_parent)
+            .with_context(|| format!("create {}", resolved_parent.display()))?;
+        return write_atomic_in(&resolved_parent, name, bytes);
     }
     write_repo_file(root, out, bytes)
 }
