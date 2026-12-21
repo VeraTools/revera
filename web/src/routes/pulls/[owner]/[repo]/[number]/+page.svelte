@@ -21,7 +21,8 @@
   let refreshTimer: ReturnType<typeof setTimeout> | undefined;
   let seenJob: JobSummary | undefined,
     seenFix: FixSummary | undefined,
-    seenRepos = 0;
+    seenRepos = 0,
+    seenResync = 0;
   const loaded = $derived(!!detail);
   const route = $derived({
     owner: page.params.owner!,
@@ -60,7 +61,10 @@
       notice.state.message = '';
       // Events already in the live store are not changes to this page;
       // ones that arrive while the first load runs are.
-      ({ job: seenJob, fix: seenFix, repos: seenRepos } = $live);
+      seenJob = live.job;
+      seenFix = live.fix;
+      seenRepos = live.repos;
+      seenResync = live.resync;
       void load();
     });
     return () => {
@@ -70,12 +74,16 @@
     };
   });
   $effect(() => {
-    const { job, fix, repos } = $live;
+    const job = live.job;
+    const fix = live.fix;
+    const repos = live.repos;
+    const resync = live.resync;
     if (!loaded) return;
     untrack(() => {
       // Fix events use the canonical repository name, not its numeric ID.
       const changed =
         repos !== seenRepos ||
+        resync !== seenResync ||
         (job !== seenJob &&
           job &&
           detail &&
@@ -90,6 +98,7 @@
       seenJob = job;
       seenFix = fix;
       seenRepos = repos;
+      seenResync = resync;
       if (!changed || !detail || refreshTimer !== undefined) return;
       // Event churn must not cancel a pending refresh. Route cleanup owns this timer.
       refreshTimer = setTimeout(() => {

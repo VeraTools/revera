@@ -1195,7 +1195,7 @@ async fn plan(State(s): State<Arc<Server>>, Query(q): Query<Plan>) -> Outcome<Js
         stale: None,
     };
     Ok(Json(
-        json!({"job":summary,"findings":selected.iter().map(|f|super::api::finding_detail(f,&context)).collect::<Vec<_>>(),"execution_enabled":p.execution,"consent_required":!p.execution,"confirm_required":p.confirm,"sandbox":sandbox_json().await,"limits":p.limits,"estimate":{"max_model_requests":p.limits.model_requests,"max_seconds":p.limits.seconds,"attempts":p.limits.attempts},"delivery":delivery,"existing":existing,"blocked":blocked}),
+        json!({"job":summary,"findings":selected.iter().map(|f|super::api::finding_detail(f,&context)).collect::<Vec<_>>(),"execution_enabled":p.execution,"consent_required":!p.execution,"confirm_required":p.confirm,"auto_publish_draft_pr":!p.require_approval && p.delivery == Delivery::DraftPr,"sandbox":sandbox_json().await,"limits":p.limits,"estimate":{"max_model_requests":p.limits.model_requests,"max_seconds":p.limits.seconds,"attempts":p.limits.attempts},"delivery":delivery,"existing":existing,"blocked":blocked}),
     ))
 }
 fn preview_entry(

@@ -278,7 +278,7 @@ function detail(f: FixRecord): FixDetail {
     confirm: f.state === 'awaiting_confirmation',
     approve: f.state === 'ready' && delivery.some((c) => c.mode !== 'patch' && c.available),
     regenerate:
-      ['ready', 'validation_failed', 'failed', 'cancelled'].includes(f.state) &&
+      ['ready', 'validation_failed', 'failed', 'unsupported', 'cancelled'].includes(f.state) &&
       f.attempt < f.max_attempts,
     cancel: ['awaiting_confirmation', 'queued', 'generating', 'validating'].includes(f.state),
     discard: [
@@ -415,6 +415,9 @@ export function mockFixRequest(url: URL, method: string, body: unknown, ctx: Con
         execution_enabled: execution,
         consent_required: !execution,
         confirm_required: policy.confirm,
+        auto_publish_draft_pr:
+          !policy.require_approval &&
+          (overrides[job.repo]?.delivery ?? policy.delivery) === 'draft_pr',
         sandbox,
         limits: policy.limits,
         estimate: {

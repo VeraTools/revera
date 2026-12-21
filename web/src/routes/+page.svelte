@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { CheckCircle2, CircleAlert, GitPullRequest, ArrowRight } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { live } from '#lib/events';
@@ -16,6 +16,7 @@
   let error = $state('');
   let mounted = false;
   let lastEvent: unknown;
+  let lastResync = live.resync;
   const windowStats = $derived(period === '7d' ? overview?.last_7d : overview?.last_24h);
   const partialHistory = $derived(
     !!overview?.history_since &&
@@ -91,10 +92,12 @@
       }
   });
   $effect(() => {
-    const event = $live.job;
-    if (mounted && event && event !== lastEvent) {
+    const event = live.job;
+    const resync = live.resync;
+    if (mounted && ((event && event !== lastEvent) || resync !== lastResync)) {
       lastEvent = event;
-      void load();
+      lastResync = resync;
+      untrack(() => void load());
     }
   });
 </script>
@@ -170,8 +173,8 @@
           >{overview.queue.running.length} running · {overview.queue.queued.length} queued</span
         >
       </h2>
-      <span class={['live-label', { offline: !$live.connected }]}
-        >{$live.connected ? 'Live updates' : 'Reconnecting'}</span
+      <span class={['live-label', { offline: !live.connected }]}
+        >{live.connected ? 'Live updates' : 'Reconnecting'}</span
       >
     </div>
     {#if overview.queue.running.length + overview.queue.queued.length}

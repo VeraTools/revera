@@ -647,6 +647,8 @@ export async function mockRequest(path: string, method: string, body?: unknown):
       authenticated: signedIn,
       user: signedIn ? { login: 'alex', avatar_url: '/avatar.svg' } : undefined,
       csrf: 'mock-csrf',
+      app_name: signedIn ? 'Revera' : undefined,
+      app_slug: signedIn ? 'revera-northstar' : undefined,
       setup: {
         stage,
         public_url: 'https://revera.northstar.example.com',
@@ -1012,7 +1014,11 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
   }
   if (url.pathname === '/api/settings') {
     references();
-    return structuredClone(settings);
+    return structuredClone({
+      ...settings,
+      effective_allowed_owners: [...settings.server.allowed_owners],
+      env_allowed_owners: [],
+    });
   }
   if (url.pathname === '/api/settings/config') {
     const doc = parseDocument(String(data?.yaml));
@@ -1023,7 +1029,13 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
   }
   if (url.pathname === '/api/settings/server') {
     if (method === 'GET') return structuredClone(settings.server);
-    settings.server = structuredClone(body) as Settings['server'];
+    const patch = structuredClone(body) as Partial<Settings['server']>;
+    settings.server = {
+      ...settings.server,
+      ...patch,
+      external: patch.external ?? settings.server.external,
+      repos: patch.repos ?? settings.server.repos,
+    };
     syncRepos();
     emit('repos');
     return;

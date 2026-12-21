@@ -20,10 +20,16 @@
   let busy = $state(false);
   let showLog = $state(false);
   let showDiagnostics = $state(false);
+  let showRaw = $state(false);
+  let rerunId = $state('');
   let generation = 0;
+  let logGeneration = 0;
   let repository = $state<Repository>();
   let reviewMode = $state<ReviewMode | ''>('');
   let now = $state(Date.now());
+  const liveJob = $derived(live.job?.id === page.params.id ? live.job : undefined);
+  let seenLiveJob = live.job;
+  let seenResync = live.resync;
   const elapsed = $derived(
     detail?.job.status === 'running' && detail.job.started_at
       ? Math.max(0, now - Date.parse(detail.job.started_at))
@@ -75,14 +81,17 @@
   }
   async function load(id: string) {
     const current = ++generation;
+    if (detail?.job.id !== id) {
+      detail = undefined;
+      repository = undefined;
+      reviewMode = '';
+      rerunId = '';
+      showRaw = false;
+    }
     try {
       const result = await api.job(id, showDiagnostics);
       if (current === generation) {
-        if (detail?.job.id !== result.job.id) {
-          repository = undefined;
-          reviewMode = '';
-          if (result.job.source !== 'external') void loadRepository(result.job.repo);
-        }
+        if (!repository && result.job.source !== 'external') void loadRepository(result.job.repo);
         detail = result;
         notice.state.error = '';
       }
@@ -96,18 +105,30 @@
       showLog = false;
       showDiagnostics = false;
       log = '';
+      logGeneration++;
       untrack(() => void load(id));
     }
   });
   $effect(() => {
-    if ($live.job?.id === page.params.id) void load(page.params.id!);
+    const event = liveJob;
+    const resync = live.resync;
+    if ((event && event !== seenLiveJob) || resync !== seenResync) {
+      seenLiveJob = event;
+      seenResync = resync;
+      const id = page.params.id;
+      if (id) untrack(() => void load(id));
+    }
   });
   async function action(which: 'rerun' | 'cancel') {
     if (!detail) return;
     busy = true;
     try {
-      if (which === 'rerun') await api.rerun(detail.job.id, reviewMode || null);
-      else await api.cancel(detail.job.id);
+      if (which === 'rerun') {
+        const result = await api.rerun(detail.job.id, reviewMode || null);
+        rerunId = result.id;
+      } else {
+        await api.cancel(detail.job.id);
+      }
       notice.success(
         which === 'rerun' ? 'A new review has been queued.' : 'The job has been cancelled.',
       );
@@ -120,11 +141,18 @@
   }
   async function loadLog() {
     if (!detail) return;
+    const targetId = detail.job.id;
+    const current = ++logGeneration;
     try {
-      log = await api.log(detail.job.id);
-      showLog = true;
+      const text = await api.log(targetId);
+      if (current === logGeneration && detail?.job.id === targetId) {
+        log = text;
+        showLog = true;
+      }
     } catch (cause) {
-      notice.failure(errorMessage(cause));
+      if (current === logGeneration && detail?.job.id === targetId) {
+        notice.failure(errorMessage(cause));
+      }
     }
   }
   async function copyLog() {
@@ -167,6 +195,9 @@
     retry={() => void load(page.params.id!)}
   />{/if}
 {#if notice.state.message}<Notice message={notice.state.message} kind="success" />{/if}
+{#if rerunId}<p role="status" class="helper" style="margin-bottom: 12px">
+    <a class="text-link" href={`/reviews/${rerunId}`}>Open new review</a>
+  </p>{/if}
 {#if detail}
   <div class="detail-header">
     <Status status={detail.job.status} />
@@ -357,13 +388,16 @@
             Process output, with secrets removed.
           </p>{/if}
       </section>
-      {#if detail.ledger || detail.timing || detail.stats}<details class="data-disclosure">
+      {#if detail.ledger || detail.timing || detail.stats}<details
+          class="data-disclosure"
+          ontoggle={(event) => (showRaw = event.currentTarget.open)}
+        >
           <summary>Raw report data</summary>
-          <pre>{JSON.stringify(
-              { ledger: detail.ledger, timing: detail.timing, stats: detail.stats },
-              null,
-              2,
-            )}</pre>
+          {#if showRaw}<pre>{JSON.stringify(
+                { ledger: detail.ledger, timing: detail.timing, stats: detail.stats },
+                null,
+                2,
+              )}</pre>{/if}
         </details>{/if}
     </div>
     <aside class="detail-meta" aria-label="Run details">

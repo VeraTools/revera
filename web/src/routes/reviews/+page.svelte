@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { page } from '$app/state';
   import { afterNavigate, goto } from '$app/navigation';
   import { Search } from '@lucide/svelte';
@@ -29,6 +29,8 @@
   let loading = $state(true);
   let ready = $state(false);
   let generation = 0;
+  let seenJob = live.job;
+  let seenResync = live.resync;
   const repoOptions = $derived([
     { value: '', label: 'All repositories' },
     ...repos.map((item) => ({ value: item.full_name, label: item.full_name })),
@@ -51,7 +53,7 @@
     search = '';
     q = '';
   }
-  async function load(more = false) {
+  async function load(more = false, limitOverride?: number) {
     const current = ++generation;
     loading = true;
     try {
@@ -60,6 +62,7 @@
         status,
         kind,
         q,
+        ...(limitOverride ? { limit: String(limitOverride) } : {}),
         ...(more && next ? { before: next } : {}),
       });
       if (current !== generation) return;
@@ -114,8 +117,22 @@
     status;
     kind;
     q;
-    $live.job;
-    if (ready) void load();
+    if (ready) untrack(() => void load());
+  });
+  $effect(() => {
+    const event = live.job;
+    const resync = live.resync;
+    if (!ready) return;
+    if (event === seenJob && resync === seenResync) return;
+    seenJob = event;
+    seenResync = resync;
+    const timer = setTimeout(() => {
+      untrack(() => {
+        const keep = jobs.length > 25 ? jobs.length : undefined;
+        void load(false, keep);
+      });
+    }, 250);
+    return () => clearTimeout(timer);
   });
 </script>
 

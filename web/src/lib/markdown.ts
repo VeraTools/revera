@@ -160,7 +160,7 @@ export function renderGithub(md: string): string {
     }
     const opening = line.match(/^\s*<details(?:\s+open)?>\s*(?:<summary>(.*?)<\/summary>)?\s*$/i);
     const summary = line.match(/^\s*<summary>(.*?)<\/summary>\s*$/i);
-    if (opening || (summary && details)) {
+    if ((opening && details < 8) || (summary && details)) {
       flush();
       kind = '';
       if (opening) {
