@@ -165,3 +165,18 @@ fn surfaced_ids_only_returns_accepted_findings() {
     };
     assert_eq!(surfaced_ids(&report), vec![accepted.id()]);
 }
+
+#[test]
+fn state_save_redacts_registered_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let secret = "revera-state-secret-token-987654321";
+    revera::redact::register(secret);
+    let mut st = ReviewState::default();
+    let mut f = finding("a.rs", "leak", 1);
+    f.claim = format!("leaked {secret} here");
+    st.upsert(&f, FindingState::Open);
+    st.save(dir.path()).unwrap();
+    let on_disk = std::fs::read_to_string(dir.path().join(".revera/state.json")).unwrap();
+    assert!(!on_disk.contains(secret), "{on_disk}");
+    assert!(on_disk.contains("[REDACTED]"), "{on_disk}");
+}

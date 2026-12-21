@@ -318,9 +318,16 @@ impl HttpTransport {
             let mut body = spec.body.clone();
             crate::redact::json(&mut body);
             let mut req = self.http.post(&spec.url).json(&body);
+            let mut headers = reqwest::header::HeaderMap::new();
             for (k, v) in &spec.headers {
-                req = req.header(k.as_str(), v.as_str());
+                let name = reqwest::header::HeaderName::from_bytes(k.as_bytes())
+                    .map_err(|e| ProviderError::Other(format!("invalid header name {k:?}: {e}")))?;
+                let value = reqwest::header::HeaderValue::from_str(v.trim()).map_err(|e| {
+                    ProviderError::Other(format!("invalid header value for {k:?}: {e}"))
+                })?;
+                headers.insert(name, value);
             }
+            req = req.headers(headers);
             // A proxy that sends headers early (keepalive) leaves the wait in
             // the body read: a 2xx or 400 body that never arrives is a
             // transport error (400 relies on the body to classify upstream or

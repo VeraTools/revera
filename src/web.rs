@@ -450,9 +450,11 @@ fn normalize(
         if result.title.trim().is_empty() {
             return Err(WebError::Malformed);
         }
-        result.title = crate::text::excerpt_bytes(&result.title, 240);
+        let redacted_title = crate::redact::text(&result.title);
+        result.title = crate::text::excerpt_bytes(&redacted_title, 240);
         if let Some(date) = &mut result.published {
-            *date = crate::text::excerpt_bytes(date, 64);
+            let redacted_date = crate::redact::text(date);
+            *date = crate::text::excerpt_bytes(&redacted_date, 64);
         }
         if read {
             let text = result
@@ -460,12 +462,14 @@ fn normalize(
                 .as_ref()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(WebError::Empty)?;
-            result.text = Some(text.chars().take(PAGE_CHARS).collect());
+            let redacted_text = crate::redact::text(text);
+            result.text = Some(redacted_text.chars().take(PAGE_CHARS).collect());
             result.highlights.clear();
         } else {
             result.text = None;
             let highlights = result.highlights.join("\n");
-            result.highlights = vec![crate::text::excerpt_bytes(&highlights, 1000)];
+            let redacted_highlights = crate::redact::text(&highlights);
+            result.highlights = vec![crate::text::excerpt_bytes(&redacted_highlights, 1000)];
         }
     }
     Ok(results)

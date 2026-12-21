@@ -81,7 +81,6 @@ fn base(proc: bool, net: bool) -> Command {
         "--unshare-all",
         "--die-with-parent",
         "--new-session",
-        "--clearenv",
         "--cap-drop",
         "ALL",
         "--ro-bind",
@@ -126,7 +125,7 @@ fn base(proc: bool, net: bool) -> Command {
         }
     }
     for (name, value) in FIXED_ENV {
-        c.args(["--setenv", name, value]);
+        c.env(name, value);
     }
     c.args(["--chdir", "/work"]);
     c
@@ -252,7 +251,7 @@ pub fn command(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result<C
         {
             return Err(Error::Profile("forbidden environment variable".into()));
         }
-        c.args(["--setenv", k, v]);
+        c.env(k, v);
     }
     c.args(["--remount-ro", "/", "--", "/usr/bin/prlimit"]);
     for (name, limit) in [

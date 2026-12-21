@@ -536,3 +536,57 @@ fn sensitive_globs_cover_nested_credentials_only() {
         assert!(!s.is_match(p), "{p}");
     }
 }
+
+#[test]
+fn config_expansion_ignores_comments_and_rejects_reserved_or_empty_vars() {
+    let yaml = r#"
+# ${REVERA_NEVER_SET_IN_COMMENT}
+models:
+  investigator:
+    protocol: openai-chat
+    base_url: "https://api.example.com/v1"
+    api_key_env: MY_KEY
+    model: m
+    extra_headers:
+      x-custom: "${CUSTOM_VAL}"
+"#;
+    let cfg = Config::parse_with_env(yaml, "test", &|name| match name {
+        "CUSTOM_VAL" => Some("val-with-${LITERAL}".into()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(
+        cfg.models.investigator.extra_headers["x-custom"],
+        "val-with-${LITERAL}"
+    );
+    // Empty referenced env var is rejected.
+    assert!(Config::parse_with_env(yaml, "test", &|_| Some(String::new())).is_err());
+    // Reserved GitHub token interpolation is rejected.
+    let gh_yaml = r#"
+models:
+  investigator:
+    protocol: openai-chat
+    base_url: "https://api.example.com/v1"
+    api_key_env: MY_KEY
+    model: m
+    extra_headers:
+      x-leak: "${GITHUB_TOKEN}"
+"#;
+    assert!(Config::parse_with_env(gh_yaml, "test", &|_| Some("ghp_fake".into())).is_err());
+}
+
+#[test]
+fn reranker_endpoint_path_rejects_protocol_relative_and_query() {
+    for p in [
+        "//evil.example/rerank",
+        "/rerank?x=1",
+        "/rerank#frag",
+        "/a\\b",
+    ] {
+        let yaml = format!(
+            "models:\n  investigator: {{protocol: scripted, script: /tmp/s, model: m}}\nvera:\n  enabled: true\n  backend: api\n  embedding: {{base_url: \"https://x.example/v1\", model: e, api_key_env: K_EMB}}\n  reranker: {{base_url: \"https://x.example/v1\", model: r, api_key_env: K_RR, endpoint_path: \"{p}\"}}\n"
+        );
+        let c = Config::parse(&yaml, "test").unwrap();
+        assert!(c.check_trust(true).is_err(), "{p}");
+    }
+}

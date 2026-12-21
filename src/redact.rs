@@ -220,16 +220,22 @@ fn matcher() -> Arc<Matcher> {
 }
 
 /// Keep a short-lived credential redacted without retaining it after its use.
-pub struct ScopedSecret(String);
+pub struct ScopedSecret(Option<String>);
 impl ScopedSecret {
     pub fn new(value: &str) -> Self {
-        write_registry().add_scoped(value);
-        Self(value.into())
+        let v = value.trim();
+        if v.len() < MIN_SECRET_LEN {
+            return Self(None);
+        }
+        write_registry().add_scoped(v);
+        Self(Some(v.into()))
     }
 }
 impl Drop for ScopedSecret {
     fn drop(&mut self) {
-        write_registry().remove_scoped(&self.0);
+        if let Some(v) = self.0.take() {
+            write_registry().remove_scoped(&v);
+        }
     }
 }
 
@@ -245,8 +251,8 @@ fn patterns() -> &'static [Regex] {
             r"\bsk-(?:ant-|or-v1-|proj-)?[A-Za-z0-9_\-]{20,}\b",
             // AWS access key id
             r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-            // Google API key
-            r"\bAIza[0-9A-Za-z_\-]{35}\b",
+            // Google API key (may end in `-`, so do not require trailing `\b`)
+            r"\bAIza[0-9A-Za-z_\-]{35}",
             // Slack tokens
             r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b",
             // HTTP bearer credentials
@@ -282,9 +288,13 @@ pub fn register_expiring(value: &str, valid_for: Duration) {
 
 /// Read an environment variable holding a credential and register it.
 pub fn secret_env(name: &str) -> Option<String> {
-    let v = std::env::var(name).ok().filter(|v| !v.trim().is_empty())?;
-    register(&v);
-    Some(v)
+    let v = std::env::var(name).ok()?;
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    register(trimmed);
+    Some(trimmed.to_owned())
 }
 
 /// Mask registered secrets and recognizable credential material.
@@ -299,12 +309,19 @@ pub fn text(s: &str) -> Cow<'_, str> {
 }
 
 /// Error text from providers and Vera may echo endpoint URLs whose query
-/// values are credentials, in any path or encoding: drop every URL query and
-/// mask the rest. Only for diagnostics, never for model input or output.
+/// values or userinfo are credentials, in any path or encoding: drop every URL
+/// userinfo and query, and mask the rest. Only for diagnostics, never for model
+/// input or output.
 pub fn diagnostic(s: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*"#).unwrap());
-    text(&re.replace_all(s, "$1?[query removed]")).into_owned()
+    static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
+    static QUERY_RE: OnceLock<Regex> = OnceLock::new();
+    let userinfo_re = USERINFO_RE
+        .get_or_init(|| Regex::new(r#"(https?://)[^\s/@?#"'<>]+@([^\s?#"'<>]+)"#).unwrap());
+    let query_re =
+        QUERY_RE.get_or_init(|| Regex::new(r#"(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*"#).unwrap());
+    let stripped_userinfo = userinfo_re.replace_all(s, "$1[credentials-removed]@$2");
+    let stripped_query = query_re.replace_all(&stripped_userinfo, "$1?[query removed]");
+    text(&stripped_query).into_owned()
 }
 
 /// Redact every string inside a JSON value in place.
@@ -329,6 +346,18 @@ mod tests {
         assert!(!out.contains("a(b)c"), "{out}");
         assert!(!out.contains("x=1"), "{out}");
         assert!(out.contains("https://h/v1?[query removed]"), "{out}");
+    }
+
+    #[test]
+    fn diagnostic_strips_url_userinfo_and_google_key_ending_in_hyphen() {
+        let out = super::diagnostic("failed https://alice:topsecret@api.example.com/v1?k=1");
+        assert!(!out.contains("topsecret"), "{out}");
+        assert!(!out.contains("alice"), "{out}");
+        assert!(out.contains("https://[credentials-removed]@api.example.com/v1?[query removed]"));
+
+        let gkey = "AIzaSyA1234567890123456789012345678901-";
+        assert_eq!(gkey.len(), 39);
+        assert_eq!(super::text(&format!("key={gkey} ok")), "key=[REDACTED] ok");
     }
 
     fn masked(registry: &mut super::Registry, s: &str) -> String {

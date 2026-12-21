@@ -213,10 +213,12 @@ impl ReviewState {
 
     /// Atomic replacement: readers see either the old or the new file.
     pub fn save(&self, repo_root: &Path) -> Result<()> {
+        let mut value = serde_json::to_value(self)?;
+        crate::redact::json(&mut value);
         crate::fsutil::write_repo_file(
             repo_root,
             Path::new(".revera/state.json"),
-            serde_json::to_string_pretty(self)?.as_bytes(),
+            serde_json::to_string_pretty(&value)?.as_bytes(),
         )
     }
 

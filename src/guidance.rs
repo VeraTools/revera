@@ -319,24 +319,25 @@ pub async fn load(
                 }
             };
             let sha = hex::encode(Sha256::digest(text.as_bytes()));
+            let redacted = crate::redact::text(&text);
             let header = format!("\n--- {path} ---\n");
             let room = max_bytes.saturating_sub(used + header.len());
             if room == 0 {
                 break 'dirs;
             }
-            let mut cut = text.len().min(room);
-            while !text.is_char_boundary(cut) {
+            let mut cut = redacted.len().min(room);
+            while !redacted.is_char_boundary(cut) {
                 cut -= 1;
             }
-            let body = crate::redact::text(&text[..cut]).into_owned();
-            used += header.len() + cut;
+            let body = &redacted[..cut];
+            used += header.len() + body.len();
             g.text.push_str(&header);
-            g.text.push_str(&body);
+            g.text.push_str(body);
             g.sources.push(GuidanceSource {
                 path,
                 sha256: sha,
-                included_bytes: cut,
-                truncated: cut < text.len(),
+                included_bytes: body.len(),
+                truncated: cut < redacted.len(),
                 skipped: None,
             });
             // REVIEW.md takes precedence over AGENTS.md in one directory

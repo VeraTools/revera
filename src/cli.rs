@@ -36,6 +36,8 @@ enum Cmd {
         profile: Option<String>,
     },
     Doctor {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
         #[arg(long)]
         config: Option<PathBuf>,
         #[arg(long)]
@@ -96,11 +98,12 @@ pub async fn run() -> i32 {
             profile,
         } => index(repo, config, profile).await,
         Cmd::Doctor {
+            repo,
             config,
             profile,
             strategy,
             publish,
-        } => doctor(config, profile, strategy, publish).await,
+        } => doctor(repo, config, profile, strategy, publish).await,
         Cmd::CacheInfo { repo } => cache_info(&repo),
         Cmd::CacheKey {
             config,
@@ -185,7 +188,7 @@ async fn index(repo: PathBuf, config: Option<PathBuf>, profile: Option<String>) 
         }
         // trust before credentials, as in review: no key is resolved for a
         // reserved variable name or a malformed endpoint
-        cfg.check_trust(false)?;
+        cfg.check_trust(true)?;
         let repo = crate::git::repo_root(&repo);
         let vera = crate::vera::VeraClient::from_config(&cfg.vera, &repo)?;
         vera.configure().await?;
@@ -388,6 +391,19 @@ fn fork_skip(
     2
 }
 
+/// Returns true if `path` (lexically or after resolving symlinks) sits inside
+/// `repo`. Canonicalizes `cwd` first so symlinked roots (e.g. `/tmp` ->
+/// `/private/tmp`) cannot hide an in-checkout path.
+fn is_inside_checkout(repo: &std::path::Path, path: &std::path::Path) -> bool {
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.clone());
+    let root = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+    let inside = |p: &std::path::Path| p.starts_with(repo) || p.starts_with(&root);
+    let abs = lexical_abs(&cwd, path);
+    let abs_canon = lexical_abs(&cwd_canon, path);
+    inside(&abs) || inside(&abs_canon) || abs.canonicalize().is_ok_and(|p| inside(&p))
+}
+
 async fn review(a: ReviewArgs) -> i32 {
     let strategy = a.strategy.map(strategy_arg);
     let repo = crate::git::repo_root(&a.repo);
@@ -397,7 +413,7 @@ async fn review(a: ReviewArgs) -> i32 {
         Some(p) => match crate::github::event::parse(p) {
             Ok(e) => Some(e),
             Err(e) => {
-                eprintln!("error: {e:#}");
+                eprintln!("error: {}", crate::redact::diagnostic(&format!("{e:#}")));
                 return 1;
             }
         },
@@ -414,12 +430,11 @@ async fn review(a: ReviewArgs) -> i32 {
     let loaded = if a.private {
         match a.config.as_deref() {
             Some(path) if ev.is_some() => {
-                let cwd = std::env::current_dir().unwrap_or_default();
-                let abs = lexical_abs(&cwd, path);
-                if abs.starts_with(&repo) || abs.canonicalize().is_ok_and(|p| p.starts_with(&repo))
-                {
+                if is_inside_checkout(&repo, path) {
                     Err("--private requires operator --config outside the checkout".into())
                 } else {
+                    let cwd = std::env::current_dir().unwrap_or_default();
+                    let abs = lexical_abs(&cwd, path);
                     load_cfg_unvalidated(Some(&abs), a.profile.as_deref())
                         .map(|(_, cfg)| (ConfigOrigin::External(abs), cfg))
                 }
@@ -446,13 +461,14 @@ async fn review(a: ReviewArgs) -> i32 {
     let (origin, mut cfg) = match loaded {
         Ok(c) => c,
         Err(err) => {
+            let safe_err = crate::redact::diagnostic(&err);
             // no trusted base config: a fork cannot be reviewed with
             // credentials anyway, so report the skip instead of failing
             if let Some(e) = ev.as_ref().filter(|e| e.is_fork())
                 && !a.private
                 && a.publish.is_some_and(|p| matches!(p, PublishArg::Comment))
             {
-                eprintln!("config: {err}");
+                eprintln!("config: {safe_err}");
                 let reason = "fork PR: review skipped (no trusted base config)";
                 eprintln!(
                     "revera: {reason} ({} -> {})",
@@ -460,7 +476,7 @@ async fn review(a: ReviewArgs) -> i32 {
                 );
                 return fork_skip(&a, e, strategy.unwrap_or_default(), reason);
             }
-            eprintln!("error: {err}");
+            eprintln!("error: {safe_err}");
             return 1;
         }
     };
@@ -496,11 +512,7 @@ async fn review(a: ReviewArgs) -> i32 {
         let Some(path) = path.filter(|_| ev.is_some()) else {
             continue;
         };
-        let cwd = std::env::current_dir().unwrap_or_default();
-        let abs = lexical_abs(&cwd, path);
-        let root = repo.canonicalize().unwrap_or_else(|_| repo.clone());
-        let inside = |p: &std::path::Path| p.starts_with(&repo) || p.starts_with(&root);
-        if inside(&abs) || abs.canonicalize().is_ok_and(|p| inside(&p)) {
+        if is_inside_checkout(&repo, path) {
             eprintln!("error: in event mode {flag} must be outside the checkout");
             return 1;
         }
@@ -563,9 +575,10 @@ async fn review(a: ReviewArgs) -> i32 {
         .check_trust(ev.is_some())
         .and_then(|_| cfg.validate_for(effective_strategy))
     {
-        eprintln!("error: {e}");
+        eprintln!("error: {}", crate::redact::diagnostic(&format!("{e:#}")));
         return 1;
     }
+    cfg.register_extra_header_secrets();
     let body = a
         .body_file
         .as_ref()
@@ -582,17 +595,21 @@ async fn review(a: ReviewArgs) -> i32 {
             let current = match crate::git::current_head(&repo).await {
                 Ok(current) => current,
                 Err(err) => {
-                    eprintln!("error: cannot determine checked-out HEAD: {err:#}");
+                    eprintln!(
+                        "error: cannot determine checked-out HEAD: {}",
+                        crate::redact::diagnostic(&format!("{err:#}"))
+                    );
                     return 1;
                 }
             };
             if current != e.head_sha {
                 if let Err(err) = crate::git::materialize_head(&repo, &e.head_sha).await {
+                    let safe_err = crate::redact::diagnostic(&format!("{err:#}"));
                     if crate::git::tracked_dirty(&repo).await.unwrap_or(false) {
-                        eprintln!("error: {err:#}");
+                        eprintln!("error: {safe_err}");
                         return 2;
                     }
-                    eprintln!("error: cannot check out PR head {}: {err:#}", e.head_sha);
+                    eprintln!("error: cannot check out PR head {}: {safe_err}", e.head_sha);
                     return 1;
                 }
                 eprintln!(
@@ -702,45 +719,50 @@ async fn review(a: ReviewArgs) -> i32 {
                         // but never leave a reusable "complete" outcome behind
                         state.mark_publication_incomplete();
                         let _ = state.save(&repo);
+                        let safe_err = crate::redact::diagnostic(&format!("{err:#}"));
                         // no publish phase recorded yet -> the failure
                         // happened before step 2 (e.g. head-sha re-check)
                         if !report.timing.phases.iter().any(|p| p.phase == "publish") {
                             report.timing.append_publish(
                                 report.timing.total_ms,
                                 publish_ms,
-                                &format!(
-                                    "error:{}",
-                                    crate::text::excerpt_bytes(&err.to_string(), 60)
-                                ),
+                                &format!("error:{}", crate::text::excerpt_bytes(&safe_err, 60)),
                             );
                         }
                         report.plan.summary_markdown = crate::report::refresh_timing_line(
                             &report.plan.summary_markdown,
                             &report.timing,
                         );
-                        eprintln!("error: publish failed: {err:#}");
+                        eprintln!("error: publish failed: {safe_err}");
                         report.status = RunStatus::Partial;
                         crate::report::mark_incomplete_summary(&mut report);
                         report.reason = Some(match report.reason.take() {
-                            Some(r) => format!("{r}; publish failed: {err:#}"),
-                            None => format!("publish failed: {err:#}"),
+                            Some(r) => format!("{r}; publish failed: {safe_err}"),
+                            None => format!("publish failed: {safe_err}"),
                         });
                         publish_failed = true;
                     }
                 }
             }
-            print!("{}", report.plan.summary_markdown);
+            print!("{}", crate::redact::text(&report.plan.summary_markdown));
             let out = a
                 .out
                 .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
             if let Err(e) = write_report(&repo, &out, &report) {
-                eprintln!("error: cannot write {}: {e:#}", out.display());
+                eprintln!(
+                    "error: cannot write {}: {}",
+                    out.display(),
+                    crate::redact::diagnostic(&format!("{e:#}"))
+                );
                 return 1;
             }
             if !(api.is_some() && publish == PublishMode::Comment) {
                 state.mark_posted(&surfaced_ids(&report));
                 if let Err(e) = state.save(&repo) {
-                    eprintln!("error: cannot save state: {e}");
+                    eprintln!(
+                        "error: cannot save state: {}",
+                        crate::redact::diagnostic(&format!("{e:#}"))
+                    );
                     return 1;
                 }
             }
@@ -764,7 +786,7 @@ async fn review(a: ReviewArgs) -> i32 {
             }
         }
         Err(e) => {
-            eprintln!("error: {e:#}");
+            eprintln!("error: {}", crate::redact::diagnostic(&format!("{e:#}")));
             1
         }
     }
@@ -839,6 +861,7 @@ fn sanitize_report_fixes(report: &mut serde_json::Value) {
 /// the configured strategy uses, Vera only when enabled, and the git repo.
 /// Never prints credential values.
 async fn doctor(
+    repo: PathBuf,
     config: Option<PathBuf>,
     profile: Option<String>,
     strategy: Option<StrategyArg>,
@@ -852,7 +875,7 @@ async fn doctor(
     let (path, cfg) = match load_cfg_unvalidated(config.as_deref(), profile.as_deref()) {
         Ok(c) => c,
         Err(e) => {
-            println!("config: FAIL — {e}");
+            println!("config: FAIL — {}", crate::redact::diagnostic(&e));
             println!(
                 "  next: fix the config (see revera.example.yaml and docs/configuration.md) or pass --config <path>"
             );
@@ -860,6 +883,16 @@ async fn doctor(
         }
     };
     println!("config: ok ({})", path.display());
+    if let Err(e) = cfg.check_trust(false) {
+        let msg = crate::redact::diagnostic(&format!("{e:#}"));
+        if msg.contains("web_search") {
+            println!("web_search: FAIL — {msg}");
+            println!("  next: use a dedicated optional Exa api_key_env, not a GitHub credential");
+        } else {
+            println!("trust: FAIL — {msg}");
+        }
+        ok = false;
+    }
 
     let strategy = cfg.effective_strategy(strategy_override);
     let mut notes = String::new();
@@ -976,10 +1009,15 @@ async fn doctor(
 
     if !cfg.web_search.enabled {
         println!("web_search: disabled (no external queries)");
-    } else if let Err(e) = cfg.check_trust(false) {
-        println!("web_search: FAIL — {e}");
-        println!("  next: use a dedicated optional Exa api_key_env, not a GitHub credential");
-        ok = false;
+    } else if !cfg.web_search.api_key_env.is_empty()
+        && crate::config::check_credential_env(
+            "web_search.api_key_env",
+            &cfg.web_search.api_key_env,
+            &cfg.github.token_env,
+        )
+        .is_err()
+    {
+        // Already reported above by check_trust(false).
     } else {
         let key_set = !cfg.web_search.api_key_env.is_empty()
             && crate::config::env_is_set(&cfg.web_search.api_key_env);
@@ -1008,7 +1046,8 @@ async fn doctor(
             "vera: disabled (repository search is lexical-only; add a vera: block with an embedding endpoint to enable)"
         );
     } else {
-        match crate::vera::VeraClient::from_config(&cfg.vera, std::path::Path::new(".")) {
+        let repo_root = crate::git::repo_root(&repo);
+        match crate::vera::VeraClient::from_config(&cfg.vera, &repo_root) {
             Ok(v) => match v.version().await {
                 Ok(ver) => match &cfg.vera.version {
                     Some(want) if want != &ver => {
@@ -1017,7 +1056,10 @@ async fn doctor(
                     _ => println!("vera: {ver}"),
                 },
                 Err(e) => {
-                    println!("vera: FAIL — {e}");
+                    println!(
+                        "vera: FAIL — {}",
+                        crate::redact::diagnostic(&format!("{e:#}"))
+                    );
                     println!(
                         "  next: install vera (scripts/install-vera.sh) or set vera.enabled = false"
                     );
@@ -1025,12 +1067,15 @@ async fn doctor(
                 }
             },
             Err(e) => {
-                println!("vera: FAIL — {e}");
+                println!(
+                    "vera: FAIL — {}",
+                    crate::redact::diagnostic(&format!("{e:#}"))
+                );
                 println!("  next: export the vera API key env var, or set vera.enabled = false");
                 ok = false;
             }
         }
-        if std::path::Path::new(".vera").exists() {
+        if repo_root.join(".vera").exists() {
             println!(".vera index: present");
         } else {
             println!(".vera index: absent (built on first review)");
@@ -1042,6 +1087,13 @@ async fn doctor(
         PublishMode::Comment => "comment",
     };
     println!("publish: {publish_name}");
+    if let Err(e) = cfg.check_publication(publish) {
+        println!(
+            "publish: FAIL — {}",
+            crate::redact::diagnostic(&format!("{e:#}"))
+        );
+        ok = false;
+    }
     if crate::config::env_is_set(&cfg.github.token_env) {
         println!("github: token env {} set", cfg.github.token_env);
     } else if publish == PublishMode::Comment {
@@ -1060,10 +1112,13 @@ async fn doctor(
             cfg.github.token_env
         );
     }
-    if crate::git::is_repo(std::path::Path::new(".")).await {
+    if crate::git::is_repo(&repo).await {
         println!("git repo: yes");
     } else {
-        println!("git repo: FAIL — current directory is not a git repository");
+        println!(
+            "git repo: FAIL — {} is not a git repository",
+            repo.display()
+        );
         ok = false;
     }
     println!("{}", if ok { "doctor: ok" } else { "doctor: FAIL" });
@@ -1097,14 +1152,11 @@ async fn cache_key(
             0
         }
         Ok(cfg) => {
-            use sha2::{Digest, Sha256};
-            let id = cfg.vera.index_identity().to_string();
-            let h = Sha256::digest(id.as_bytes());
-            println!("{}", hex::encode(&h[..12]));
+            println!("{}", cfg.vera.index_key());
             0
         }
         Err(e) => {
-            eprintln!("error: {e}");
+            eprintln!("error: {}", crate::redact::diagnostic(&e));
             1
         }
     }

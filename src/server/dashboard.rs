@@ -719,7 +719,40 @@ pub fn write_preferences(data: &Path, preferences: &Preferences) -> Result<()> {
 }
 
 pub fn secret_name(name: &str, token_env: &str) -> Result<()> {
-    crate::config::check_credential_env("secret", name, token_env)
+    crate::config::check_credential_env("secret", name, token_env)?;
+    let upper = name.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "GH_TOKEN"
+            | "PATH"
+            | "HOME"
+            | "USER"
+            | "SHELL"
+            | "TMPDIR"
+            | "IFS"
+            | "ENV"
+            | "BASH_ENV"
+            | "SHELLOPTS"
+            | "PS4"
+            | "LD_PRELOAD"
+            | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
+            | "SSH_ASKPASS"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "CURL_CA_BUNDLE"
+            | "REVERA_VERA_HOME"
+    ) || upper.starts_with("GIT_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("LD_")
+    {
+        bail!("secret: {name} is a reserved process environment variable");
+    }
+    Ok(())
 }
 
 pub fn job_dir(data: &Path, id: &str) -> Result<std::path::PathBuf> {
