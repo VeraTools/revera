@@ -88,9 +88,10 @@ pub(super) struct Server {
     /// Monotonically bumped on installation deletion/suspension/revocation so an
     /// in-flight reconcile pass cannot commit a stale snapshot over live removals.
     installation_epoch: std::sync::atomic::AtomicU64,
-    /// Per-user minimum session epoch (lowercased login -> min valid epoch);
-    /// bumped on logout so previously issued stateless cookies are revoked.
-    session_epochs: std::sync::Mutex<std::collections::HashMap<String, u64>>,
+    /// Per-user minimum session epoch (lowercased login -> min valid epoch +
+    /// expiry), persisted under `data_dir` and bumped on logout so previously
+    /// issued stateless cookies stay revoked across restarts.
+    session_epochs: std::sync::Mutex<std::collections::HashMap<String, auth::SessionEpoch>>,
     /// Bounded FIFO + set of recent `X-GitHub-Delivery` IDs for deduplicating
     /// redelivered forced-rerun webhooks (`check_run` `rerequested`).
     deliveries: std::sync::Mutex<(std::collections::VecDeque<String>, HashSet<String>)>,
@@ -664,6 +665,7 @@ async fn initialize_inner(
     dashboard.preferences.external.validate()?;
     dashboard.preferences.fixes.validate()?;
     let fixes = fixes::Store::load(&settings.data_dir)?;
+    let session_epochs = auth::load_session_epochs(&settings.data_dir)?;
     let server = Arc::new(Server {
         settings,
         config,
@@ -687,7 +689,7 @@ async fn initialize_inner(
         seen_unsaved: std::sync::atomic::AtomicBool::new(false),
         reconcile_request: watch::channel(0).0,
         installation_epoch: std::sync::atomic::AtomicU64::new(0),
-        session_epochs: std::sync::Mutex::new(std::collections::HashMap::new()),
+        session_epochs: std::sync::Mutex::new(session_epochs),
         deliveries: std::sync::Mutex::new((std::collections::VecDeque::new(), HashSet::new())),
         head_cache: Mutex::new(api::HeadCache::new()),
         stage_cache: Mutex::new(None),
@@ -1078,8 +1080,16 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
         });
         return StatusCode::ACCEPTED;
     }
-    if event == "check_run"
-        && payload["action"] == "rerequested"
+    let mapped = if event == "issue_comment" {
+        mentions::event(&payload, &app.slug, &preferences)
+            .map(|request| request.map_or(events::Event::Ignore, events::Event::Mention))
+    } else {
+        events::map_with_preferences(event, &payload, app.id, &preferences)
+    };
+    let Ok(mapped_event) = mapped else {
+        return StatusCode::BAD_REQUEST;
+    };
+    let delivery_id = if matches!(mapped_event, events::Event::Rerequest(_, _))
         && let Some(delivery) = headers
             .get("X-GitHub-Delivery")
             .and_then(|h| h.to_str().ok())
@@ -1098,17 +1108,11 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
                 deliveries.1.remove(&old);
             }
         }
-    }
-    let mapped = if event == "issue_comment" {
-        mentions::event(&payload, &app.slug, &preferences)
-            .map(|request| request.map_or(events::Event::Ignore, events::Event::Mention))
+        Some(delivery.to_owned())
     } else {
-        events::map_with_preferences(event, &payload, app.id, &preferences)
+        None
     };
-    let Ok(event) = mapped else {
-        return StatusCode::BAD_REQUEST;
-    };
-    if let events::Event::Job(job) = &event
+    if let events::Event::Job(job) = &mapped_event
         && matches!(job.kind, events::Kind::Index)
     {
         let sha = if job.trigger == "pull_request" {
@@ -1124,19 +1128,28 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     }
     // Apply ordinary queue mutations in delivery order; only API work is detached.
     if matches!(
-        event,
+        mapped_event,
         events::Event::Rerequest(_, _) | events::Event::Mention(_)
     ) {
         let server = server.clone();
         tokio::spawn(async move {
-            if let Err(e) = server.handle(&app, event).await {
+            if let Err(e) = server.handle(&app, mapped_event).await {
+                if let Some(id) = delivery_id {
+                    let mut deliveries = server
+                        .deliveries
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if deliveries.1.remove(&id) {
+                        deliveries.0.retain(|existing| existing != &id);
+                    }
+                }
                 tracing::warn!(
                     "webhook work failed: {}",
                     crate::redact::diagnostic(&format!("{e:#}"))
                 );
             }
         });
-    } else if let Err(e) = server.handle(&app, event).await {
+    } else if let Err(e) = server.handle(&app, mapped_event).await {
         tracing::warn!(
             "webhook work failed: {}",
             crate::redact::diagnostic(&format!("{e:#}"))

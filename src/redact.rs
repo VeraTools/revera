@@ -291,7 +291,7 @@ pub fn register_expiring(value: &str, valid_for: Duration) {
             || reg
                 .expiring
                 .get(v)
-                .is_some_and(|existing| *existing + Duration::from_secs(60) >= until)
+                .is_some_and(|existing| *existing >= until)
         {
             return;
         }
@@ -304,6 +304,83 @@ pub fn secret_env(name: &str) -> Option<String> {
     let v = std::env::var(name).ok().filter(|v| !v.trim().is_empty())?;
     register(&v);
     Some(v)
+}
+
+/// Length in bytes of the longest currently registered secret.
+pub fn max_secret_len() -> usize {
+    matcher().secrets.first().map_or(0, String::len)
+}
+
+/// Mask registered secrets and recognizable credential material across `s`,
+/// returning only the redacted rendering of `s[..prefix_len]`. Matches that
+/// straddle `prefix_len` are masked as `[REDACTED]` without leaking any bytes
+/// from `s[prefix_len..]`.
+pub fn text_prefix(s: &str, prefix_len: usize) -> String {
+    let prefix_len = prefix_len.min(s.len());
+    if prefix_len == 0 {
+        return String::new();
+    }
+    debug_assert!(s.is_char_boundary(prefix_len));
+    let m = matcher();
+    let mut reach: Vec<usize> = Vec::new();
+    let mut cover = |start: usize, end: usize| {
+        if start >= prefix_len {
+            return;
+        }
+        if reach.is_empty() {
+            reach.resize(prefix_len, 0);
+        }
+        reach[start] = reach[start].max(end.min(prefix_len));
+    };
+    match &m.automaton {
+        Some(automaton) => {
+            for hit in automaton.find_overlapping_iter(s) {
+                cover(hit.start(), hit.end());
+            }
+        }
+        None => {
+            for secret in &m.secrets {
+                let mut from = 0;
+                while let Some(found) = s.get(from..).and_then(|rest| rest.find(secret.as_str())) {
+                    let start = from + found;
+                    if start >= prefix_len {
+                        break;
+                    }
+                    cover(start, start + secret.len());
+                    from = start + s[start..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        }
+    }
+    for p in patterns() {
+        for hit in p.find_iter(s) {
+            cover(hit.start(), hit.end());
+        }
+    }
+    if reach.is_empty() {
+        return s[..prefix_len].to_owned();
+    }
+    let mut out = String::with_capacity(prefix_len);
+    let mut copied = 0;
+    let mut start = 0;
+    while start < prefix_len {
+        if reach[start] == 0 {
+            start += 1;
+            continue;
+        }
+        let mut end = reach[start];
+        let mut i = start + 1;
+        while i < end {
+            end = end.max(reach[i]);
+            i += 1;
+        }
+        out.push_str(&s[copied..start]);
+        out.push_str(REDACTED);
+        copied = end;
+        start = end;
+    }
+    out.push_str(&s[copied..prefix_len]);
+    out
 }
 
 /// Mask registered secrets and recognizable credential material.

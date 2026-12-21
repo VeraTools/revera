@@ -12,11 +12,13 @@ use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::Sha256;
-use std::{path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::Arc};
 
 pub const SESSION: &str = "revera_session";
 pub const SETUP: &str = "revera_setup";
 const STATE: &str = "revera_oauth";
+const SESSION_TTL_SECS: i64 = 14 * 86400;
+const SESSION_EPOCHS_FILE: &str = "session-epochs.json";
 /// Well under common proxy timeouts (Cloudflare gives up after 100 s).
 const SIGN_IN_RECONCILE_WAIT: std::time::Duration = std::time::Duration::from_secs(15);
 /// A reconcile started by a first sign-in, which later sign-ins wait on.
@@ -36,6 +38,46 @@ pub struct Session {
     pub kind: String,
     #[serde(default)]
     pub epoch: u64,
+}
+
+/// Minimum valid session epoch for a user, retained until every cookie with an
+/// older epoch is guaranteed to have passed its `exp` timestamp.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub struct SessionEpoch {
+    pub epoch: u64,
+    pub until: i64,
+}
+
+pub fn load_session_epochs(data: &Path) -> anyhow::Result<HashMap<String, SessionEpoch>> {
+    let path = data.join(SESSION_EPOCHS_FILE);
+    crate::fsutil::check_regular_target(&path)?;
+    if !path.exists() {
+        return Ok(HashMap::new());
+    }
+    let bytes = std::fs::read(&path)?;
+    let mut epochs: HashMap<String, SessionEpoch> = serde_json::from_slice(&bytes)?;
+    let now = crate::timeutil::now_unix();
+    epochs.retain(|_, entry| entry.until > now);
+    Ok(epochs)
+}
+
+fn save_session_epochs(data: &Path, epochs: &HashMap<String, SessionEpoch>) -> anyhow::Result<()> {
+    crate::fsutil::write_atomic_in(
+        data,
+        SESSION_EPOCHS_FILE,
+        &serde_json::to_vec_pretty(epochs)?,
+    )
+}
+
+pub fn min_session_epoch(server: &Server, login: &str) -> u64 {
+    let now = crate::timeutil::now_unix();
+    server
+        .session_epochs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&login.to_ascii_lowercase())
+        .filter(|entry| entry.until > now)
+        .map_or(0, |entry| entry.epoch)
 }
 
 pub fn key(data: &Path) -> anyhow::Result<[u8; 32]> {
@@ -105,14 +147,7 @@ pub async fn session(server: &Server, headers: &HeaderMap) -> Option<Session> {
     if session.kind != "session" || session.exp <= crate::timeutil::now_unix() {
         return None;
     }
-    let min_epoch = server
-        .session_epochs
-        .lock()
-        .unwrap()
-        .get(&session.user.login.to_ascii_lowercase())
-        .copied()
-        .unwrap_or(0);
-    if session.epoch < min_epoch {
+    if session.epoch < min_session_epoch(server, &session.user.login) {
         return None;
     }
     let dashboard = server.dashboard.lock().await;
@@ -265,17 +300,11 @@ pub async fn callback(
             return StatusCode::FORBIDDEN.into_response();
         }
     };
-    let epoch = server
-        .session_epochs
-        .lock()
-        .unwrap()
-        .get(&user.login.to_ascii_lowercase())
-        .copied()
-        .unwrap_or(0);
+    let epoch = min_session_epoch(&server, &user.login);
     let session = Session {
         user,
         csrf: uuid::Uuid::new_v4().simple().to_string(),
-        exp: crate::timeutil::now_unix() + 14 * 86400,
+        exp: crate::timeutil::now_unix() + SESSION_TTL_SECS,
         kind: "session".into(),
         epoch,
     };
@@ -347,10 +376,38 @@ pub async fn logout(
     axum::Extension(session): axum::Extension<Session>,
 ) -> Response {
     let key = session.user.login.to_ascii_lowercase();
-    let mut epochs = server.session_epochs.lock().unwrap();
-    let entry = epochs.entry(key).or_insert(0);
-    *entry = (*entry).max(session.epoch).saturating_add(1);
-    drop(epochs);
+    let now = crate::timeutil::now_unix();
+    let persist = {
+        let mut epochs = server
+            .session_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let previous = epochs.clone();
+        epochs.retain(|_, entry| entry.until > now);
+        let current = epochs.get(&key).copied();
+        let next = SessionEpoch {
+            epoch: current
+                .map_or(0, |e| e.epoch)
+                .max(session.epoch)
+                .saturating_add(1),
+            until: current
+                .map_or(0, |e| e.until)
+                .max(now.saturating_add(SESSION_TTL_SECS)),
+        };
+        epochs.insert(key, next);
+        let result = save_session_epochs(&server.settings.data_dir, &epochs);
+        if result.is_err() {
+            *epochs = previous;
+        }
+        result
+    };
+    if let Err(error) = persist {
+        tracing::warn!(
+            "logout revocation persist failed: {}",
+            crate::redact::diagnostic(&format!("{error:#}"))
+        );
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let mut response = Json(json!({"ok": true})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,

@@ -375,6 +375,7 @@ pub fn map_with_preferences(
         {
             let number = v["check_run"]["external_id"]
                 .as_str()
+                .and_then(|s| s.split(':').next())
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0)
                 .context("check missing PR external_id")?;

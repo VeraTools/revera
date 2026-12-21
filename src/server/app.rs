@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{Arc, Mutex as StdMutex, Weak},
     time::{Duration, Instant},
 };
 
@@ -70,15 +70,20 @@ impl App {
     }
 
     pub fn jwt(&self) -> Result<String> {
-        let now = crate::timeutil::now_unix();
-        let jwt = jsonwebtoken::encode(
-            &Header::new(Algorithm::RS256),
-            &json!({"iat": now - 60, "exp": now + 9 * 60, "iss": self.id.to_string()}),
-            &EncodingKey::from_rsa_pem(self.pem.as_bytes())?,
-        )?;
-        crate::redact::register_expiring(&jwt, JWT_LIFETIME);
-        Ok(jwt)
+        let key = EncodingKey::from_rsa_pem(self.pem.as_bytes())?;
+        encode_jwt(self.id, &key)
     }
+}
+
+fn encode_jwt(app_id: u64, key: &EncodingKey) -> Result<String> {
+    let now = crate::timeutil::now_unix();
+    let jwt = jsonwebtoken::encode(
+        &Header::new(Algorithm::RS256),
+        &json!({"iat": now - 60, "exp": now + 9 * 60, "iss": app_id.to_string()}),
+        key,
+    )?;
+    crate::redact::register_expiring(&jwt, JWT_LIFETIME);
+    Ok(jwt)
 }
 
 pub fn signature_valid(secret: &str, body: &[u8], header: &str) -> bool {
@@ -122,8 +127,10 @@ pub fn manifest(public_url: &str, name: &str, public: bool, publish_fixes: bool)
     })
 }
 
-type JwtCache = StdMutex<HashMap<(u64, [u8; 32]), (EncodingKey, String, Instant)>>;
-type TokenCache = StdMutex<HashMap<(u64, u64, Option<u64>, u8), (String, Instant)>>;
+type JwtCache = StdMutex<HashMap<(u64, [u8; 32]), (Arc<EncodingKey>, String, Instant)>>;
+type TokenCacheKey = (u64, u64, Option<u64>, u8);
+type TokenCache = StdMutex<HashMap<TokenCacheKey, (String, Instant)>>;
+type TokenInflight = StdMutex<HashMap<TokenCacheKey, Weak<tokio::sync::Mutex<()>>>>;
 
 #[derive(Clone)]
 pub struct Api {
@@ -132,6 +139,7 @@ pub struct Api {
     oauth_url: String,
     jwt_cache: Arc<JwtCache>,
     token_cache: Arc<TokenCache>,
+    token_inflight: Arc<TokenInflight>,
 }
 
 #[derive(Clone, Copy)]
@@ -225,42 +233,46 @@ impl Api {
                 .build()?,
             jwt_cache: Arc::new(StdMutex::new(HashMap::new())),
             token_cache: Arc::new(StdMutex::new(HashMap::new())),
+            token_inflight: Arc::new(StdMutex::new(HashMap::new())),
         })
+    }
+
+    fn evict_token(&self, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        self.token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, (cached, _)| cached != token);
+        self.jwt_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|_, (_, cached, _)| cached != token);
     }
 
     pub fn jwt_for(&self, app: &App) -> Result<String> {
         let pem_hash: [u8; 32] = Sha256::digest(app.pem.as_bytes()).into();
         let cache_key = (app.id, pem_hash);
         let now_instant = Instant::now();
-        {
-            let mut cache = self
+        let existing_key = {
+            let cache = self
                 .jwt_cache
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((encoding_key, jwt, expires_at)) = cache.get_mut(&cache_key) {
-                if now_instant < *expires_at {
+            match cache.get(&cache_key) {
+                Some((_, jwt, expires_at)) if now_instant < *expires_at => {
                     return Ok(jwt.clone());
                 }
-                let now = crate::timeutil::now_unix();
-                let fresh = jsonwebtoken::encode(
-                    &Header::new(Algorithm::RS256),
-                    &json!({"iat": now - 60, "exp": now + 9 * 60, "iss": app.id.to_string()}),
-                    encoding_key,
-                )?;
-                crate::redact::register_expiring(&fresh, JWT_LIFETIME);
-                *jwt = fresh.clone();
-                *expires_at = now_instant + JWT_CACHE_TTL;
-                return Ok(fresh);
+                Some((encoding_key, _, _)) => Some(encoding_key.clone()),
+                None => None,
             }
-        }
-        let encoding_key = EncodingKey::from_rsa_pem(app.pem.as_bytes())?;
-        let now = crate::timeutil::now_unix();
-        let fresh = jsonwebtoken::encode(
-            &Header::new(Algorithm::RS256),
-            &json!({"iat": now - 60, "exp": now + 9 * 60, "iss": app.id.to_string()}),
-            &encoding_key,
-        )?;
-        crate::redact::register_expiring(&fresh, JWT_LIFETIME);
+        };
+        let encoding_key = match existing_key {
+            Some(key) => key,
+            None => Arc::new(EncodingKey::from_rsa_pem(app.pem.as_bytes())?),
+        };
+        let fresh = encode_jwt(app.id, &encoding_key)?;
         let mut cache = self
             .jwt_cache
             .lock()
@@ -303,6 +315,9 @@ impl Api {
         if !response.status().is_success() {
             // Conversion and token responses may contain credentials; do not echo bodies.
             let status = response.status();
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                self.evict_token(token);
+            }
             let mut rate_limited = response.headers().contains_key("retry-after")
                 || response
                     .headers()
@@ -337,6 +352,9 @@ impl Api {
             .send()
             .await?;
         if !response.status().is_success() {
+            if response.status() == reqwest::StatusCode::UNAUTHORIZED {
+                self.evict_token(token);
+            }
             let limited = response.headers().contains_key("retry-after")
                 || response
                     .headers()
@@ -378,6 +396,18 @@ impl Api {
         bail!("GitHub pagination exceeds 5000 items")
     }
 
+    fn cached_token(&self, cache_key: &TokenCacheKey) -> Option<String> {
+        let now_instant = Instant::now();
+        let cache = self
+            .token_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache
+            .get(cache_key)
+            .filter(|(_, expires_at)| now_instant < *expires_at)
+            .map(|(token, _)| token.clone())
+    }
+
     pub async fn installation_token(
         &self,
         app: &App,
@@ -386,17 +416,29 @@ impl Api {
         permissions: Permissions,
     ) -> Result<String> {
         let cache_key = (app.id, installation, repo, permissions.tag());
-        let now_instant = Instant::now();
-        {
-            let cache = self
-                .token_cache
+        if let Some(token) = self.cached_token(&cache_key) {
+            return Ok(token);
+        }
+        let flight = {
+            let mut inflight = self
+                .token_inflight
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if let Some((token, expires_at)) = cache.get(&cache_key)
-                && now_instant < *expires_at
-            {
-                return Ok(token.clone());
+            if inflight.len() >= 256 {
+                inflight.retain(|_, lock| lock.strong_count() > 0);
             }
+            match inflight.get(&cache_key).and_then(Weak::upgrade) {
+                Some(lock) => lock,
+                None => {
+                    let lock = Arc::new(tokio::sync::Mutex::new(()));
+                    inflight.insert(cache_key, Arc::downgrade(&lock));
+                    lock
+                }
+            }
+        };
+        let _guard = flight.lock().await;
+        if let Some(token) = self.cached_token(&cache_key) {
+            return Ok(token);
         }
         let permissions_body = match permissions {
             Permissions::Comments => {

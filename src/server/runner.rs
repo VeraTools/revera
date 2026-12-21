@@ -106,12 +106,18 @@ struct LogState {
     file: tokio::fs::File,
     bytes: usize,
     truncated: bool,
+    last_error: Option<String>,
 }
 
 type Log = Arc<Mutex<LogState>>;
 
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 const MAX_LOG_FILE_BYTES: usize = 4 * 1024 * 1024;
+const LINE_TRUNCATED_MARKER: &[u8] = b" [line truncated]\n";
+const LOG_TRUNCATED_MARKER: &[u8] = b"\n[log truncated after 4 MiB]\n";
+const MIN_REDACT_LOOKAHEAD: usize = 4 * 1024;
+const MAX_REDACT_LOOKAHEAD: usize = 64 * 1024;
+const PEM_SCAN_OVERLAP: usize = 128;
 
 impl LogState {
     fn from_std(file: std::fs::File) -> Self {
@@ -119,22 +125,40 @@ impl LogState {
             file: tokio::fs::File::from_std(file),
             bytes: 0,
             truncated: false,
+            last_error: None,
         }
+    }
+
+    fn record_error_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Error:") || trimmed.starts_with("error:") {
+            self.last_error = Some(
+                crate::redact::diagnostic(trimmed)
+                    .chars()
+                    .take(300)
+                    .collect(),
+            );
+        }
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        self.file.flush().await?;
+        Ok(())
     }
 
     async fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         if self.truncated {
             return Ok(());
         }
-        if self.bytes.saturating_add(bytes.len()) > MAX_LOG_FILE_BYTES {
-            let remaining = MAX_LOG_FILE_BYTES.saturating_sub(self.bytes);
+        let body_limit = MAX_LOG_FILE_BYTES - LOG_TRUNCATED_MARKER.len();
+        if self.bytes.saturating_add(bytes.len()) > body_limit {
+            let remaining = body_limit.saturating_sub(self.bytes);
             if remaining > 0 {
                 self.file.write_all(&bytes[..remaining]).await?;
                 self.bytes += remaining;
             }
-            self.file
-                .write_all(b"\n[log truncated after 4 MiB]\n")
-                .await?;
+            self.file.write_all(LOG_TRUNCATED_MARKER).await?;
+            self.bytes += LOG_TRUNCATED_MARKER.len();
             self.truncated = true;
             return Ok(());
         }
@@ -146,11 +170,61 @@ impl LogState {
 
 pub const UNCONFIGURED: &str = "models are not configured yet";
 
+struct PemTracker {
+    in_pem: bool,
+    line_touched_pem: bool,
+    tail: Vec<u8>,
+}
+
+impl PemTracker {
+    fn new() -> Self {
+        Self {
+            in_pem: false,
+            line_touched_pem: false,
+            tail: Vec::new(),
+        }
+    }
+
+    fn start_line(&mut self) {
+        self.line_touched_pem = self.in_pem;
+        self.tail.clear();
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        static PEM_RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+        let re = PEM_RE.get_or_init(|| {
+            regex::bytes::Regex::new(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
+                .expect("valid PEM delimiter regex")
+        });
+        let old_len = self.tail.len();
+        self.tail.extend_from_slice(chunk);
+        for cap in re.captures_iter(&self.tail) {
+            if let Some(m) = cap.get(0)
+                && m.end() > old_len
+            {
+                if cap.get(1).is_some_and(|k| k.as_bytes() == b"BEGIN") {
+                    self.in_pem = true;
+                    self.line_touched_pem = true;
+                } else {
+                    self.in_pem = false;
+                }
+            }
+        }
+        if self.tail.len() > PEM_SCAN_OVERLAP {
+            let drain = self.tail.len() - PEM_SCAN_OVERLAP;
+            self.tail.drain(..drain);
+        }
+    }
+}
+
 async fn read_bounded_line(
     reader: &mut BufReader<impl AsyncRead + Unpin>,
     buf: &mut Vec<u8>,
+    keep_cap: usize,
+    pem: &mut PemTracker,
 ) -> std::io::Result<usize> {
     buf.clear();
+    pem.start_line();
     let mut total = 0usize;
     loop {
         let available = reader.fill_buf().await?;
@@ -161,16 +235,15 @@ async fn read_bounded_line(
             Some(pos) => (pos + 1, true),
             None => (available.len(), false),
         };
-        if buf.len() < MAX_LOG_LINE_BYTES {
-            let take = consume.min(MAX_LOG_LINE_BYTES - buf.len());
-            buf.extend_from_slice(&available[..take]);
+        let slice = &available[..consume];
+        pem.feed(slice);
+        if buf.len() < keep_cap {
+            let take = consume.min(keep_cap - buf.len());
+            buf.extend_from_slice(&slice[..take]);
         }
         reader.consume(consume);
         total += consume;
         if done {
-            if total > MAX_LOG_LINE_BYTES && !buf.ends_with(b"\n") {
-                buf.extend_from_slice(b" [line truncated]\n");
-            }
             return Ok(total);
         }
     }
@@ -179,24 +252,38 @@ async fn read_bounded_line(
 async fn pump(input: impl AsyncRead + Unpin, log: Log) -> Result<()> {
     let mut reader = BufReader::new(input);
     let mut raw = Vec::new();
-    let mut pem = false;
+    let mut pem = PemTracker::new();
+    let keep_limit = MAX_LOG_LINE_BYTES - LINE_TRUNCATED_MARKER.len();
     loop {
-        if read_bounded_line(&mut reader, &mut raw).await? == 0 {
+        let lookahead =
+            crate::redact::max_secret_len().clamp(MIN_REDACT_LOOKAHEAD, MAX_REDACT_LOOKAHEAD);
+        let total =
+            read_bounded_line(&mut reader, &mut raw, keep_limit + lookahead, &mut pem).await?;
+        if total == 0 {
             break;
         }
-        let line = String::from_utf8_lossy(&raw);
-        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
-            pem = true;
-        }
-        let text = if pem {
+        let text: std::borrow::Cow<'_, str> = if pem.line_touched_pem {
             "[REDACTED]\n".into()
+        } else if total > MAX_LOG_LINE_BYTES {
+            let mut prefix_end = keep_limit.min(raw.len());
+            while prefix_end > 0 && prefix_end < raw.len() && (raw[prefix_end] & 0xC0) == 0x80 {
+                prefix_end -= 1;
+            }
+            let prefix = String::from_utf8_lossy(&raw[..prefix_end]);
+            let tail = String::from_utf8_lossy(&raw[prefix_end..]);
+            let mut combined = String::with_capacity(prefix.len() + tail.len());
+            combined.push_str(&prefix);
+            combined.push_str(&tail);
+            let mut redacted = crate::redact::text_prefix(&combined, prefix.len());
+            redacted.push_str(std::str::from_utf8(LINE_TRUNCATED_MARKER).unwrap());
+            redacted.into()
         } else {
-            crate::redact::text(&line)
+            let line = String::from_utf8_lossy(&raw);
+            crate::redact::text(&line).into_owned().into()
         };
-        log.lock().await.write_bytes(text.as_bytes()).await?;
-        if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
-            pem = false;
-        }
+        let mut state = log.lock().await;
+        state.record_error_line(&text);
+        state.write_bytes(text.as_bytes()).await?;
     }
     Ok(())
 }
@@ -608,10 +695,10 @@ async fn execute_external(
     // Keep external/private review state outside the git checkout so untrusted
     // PR trees cannot spoof .revera/state.json and git clean never wipes prior
     // private review history across follow-up runs.
-    let checkout_state = ws.join(".revera/state.json");
-    if std::fs::symlink_metadata(&checkout_state).is_ok() {
-        let _ = std::fs::remove_file(&checkout_state);
-    }
+    clear_checkout_state(&ws)?;
+    let _state_cleanup = CheckoutStateGuard(ws.clone());
+    let checkout_dir = ws.join(".revera");
+    let checkout_state = checkout_dir.join("state.json");
     let trusted_state_dir = server.settings.data_dir.join(&relative);
     let trusted_state_name = format!("pull-{number}-state.json");
     let trusted_state = trusted_state_dir.join(&trusted_state_name);
@@ -661,7 +748,8 @@ async fn execute_external(
     }
     review_playbook(server, &mut command)?;
     let exit = logged(&mut command, log).await?;
-    if std::fs::symlink_metadata(&checkout_state).is_ok_and(|meta| meta.file_type().is_file())
+    if std::fs::symlink_metadata(&checkout_dir).is_ok_and(|meta| meta.file_type().is_dir())
+        && std::fs::symlink_metadata(&checkout_state).is_ok_and(|meta| meta.file_type().is_file())
         && let Ok(bytes) = std::fs::read(&checkout_state)
     {
         let redacted = crate::redact::text(&String::from_utf8_lossy(&bytes)).into_owned();
@@ -675,9 +763,37 @@ async fn execute_external(
                 crate::redact::diagnostic(&format!("{error:#}"))
             );
         }
-        let _ = std::fs::remove_file(&checkout_state);
     }
     Ok(exit)
+}
+
+/// Remove `.revera/state.json` inside a PR checkout without following symlinks
+/// in `.revera` (unlinking a symlinked `.revera` itself rather than its target).
+fn clear_checkout_state(ws: &Path) -> Result<()> {
+    let checkout_dir = ws.join(".revera");
+    match std::fs::symlink_metadata(&checkout_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.file_type().is_file() => {
+            std::fs::remove_file(&checkout_dir)?;
+            return Ok(());
+        }
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let checkout_state = checkout_dir.join("state.json");
+    if std::fs::symlink_metadata(&checkout_state).is_ok() {
+        let _ = std::fs::remove_file(&checkout_state);
+    }
+    Ok(())
+}
+
+struct CheckoutStateGuard(PathBuf);
+
+impl Drop for CheckoutStateGuard {
+    fn drop(&mut self) {
+        let _ = clear_checkout_state(&self.0);
+    }
 }
 
 /// Both review launch paths use operator files; index commands never do.
@@ -739,7 +855,7 @@ async fn execute(
                 &execution.token,
                 Some(json!({
                     "name": "Revera", "head_sha": head,
-                    "status": "in_progress", "external_id": number.to_string()
+                    "status": "in_progress", "external_id": format!("{number}:{}", job.id)
                 })),
             )
             .await?;
@@ -1018,7 +1134,10 @@ async fn bounded_execute(
                 _ => unreachable!(),
             };
             let msg = format!("error: {}\n", crate::redact::diagnostic(&message));
-            log.lock().await.write_bytes(msg.as_bytes()).await?;
+            let mut state = log.lock().await;
+            state.record_error_line(&msg);
+            state.write_bytes(msg.as_bytes()).await?;
+            state.flush().await?;
             Ok(1)
         }
     }
@@ -1167,24 +1286,33 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
         .context("app not configured")?;
     let (dir, log, mut execution) = prepare_job(server, job)?;
     server.transition(job, "running", None).await?;
-    let work = bounded_execute(server, job, &app, &mut execution, log);
+    let work = bounded_execute(server, job, &app, &mut execution, log.clone());
     let (exit, cancelled) = tokio::select! {
         biased;
         _ = cancellation(cancel.clone()) => (1, true),
         result = work => (result?, false),
     };
     let mut cancelled = cancelled || *cancel.borrow();
-    // Read report and log failure reason once off the async runtime before locking queue.
+    // Flush async log writes and capture any tracked error line before reading
+    // report/log.txt off the async runtime.
+    let tracked_error = {
+        let mut state = log.lock().await;
+        let _ = state.flush().await;
+        state.last_error.clone()
+    };
     let report_path = execution.report.clone();
     let (report, log_reason) = tokio::task::spawn_blocking(move || {
         let report = std::fs::read(&report_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-        let log_reason = if exit != 0 && exit != 2 {
-            Some(failure_reason(&report_path.with_file_name("log.txt"), exit))
-        } else {
-            None
-        };
+        let log_reason =
+            if exit != 0 && exit != 2 {
+                Some(tracked_error.unwrap_or_else(|| {
+                    failure_reason(&report_path.with_file_name("log.txt"), exit)
+                }))
+            } else {
+                None
+            };
         (report, log_reason)
     })
     .await

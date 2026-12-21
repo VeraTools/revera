@@ -691,9 +691,15 @@ impl Dashboard {
         let mut preferences = self.preferences.clone();
         preferences.admins.push(login.into());
         // Write settings.json before bootstrap-admin so a disk failure cannot
-        // mark bootstrap consumed while leaving the admin list empty.
+        // mark bootstrap consumed while leaving the admin list empty. Roll back
+        // settings.json if the marker write fails so memory and disk stay in sync.
         write_preferences(data, &preferences)?;
-        crate::fsutil::write_secret_atomic(data, "bootstrap-admin", login.as_bytes())?;
+        if let Err(error) =
+            crate::fsutil::write_secret_atomic(data, "bootstrap-admin", login.as_bytes())
+        {
+            let _ = write_preferences(data, &self.preferences);
+            return Err(error);
+        }
         self.bootstrap_used = true;
         self.preferences = preferences;
         Ok(())
@@ -766,7 +772,12 @@ pub fn persist_job(data: &Path, summary: &JobSummary) -> Result<()> {
 fn check_gone(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<super::app::ApiStatus>()
-        .is_some_and(|status| status.denied() || status.0 == reqwest::StatusCode::GONE)
+        .is_some_and(|status| {
+            matches!(
+                status.0,
+                reqwest::StatusCode::NOT_FOUND | reqwest::StatusCode::GONE
+            )
+        })
 }
 
 impl Server {
@@ -932,15 +943,11 @@ impl Server {
                 Err(error) => return Err(error),
             };
             let list_path = format!(
-                "/repos/{}/commits/{}/check-runs?check_name=Revera",
+                "/repos/{}/commits/{}/check-runs?check_name=Revera&filter=all",
                 creating.repo.full_name, creating.head_sha
             );
-            let runs = match self
-                .api
-                .request(reqwest::Method::GET, &list_path, &token, None)
-                .await
-            {
-                Ok(value) => value["check_runs"].as_array().cloned().unwrap_or_default(),
+            let runs = match self.api.list(&list_path, &token, Some("check_runs")).await {
+                Ok(runs) => runs,
                 Err(error) if check_gone(&error) => {
                     if !self.queue.lock().await.active_id(&job.id) {
                         self.clear_check_creating(&job.id).await?;
@@ -949,12 +956,12 @@ impl Server {
                 }
                 Err(error) => return Err(error),
             };
-            let pr_ext = creating.pr.to_string();
+            let job_ext = format!("{}:{}", creating.pr, job.id);
             for run in runs {
                 let matches_app = run["app"]["id"].as_u64() == Some(app.id);
                 let matches_ext = run["external_id"]
                     .as_str()
-                    .is_some_and(|ext| ext == pr_ext || ext == job.id);
+                    .is_some_and(|ext| ext == job_ext || ext == job.id);
                 let incomplete = run["status"].as_str() != Some("completed");
                 if matches_app
                     && matches_ext
@@ -1091,9 +1098,12 @@ impl Server {
             let dashboard = self.dashboard.lock().await;
             let mut jobs: Vec<_> = dashboard.jobs.values().cloned().collect();
             jobs.sort_by(|a, b| b.queued_at.cmp(&a.queued_at).then(b.id.cmp(&a.id)));
-            // Keep active consecutive index-failure streaks so backoff survives pruning.
+            // Keep up to 9 consecutive index failures per repository so backoff
+            // survives pruning (delay reaches its 24 h cap at 9 failures).
+            const INDEX_BACKOFF_PROTECT_LIMIT: usize = 9;
             let mut backoff_protected = BTreeSet::new();
             let mut complete_repos = BTreeSet::new();
+            let mut protected_counts = BTreeMap::<String, usize>::new();
             for job in jobs.iter().filter(|j| j.kind == "index") {
                 if complete_repos.contains(&job.repo) {
                     continue;
@@ -1103,7 +1113,11 @@ impl Server {
                         complete_repos.insert(job.repo.clone());
                     }
                     "failed" | "partial" => {
-                        backoff_protected.insert(job.id.clone());
+                        let count = protected_counts.entry(job.repo.clone()).or_insert(0);
+                        if *count < INDEX_BACKOFF_PROTECT_LIMIT {
+                            *count += 1;
+                            backoff_protected.insert(job.id.clone());
+                        }
                     }
                     _ => {}
                 }
@@ -1125,22 +1139,31 @@ impl Server {
         if victims.is_empty() {
             return Ok(());
         }
-        let removed: Vec<String> = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let (removed, first_error) = tokio::task::spawn_blocking(move || {
             let mut removed = Vec::with_capacity(victims.len());
+            let mut first_error: Option<anyhow::Error> = None;
             for (id, dir) in victims {
                 if let Err(error) = std::fs::remove_dir_all(&dir)
                     && error.kind() != std::io::ErrorKind::NotFound
                 {
-                    return Err(error).context("remove old job");
+                    if first_error.is_none() {
+                        first_error = Some(anyhow::Error::from(error).context("remove old job"));
+                    }
+                    continue;
                 }
                 removed.push(id);
             }
-            Ok(removed)
+            (removed, first_error)
         })
-        .await??;
-        let mut dashboard = self.dashboard.lock().await;
-        for id in removed {
-            dashboard.jobs.remove(&id);
+        .await?;
+        if !removed.is_empty() {
+            let mut dashboard = self.dashboard.lock().await;
+            for id in removed {
+                dashboard.jobs.remove(&id);
+            }
+        }
+        if let Some(error) = first_error {
+            return Err(error);
         }
         Ok(())
     }

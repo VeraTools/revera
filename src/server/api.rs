@@ -18,6 +18,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     convert::Infallible,
     sync::Arc,
@@ -120,17 +121,12 @@ pub(super) struct StageKey {
     health_generation: u64,
     health_ok_mask: u8,
     secrets_len: usize,
-    config_meta: Option<(u64, u128)>,
+    config_hash: Option<[u8; 32]>,
 }
 
-fn config_file_meta(path: &std::path::Path) -> Option<(u64, u128)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let modified = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_nanos());
-    Some((meta.len(), modified))
+fn config_file_hash(path: &std::path::Path) -> Option<[u8; 32]> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(Sha256::digest(&bytes).into())
 }
 
 async fn stage(server: &Server) -> &'static str {
@@ -166,7 +162,7 @@ async fn stage(server: &Server) -> &'static str {
             health_generation: dashboard.health_generation,
             health_ok_mask: mask,
             secrets_len: dashboard.secrets.len(),
-            config_meta: config_file_meta(&server.config),
+            config_hash: config_file_hash(&server.config),
         }
     };
     if let Some((cached_key, cached_stage)) = server.stage_cache.lock().await.as_ref()
@@ -971,23 +967,32 @@ async fn log(
     let path = dashboard::job_dir(&server.settings.data_dir, &id)?.join("log.txt");
     crate::fsutil::check_regular_target(&path)?;
     let text = tokio::task::spawn_blocking(move || -> Result<String> {
-        use std::io::Read;
-        let file = match std::fs::File::open(&path) {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut file = match std::fs::File::open(&path) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(String::new()),
             Err(error) => return Err(error.into()),
         };
+        let len = file.metadata()?.len();
+        let truncated = len > MAX_LOG_BYTES as u64;
+        if truncated {
+            file.seek(SeekFrom::Start(len - MAX_LOG_BYTES as u64))?;
+        }
         let mut buf = Vec::new();
-        file.take((MAX_LOG_BYTES + 1) as u64)
-            .read_to_end(&mut buf)?;
-        let truncated = buf.len() > MAX_LOG_BYTES;
+        file.take(MAX_LOG_BYTES as u64).read_to_end(&mut buf)?;
+        let mut start = 0;
         if truncated {
-            buf.truncate(MAX_LOG_BYTES);
+            // Skip any leading UTF-8 continuation bytes from seeking mid-character.
+            while start < buf.len() && start < 3 && (buf[start] & 0xC0) == 0x80 {
+                start += 1;
+            }
         }
-        let mut text = String::from_utf8_lossy(&buf).into_owned();
-        if truncated {
-            text.push_str("\n[log truncated after 4 MiB]\n");
-        }
+        let tail = String::from_utf8_lossy(&buf[start..]);
+        let text = if truncated {
+            format!("[log truncated; showing last 4 MiB]\n{tail}")
+        } else {
+            tail.into_owned()
+        };
         Ok(text)
     })
     .await
@@ -1973,13 +1978,7 @@ async fn events(
             };
             match received {
                 Ok((name, mut value)) => {
-                    let min_epoch = server
-                        .session_epochs
-                        .lock()
-                        .unwrap()
-                        .get(&session.user.login.to_ascii_lowercase())
-                        .copied()
-                        .unwrap_or(0);
+                    let min_epoch = auth::min_session_epoch(&server, &session.user.login);
                     let dashboard = server.dashboard.lock().await;
                     if session.exp <= crate::timeutil::now_unix()
                         || session.epoch < min_epoch
