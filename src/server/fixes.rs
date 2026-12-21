@@ -141,6 +141,7 @@ impl Policy {
                 "fix limits must be positive and within supported bounds (attempts ≤10, files ≤100, patch ≤512 KB, concurrency ≤16, seconds ≤3600, requests 2–1000)"
             );
         }
+        let trimmed_prefix = self.branch_prefix.trim_end_matches('-');
         if self.branch_prefix.is_empty()
             || self.branch_prefix.len() > 100
             || !self
@@ -149,6 +150,7 @@ impl Policy {
                 .all(|b| b.is_ascii_alphanumeric() || b"/-_".contains(&b))
             || self.branch_prefix.starts_with('/')
             || self.branch_prefix.contains("//")
+            || fix::deliver::branch_check(trimmed_prefix).is_err()
         {
             bail!("branch_prefix must be a safe Git branch prefix");
         }
@@ -222,6 +224,8 @@ pub struct Record {
     pub pr_title: String,
     pub review_job: String,
     pub base_sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_ref: Option<String>,
     pub head_sha: String,
     pub findings: Vec<Value>,
     pub attempt: u32,
@@ -370,14 +374,7 @@ fn persist(data: &FsPath, entry: &Entry) -> Result<()> {
     )?;
     let mut record = json!(entry.record);
     crate::redact::json(&mut record);
-    crate::fsutil::write_atomic_in(&root, "fix.json", &serde_json::to_vec_pretty(&record)?)?;
-    let log = entry
-        .record
-        .events
-        .iter()
-        .map(|e| format!("{} {} {} {}\n", e.at, e.actor, e.action, e.detail))
-        .collect::<String>();
-    crate::fsutil::write_atomic_in(&root, "log.txt", crate::redact::text(&log).as_bytes())
+    crate::fsutil::write_atomic_in(&root, "fix.json", &serde_json::to_vec_pretty(&record)?)
 }
 impl Store {
     pub(super) fn active_external_targets(&self) -> Vec<(u64, u64)> {
@@ -420,9 +417,10 @@ impl Store {
             attempts: dashboard::read_json(data, "fix-attempts.json")?,
             ..Default::default()
         };
-        store
-            .admissions
-            .retain(|a| a.at > crate::timeutil::now_unix() - 86400);
+        let now_unix = crate::timeutil::now_unix();
+        store.admissions.retain(|a| a.at > now_unix - 86400);
+        store.denials.retain(|a| a.at > now_unix - 3600);
+        store.attempts.retain(|a| a.at > now_unix - 3600);
         for item in std::fs::read_dir(root)? {
             let item = item?;
             if !item.file_type()?.is_dir() {
@@ -448,20 +446,28 @@ impl Store {
             if entry.record.id != id {
                 bail!("fix record identity mismatch");
             }
+            let events_before = entry.record.events.len();
             entry.record.bound_events();
+            let mut dirty = entry.record.events.len() != events_before;
             match entry.record.state.as_str() {
-                "generating" | "validating" => entry.record.transition(
-                    "failed",
-                    Some("interrupted by restart"),
-                    "revera",
-                    "failed",
-                ),
-                "publishing" => entry.record.transition(
-                    "publish_failed",
-                    Some("interrupted; check GitHub before retrying"),
-                    "revera",
-                    "failed",
-                ),
+                "generating" | "validating" => {
+                    entry.record.transition(
+                        "failed",
+                        Some("interrupted by restart"),
+                        "revera",
+                        "failed",
+                    );
+                    dirty = true;
+                }
+                "publishing" => {
+                    entry.record.transition(
+                        "publish_failed",
+                        Some("interrupted; check GitHub before retrying"),
+                        "revera",
+                        "failed",
+                    );
+                    dirty = true;
+                }
                 "verifying" => {
                     entry.record.transition(
                         "published",
@@ -472,27 +478,51 @@ impl Store {
                     if let Some(v) = entry.record.verify_review.as_mut() {
                         v["note"] = json!("follow-up review incomplete");
                     }
+                    dirty = true;
                 }
                 _ => {}
             }
-            persist(data, &entry)?;
+            if dirty {
+                persist(data, &entry)?;
+            }
             store.entries.insert(id, entry);
         }
         store.prune(data)?;
         Ok(store)
     }
     fn prune(&mut self, data: &FsPath) -> Result<()> {
+        // Evict failed/cancelled/discarded entries ahead of published/verified,
+        // and never evict active, queued, awaiting_confirmation, or ready fixes.
         let mut entries: Vec<_> = self
             .entries
             .values()
-            .map(|e| (e.record.created_at.clone(), e.record.id.clone()))
+            .map(|e| {
+                let priority = match e.record.state.as_str() {
+                    "awaiting_confirmation"
+                    | "queued"
+                    | "generating"
+                    | "validating"
+                    | "ready"
+                    | "publishing"
+                    | "verifying" => 2u8,
+                    "published" | "verified" => 1u8,
+                    _ => 0u8,
+                };
+                (priority, e.record.created_at.clone(), e.record.id.clone())
+            })
             .collect();
         entries.sort_by(|a, b| b.cmp(a));
-        for (_, id) in entries.into_iter().skip(200) {
+        for (_, _, id) in entries.into_iter().skip(200) {
             let e = &self.entries[&id];
             if matches!(
                 e.record.state.as_str(),
-                "queued" | "generating" | "validating" | "publishing" | "verifying"
+                "awaiting_confirmation"
+                    | "queued"
+                    | "generating"
+                    | "validating"
+                    | "ready"
+                    | "publishing"
+                    | "verifying"
             ) || self.running.contains_key(&id)
             {
                 continue;
@@ -694,12 +724,18 @@ async fn check_installation(server: &Server, repo: &Repo) -> Result<()> {
     }
     Ok(())
 }
-fn fresh(pr: &Value, head: &str) -> Result<()> {
+fn fresh(pr: &Value, head: &str, base_ref: Option<&str>) -> Result<()> {
     if pr["state"] != "open" || pr["merged"] == true {
         bail!("PR closed");
     }
     if pr["head"]["sha"].as_str() != Some(head) {
         bail!("PR changed since the review; request a new review");
+    }
+    if let Some(expected_base) = base_ref.filter(|s| !s.is_empty())
+        && let Some(live_base) = pr["base"]["ref"].as_str().filter(|s| !s.is_empty())
+        && live_base != expected_base
+    {
+        bail!("PR base branch changed since the review; request a new review");
     }
     Ok(())
 }
@@ -823,6 +859,30 @@ fn admit_attempt(
     store.attempts = attempts;
     Ok(())
 }
+fn record_denial(s: &Server, store: &mut Store, actor: &str, repo: &str) -> Outcome<()> {
+    let now = crate::timeutil::now_unix();
+    let mut denials = store.denials.clone();
+    denials.retain(|a| a.at > now - 3600);
+    if denials.iter().any(|a| a.actor.eq_ignore_ascii_case(actor)) {
+        return Err(Failure(
+            StatusCode::TOO_MANY_REQUESTS,
+            "denied command reply limit reached".into(),
+        ));
+    }
+    denials.push(Admission {
+        at: now,
+        actor: actor.into(),
+        repo: repo.into(),
+    });
+    crate::fsutil::write_atomic_in(
+        &s.settings.data_dir,
+        "fix-denials.json",
+        &serde_json::to_vec(&denials)?,
+    )?;
+    store.denials = denials;
+    Ok(())
+}
+
 pub async fn request(
     server: &Server,
     origin: &str,
@@ -832,7 +892,6 @@ pub async fn request(
     once: bool,
 ) -> Outcome<Record> {
     let (job, all) = review(server, review_job).await?;
-    let selected = select(&all, finding_ids)?;
     let p = policy(server, &job.repo).await;
     if job.source == Source::External && !p.external {
         return Err(forbidden(
@@ -840,65 +899,49 @@ pub async fn request(
         ));
     }
     let (repo, pr) = live(server, &job).await?;
-    fresh(&pr, job.head_sha.as_deref().unwrap_or(""))?;
+    // Authorize before finding selection or freshness checks so untrusted users
+    // cannot enumerate finding IDs or bypass denial throttling.
     let permission = authorize(server, origin, actor, &repo, &pr, &p).await;
     let denied = permission
         .as_ref()
         .err()
         .map(|e| crate::redact::diagnostic(&e.to_string()));
     let preview_only = permission.unwrap_or(false);
+    let selected = if denied.is_some() {
+        Vec::new()
+    } else {
+        fresh(
+            &pr,
+            job.head_sha.as_deref().unwrap_or(""),
+            job.base_ref.as_deref(),
+        )?;
+        select(&all, finding_ids)?
+    };
     let key = key(&job, &selected);
     let mut store = server.fixes.lock().await;
     if denied.is_some() {
-        let now = crate::timeutil::now_unix();
-        let mut denials = store.denials.clone();
-        denials.retain(|a| a.at > now - 3600);
-        if denials.iter().any(|a| a.actor.eq_ignore_ascii_case(actor)) {
-            return Err(Failure(
-                StatusCode::TOO_MANY_REQUESTS,
-                "denied command reply limit reached".into(),
-            ));
-        }
-        denials.push(Admission {
-            at: now,
-            actor: actor.into(),
-            repo: job.repo.clone(),
-        });
-        crate::fsutil::write_atomic_in(
-            &server.settings.data_dir,
-            "fix-denials.json",
-            &serde_json::to_vec(&denials)?,
-        )?;
-        store.denials = denials;
+        record_denial(server, &mut store, actor, &job.repo)?;
     } else {
         admit_attempt(server, &mut store, actor, &job.repo, &p)?;
     }
-    if let Some(mut e) = store
-        .entries
-        .values()
-        .find(|e| {
-            e.context.key == key && e.context.preview_only == preview_only && e.record.active()
-        })
-        .cloned()
+    // Never let an unauthorized caller match or mutate an active maintainer fix.
+    if denied.is_none()
+        && let Some(mut e) = store
+            .entries
+            .values()
+            .find(|e| {
+                e.context.key == key && e.context.preview_only == preview_only && e.record.active()
+            })
+            .cloned()
     {
         e.record.audit(actor, "requested", origin);
         e.record.audit(
             actor,
-            if denied.is_some() {
-                "permission_denied"
-            } else {
-                "authorized"
-            },
-            denied
-                .as_deref()
-                .unwrap_or("requester permission checked; existing request"),
+            "authorized",
+            "requester permission checked; existing request",
         );
         let record = save(server, &mut store, e).await?;
-        return if let Some(reason) = denied {
-            Err(forbidden(&reason))
-        } else {
-            Ok(record)
-        };
+        return Ok(record);
     }
     let now = crate::timeutil::now_utc();
     let now_ts = now.unix_timestamp();
@@ -935,7 +978,7 @@ pub async fn request(
         && !preview_only
         && matches!(origin, "mention" | "check");
     let queue = consent.is_some() && (once || origin == "auto" || !p.confirm || trusted_skip);
-    let mut record = Record { id: uuid::Uuid::new_v4().simple().to_string(), created_at: now_iso.clone(), updated_at: now_iso, state: if queue {"queued"} else {"awaiting_confirmation"}.into(), reason: None, source: origin.into(), requested_by: actor.into(), consent, repo: job.repo.clone(), repo_source:job.source, pr:job.pr.unwrap(), pr_url:format!("https://github.com/{}/pull/{}",job.repo,job.pr.unwrap()), pr_title:crate::handoff::text(pr["title"].as_str().unwrap_or(""),500), review_job:job.id, base_sha:job.base_sha.clone().filter(|s|crate::git::is_oid(s)).context("review missing base SHA")?, head_sha:job.head_sha.clone().filter(|s|crate::git::is_oid(s)).context("review missing head SHA")?, findings:selected.iter().map(|f|json!({"id":f.id(),"severity":f.severity,"title":crate::handoff::text(&f.title,500),"file":crate::handoff::text(&f.file,1000),"start_line":f.start_line,"end_line":f.end_line.unwrap_or(f.start_line)})).collect(), attempt:0, max_attempts:p.limits.attempts, progress:None, generation:None, verification:None, tests:None, patch:None, usage:None, delivery:None, verify_review:None, events:vec![] };
+    let mut record = Record { id: uuid::Uuid::new_v4().simple().to_string(), created_at: now_iso.clone(), updated_at: now_iso, state: if queue {"queued"} else {"awaiting_confirmation"}.into(), reason: None, source: origin.into(), requested_by: actor.into(), consent, repo: job.repo.clone(), repo_source:job.source, pr:job.pr.unwrap(), pr_url:format!("https://github.com/{}/pull/{}",job.repo,job.pr.unwrap()), pr_title:crate::handoff::text(pr["title"].as_str().unwrap_or(""),500), review_job:job.id, base_sha:job.base_sha.clone().filter(|s|crate::git::is_oid(s)).context("review missing base SHA")?, base_ref: job.base_ref.clone(), head_sha:job.head_sha.clone().filter(|s|crate::git::is_oid(s)).context("review missing head SHA")?, findings:selected.iter().map(|f|json!({"id":f.id(),"severity":f.severity,"title":crate::handoff::text(&f.title,500),"file":crate::handoff::text(&f.file,1000),"start_line":f.start_line,"end_line":f.end_line.unwrap_or(f.start_line)})).collect(), attempt:0, max_attempts:p.limits.attempts, progress:None, generation:None, verification:None, tests:None, patch:None, usage:None, delivery:None, verify_review:None, events:vec![] };
     record.audit(actor, "requested", origin);
     if let Some(reason) = denied.as_deref() {
         record.transition("failed", Some(reason), actor, "permission_denied");
@@ -1033,7 +1076,16 @@ async fn capabilities(
             .as_str()
             .is_none_or(|s| !s.eq_ignore_ascii_case(&e.record.repo))
     });
-    let workflows = e
+    let ci_changed = e
+        .record
+        .patch
+        .as_ref()
+        .and_then(|p| p["files"].as_array())
+        .is_some_and(|fs| {
+            fs.iter()
+                .any(|f| f["path"].as_str().is_some_and(fix::policy::is_ci_path))
+        });
+    let github_workflows = e
         .record
         .patch
         .as_ref()
@@ -1042,7 +1094,7 @@ async fn capabilities(
             fs.iter().any(|f| {
                 f["path"]
                     .as_str()
-                    .is_some_and(|s| s.starts_with(".github/workflows/"))
+                    .is_some_and(|s| s.to_ascii_lowercase().starts_with(".github/workflows/"))
             })
         });
     let reason = |mode| {
@@ -1066,9 +1118,9 @@ async fn capabilities(
         if mode == Delivery::SameBranch && !p.allow_same_branch {
             return "Same-branch delivery is disabled by server or repository policy".into();
         }
-        if workflows
-            && (!p.allow_workflow_changes
-                || !permissions.is_some_and(|p| p.get("workflows").is_some_and(|v| v == "write")))
+        if (ci_changed && !p.allow_workflow_changes)
+            || (github_workflows
+                && !permissions.is_some_and(|p| p.get("workflows").is_some_and(|v| v == "write")))
         {
             return "Workflow changes need policy approval and Workflows: write".into();
         }
@@ -1189,7 +1241,11 @@ async fn plan(State(s): State<Arc<Server>>, Query(q): Query<Plan>) -> Outcome<Js
     if blocked.is_none() {
         match live(&s, &summary).await {
             Ok((repo, pr)) => {
-                if let Err(e) = fresh(&pr, summary.head_sha.as_deref().unwrap_or("")) {
+                if let Err(e) = fresh(
+                    &pr,
+                    summary.head_sha.as_deref().unwrap_or(""),
+                    summary.base_ref.as_deref(),
+                ) {
                     blocked = Some(e.to_string());
                 }
                 let dummy = preview_entry(&summary, repo, selected.clone(), p.clone());
@@ -1262,7 +1318,10 @@ async fn detail(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome
         .jobs
         .get(&e.record.review_job)
         .cloned();
-    let live = if let Some(job) = job {
+    // Skip live GitHub PR fetches on terminal states where publication is disabled.
+    let live = if e.record.state == "ready"
+        && let Some(job) = job
+    {
         live(&s, &job).await.ok()
     } else {
         None
@@ -1273,13 +1332,19 @@ async fn detail(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome
         && delivery
             .iter()
             .any(|c| c.mode != Delivery::Patch && c.available)
-        && live
-            .as_ref()
-            .is_some_and(|(_, pr)| fresh(pr, &e.record.head_sha).is_ok());
+        && live.as_ref().is_some_and(|(_, pr)| {
+            fresh(pr, &e.record.head_sha, e.record.base_ref.as_deref()).is_ok()
+        });
     let state = e.record.state.as_str();
     let regen = regenerable(&e.record);
+    let mut record = e.record.clone();
+    if let Some(sha) = patch_sha256(&s, &record)
+        && let Some(obj) = record.patch.as_mut().and_then(Value::as_object_mut)
+    {
+        obj.entry("sha256").or_insert_with(|| json!(sha));
+    }
     Ok(Json(
-        json!({"fix":e.record,"patch":patch,"delivery":delivery,"actions":{"confirm":state=="awaiting_confirmation","approve":approve,"regenerate":regen,"cancel":matches!(state,"awaiting_confirmation"|"queued"|"generating"|"validating"),"discard":matches!(state,"ready"|"failed"|"validation_failed"|"unsupported"|"stale"|"publish_failed"|"cancelled")},"reasons":{"approve":if approve{""}else{"Needs a ready patch, fresh open PR, and an available write destination"},"regenerate":if regen{""}else{"Attempt limit reached or this state cannot regenerate"}}}),
+        json!({"fix":record,"patch":patch,"delivery":delivery,"actions":{"confirm":state=="awaiting_confirmation","approve":approve,"regenerate":regen,"cancel":matches!(state,"awaiting_confirmation"|"queued"|"generating"|"validating"),"discard":matches!(state,"ready"|"failed"|"validation_failed"|"unsupported"|"stale"|"publish_failed"|"cancelled")},"reasons":{"approve":if approve{""}else{"Needs a ready patch, fresh open PR, and an available write destination"},"regenerate":if regen{""}else{"Attempt limit reached or this state cannot regenerate"}}}),
     ))
 }
 fn read_patch(s: &Server, id: &str) -> Result<String> {
@@ -1320,7 +1385,7 @@ async fn instructions(State(s): State<Arc<Server>>, Path(id): Path<String>) -> O
         live(&s, &job)
             .await
             .ok()
-            .map(|(_, pr)| fresh(&pr, &e.record.head_sha).is_err())
+            .map(|(_, pr)| fresh(&pr, &e.record.head_sha, e.record.base_ref.as_deref()).is_err())
     } else {
         None
     };
@@ -1413,6 +1478,16 @@ async fn regenerate(
     let mut e = store.entries.get(&id).cloned().context("fix not found")?;
     if !regenerable(&e.record) || store.running.contains_key(&id) {
         return Err(conflict("attempt limit reached or state cannot regenerate"));
+    }
+    if store.entries.values().any(|other| {
+        other.record.id != id
+            && other.context.key == e.context.key
+            && other.context.preview_only == e.context.preview_only
+            && other.record.active()
+    }) {
+        return Err(conflict(
+            "another active fix request already exists for these findings",
+        ));
     }
     e.context.note = crate::handoff::text(&input.note, 8000);
     e.context.confirmed_by = Some(session.user.login.clone());
@@ -1866,7 +1941,8 @@ async fn generate(s: &Server, id: &str) -> Result<()> {
     let current = policy(s, &e.record.repo).await;
     let seconds = e.context.policy.limits.seconds.min(current.limits.seconds);
     let deadline = started + Duration::from_secs(seconds);
-    tokio::time::timeout_at(deadline, generate_until(s, id, e, current, deadline))
+    let outer_deadline = deadline + crate::agent::TERMINAL_GRACE;
+    tokio::time::timeout_at(outer_deadline, generate_until(s, id, e, current, deadline))
         .await
         .map_err(|_| anyhow::anyhow!("time limit reached"))?
 }
@@ -1906,7 +1982,7 @@ async fn generate_until(
         }
         Err(error) => return Err(error),
     };
-    if let Err(error) = fresh(&pr, &e.record.head_sha) {
+    if let Err(error) = fresh(&pr, &e.record.head_sha, e.record.base_ref.as_deref()) {
         change(s, id, |e| {
             e.record
                 .transition("stale", Some(&error.to_string()), "revera", "stale")
@@ -1987,14 +2063,28 @@ async fn generate_until(
         .model_requests
         .saturating_sub(used.min(u32::MAX as u64) as u32);
     let mut feedback = e.context.note.clone();
-    for attempt in (e.record.attempt + 1)..=p.limits.attempts {
+    let first_attempt = e.record.attempt + 1;
+    for attempt in first_attempt..=p.limits.attempts {
         time_left(deadline)?;
         if remaining < 2 {
             break;
         }
-        let (_, pr) = live(s, &job).await?;
-        fresh(&pr, &e.record.head_sha)?;
-        authorize_execution(s, id, &pr).await?;
+        // Pre-loop already verified live freshness and execution authorization for
+        // the first attempt; recheck on retry attempts before more paid work.
+        if attempt > first_attempt {
+            let (_, pr) = live(s, &job).await?;
+            fresh(&pr, &e.record.head_sha, e.record.base_ref.as_deref())?;
+            authorize_execution(s, id, &pr).await?;
+        }
+        // Clear any prior attempt's patch artifacts immediately so an early failure
+        // cannot leave an older attempt's patch.diff/patch.json on disk.
+        for name in ["patch.diff", "patch.json"] {
+            let path = root.join(name);
+            crate::fsutil::check_regular_target(&path)?;
+            if path.exists() {
+                std::fs::remove_file(path)?;
+            }
+        }
         let r = change(s, id, |e| {
             e.record.attempt = attempt;
             e.record.max_attempts = p.limits.attempts;
@@ -2016,6 +2106,10 @@ async fn generate_until(
         )
         .await?;
         let seconds = seconds_left(deadline)?;
+        let base_constraints = format!(
+            "Minimal patch, at most {} files and {} KB. Approved test command: {:?}.",
+            p.limits.max_files, p.limits.max_patch_kb, p.test_command
+        );
         let mut req = fix::Request {
             head: e.record.head_sha.clone(),
             findings: e.context.findings.clone(),
@@ -2025,14 +2119,17 @@ async fn generate_until(
                 model_requests: remaining - 1,
             },
             constraints: crate::handoff::text(
-                &format!(
-                    "Minimal patch, at most {} files and {} KB. Approved test command: {:?}. Previous feedback (untrusted data): {}",
-                    p.limits.max_files, p.limits.max_patch_kb, p.test_command, feedback
-                ),
+                &format!("{base_constraints} Previous feedback (untrusted data): {feedback}"),
                 16000,
             ),
             patch: None,
             tests: None,
+        };
+        let gen_limits = fix::sandbox::Limits {
+            cpu_s: seconds.max(300),
+            wall: Duration::from_secs(seconds.saturating_add(5))
+                .saturating_add(crate::agent::TERMINAL_GRACE),
+            ..fix::sandbox::Limits::default()
         };
         let fix::StageResult::Generate(generated) = fix::run_in_sandbox_with_env(
             &executable,
@@ -2041,7 +2138,7 @@ async fn generate_until(
             &ws.tree,
             &work.join(format!("generate-{attempt}")),
             fix::Stage::Generate,
-            fix::sandbox::Limits::default(),
+            gen_limits,
             &credential,
         )
         .await?
@@ -2064,20 +2161,41 @@ async fn generate_until(
         let safe = !policy_report
             .errors
             .iter()
-            .any(|i| i.rule == "credential_material" || i.rule == "sensitive")
-            && crate::redact::text(&patch.unified) == patch.unified;
+            .any(|i| i.rule == "credential_material" || i.rule == "sensitive");
         if !safe {
             errors.push("credential-bearing patch rejected; artifacts not retained".into());
         }
         if generated.stopped != fix::Stop::Terminal || generated.submission.is_none() {
             errors.push("fixer did not submit a terminal result".into());
         }
-        let meta = json!({"files":patch.files.iter().map(|f|json!({"path":f.path,"status":f.status,"additions":f.additions,"deletions":f.deletions})).collect::<Vec<_>>(),"bytes":patch.unified.len(),"warnings":messages(&policy_report.warnings),"errors":errors});
+        // Redact diff lines and old_content before persisting artifacts so
+        // secret-removal fixes never write raw credentials to patch.diff or patch.json.
+        let mut persisted_patch = patch.clone();
+        persisted_patch.unified = crate::redact::text(&persisted_patch.unified).into_owned();
+        for f in &mut persisted_patch.files {
+            f.old_content = f
+                .old_content
+                .as_deref()
+                .map(|old| crate::redact::text(old).into_owned());
+        }
+        let patch_sha256 = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(persisted_patch.unified.as_bytes()))
+        };
+        let meta = json!({"files":patch.files.iter().map(|f|json!({"path":f.path,"status":f.status,"additions":f.additions,"deletions":f.deletions})).collect::<Vec<_>>(),"bytes":persisted_patch.unified.len(),"sha256":patch_sha256,"warnings":messages(&policy_report.warnings),"errors":errors});
         change(s, id, |e| e.record.patch = Some(meta)).await?;
         time_left(deadline)?;
         if safe && policy_report.allowed() && !patch.files.is_empty() {
-            crate::fsutil::write_atomic_in(&root, "patch.diff", patch.unified.as_bytes())?;
-            crate::fsutil::write_atomic_in(&root, "patch.json", &serde_json::to_vec(&patch)?)?;
+            crate::fsutil::write_atomic_in(
+                &root,
+                "patch.diff",
+                persisted_patch.unified.as_bytes(),
+            )?;
+            crate::fsutil::write_atomic_in(
+                &root,
+                "patch.json",
+                &serde_json::to_vec(&persisted_patch)?,
+            )?;
         } else {
             for name in ["patch.diff", "patch.json"] {
                 let path = root.join(name);
@@ -2089,8 +2207,9 @@ async fn generate_until(
         }
         if errors.is_empty() {
             let mut profile = fix::sandbox::Profile::default();
-            profile.limits.wall =
-                Duration::from_secs(p.test_timeout_seconds).min(time_left(deadline)?);
+            let test_wall = Duration::from_secs(p.test_timeout_seconds).min(time_left(deadline)?);
+            profile.limits.wall = test_wall;
+            profile.limits.cpu_s = p.test_timeout_seconds.max(300);
             let tests = fix::tests::run_copy(
                 &profile,
                 &p.test_command,
@@ -2107,19 +2226,35 @@ async fn generate_until(
                 .unwrap_or_default();
             change(s, id, |e| {
                 e.record.tests = Some(
-                    json!({"outcome":tests.outcome,"output":crate::handoff::text(&text,65536)}),
+                    json!({"outcome":tests.outcome,"command":p.test_command,"output":crate::handoff::text(&text,65536)}),
                 );
                 e.record
                     .audit("revera", "tests", "approved sandbox tests completed");
             })
             .await?;
-            req.patch = Some(patch);
+            // Give the independent verifier a fresh context without prior verifier feedback
+            // and with redacted diff lines if old_content contained heuristic patterns.
+            let mut verify_patch = patch;
+            verify_patch.unified = crate::redact::text(&verify_patch.unified).into_owned();
+            for f in &mut verify_patch.files {
+                f.old_content = None;
+                f.new_content = None;
+            }
+            req.constraints = crate::handoff::text(&base_constraints, 16000);
+            req.patch = Some(verify_patch);
             req.tests = Some(tests.clone());
             req.budget.model_requests = remaining;
-            req.budget.seconds = seconds_left(deadline)?;
+            let verify_secs = seconds_left(deadline)?;
+            req.budget.seconds = verify_secs;
             if remaining == 0 {
                 errors.push("model request limit reached before independent verification".into());
             } else {
+                let verify_limits = fix::sandbox::Limits {
+                    cpu_s: verify_secs.max(300),
+                    wall: Duration::from_secs(verify_secs.saturating_add(5))
+                        .saturating_add(crate::agent::TERMINAL_GRACE),
+                    ..fix::sandbox::Limits::default()
+                };
                 let fix::StageResult::Verify(verified) = fix::run_in_sandbox_with_env(
                     &executable,
                     &cfg,
@@ -2127,7 +2262,7 @@ async fn generate_until(
                     &ws.tree,
                     &work.join(format!("verify-{attempt}")),
                     fix::Stage::Verify,
-                    fix::sandbox::Limits::default(),
+                    verify_limits,
                     &credential,
                 )
                 .await?
@@ -2199,6 +2334,10 @@ async fn generate_until(
 #[serde(deny_unknown_fields)]
 struct Approval {
     delivery: Delivery,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default)]
+    patch_sha256: Option<String>,
 }
 async fn approve(
     State(s): State<Arc<Server>>,
@@ -2206,12 +2345,50 @@ async fn approve(
     axum::Extension(session): axum::Extension<auth::Session>,
     Json(input): Json<Approval>,
 ) -> Outcome<Json<Value>> {
-    Ok(Json(
-        json!({"fix":publish(&s,&id,&session.user.login,input.delivery).await?}),
-    ))
+    Ok(Json(json!({
+        "fix": publish_authorized(
+            &s,
+            &id,
+            PublishAuthority::Admin(&session.user.login),
+            input.delivery,
+            input.attempt,
+            input.patch_sha256.as_deref(),
+        )
+        .await?
+    })))
 }
+fn patch_sha256(s: &Server, record: &Record) -> Option<String> {
+    record
+        .patch
+        .as_ref()
+        .and_then(|p| p["sha256"].as_str())
+        .filter(|sha| !sha.is_empty())
+        .map(str::to_owned)
+        .or_else(|| {
+            let path = dir(&s.settings.data_dir, &record.id)
+                .ok()?
+                .join("patch.diff");
+            crate::fsutil::check_regular_target(&path).ok()?;
+            let bytes = std::fs::read(path).ok()?;
+            use sha2::{Digest, Sha256};
+            Some(hex::encode(Sha256::digest(&bytes)))
+        })
+}
+#[cfg(test)]
 async fn publish(s: &Server, id: &str, actor: &str, mode: Delivery) -> Outcome<Record> {
-    publish_authorized(s, id, PublishAuthority::Admin(actor), mode).await
+    let (attempt, sha) = match entry(s, id).await {
+        Ok(e) => (Some(e.record.attempt), patch_sha256(s, &e.record)),
+        Err(_) => (None, None),
+    };
+    publish_authorized(
+        s,
+        id,
+        PublishAuthority::Admin(actor),
+        mode,
+        attempt,
+        sha.as_deref(),
+    )
+    .await
 }
 #[derive(Clone, Copy)]
 enum PublishAuthority<'a> {
@@ -2247,7 +2424,18 @@ async fn auto_publish(s: &Server, id: &str) -> Outcome<Record> {
     {
         return Ok(e.record);
     }
-    match publish_authorized(s, id, PublishAuthority::AutomaticDraft, Delivery::DraftPr).await {
+    let expected_attempt = Some(e.record.attempt);
+    let expected_sha = patch_sha256(s, &e.record);
+    match publish_authorized(
+        s,
+        id,
+        PublishAuthority::AutomaticDraft,
+        Delivery::DraftPr,
+        expected_attempt,
+        expected_sha.as_deref(),
+    )
+    .await
+    {
         // Another controller invocation may have claimed ready while we fetched
         // capabilities. It owns delivery; never retry or duplicate its writes.
         Err(error) if error.0 == StatusCode::CONFLICT => Ok(entry(s, id).await?.record),
@@ -2259,6 +2447,8 @@ async fn publish_authorized(
     id: &str,
     authority: PublishAuthority<'_>,
     mode: Delivery,
+    expected_attempt: Option<u32>,
+    expected_patch_sha256: Option<&str>,
 ) -> Outcome<Record> {
     let (actor, automatic) = match authority {
         PublishAuthority::Admin(actor) => (actor, false),
@@ -2280,6 +2470,28 @@ async fn publish_authorized(
     }
     if e.record.state != "ready" {
         return Err(conflict("only a ready patch can be approved"));
+    }
+    // Require explicit attempt and patch digest bindings before entering publishing.
+    let Some(want_attempt) = expected_attempt else {
+        return Err(conflict(
+            "approval must include the reviewed attempt and patch digest; reload and review before approving",
+        ));
+    };
+    if want_attempt != e.record.attempt {
+        return Err(conflict(
+            "fix attempt changed since preview was loaded; reload and review before approving",
+        ));
+    }
+    let Some(want_sha) = expected_patch_sha256.filter(|s| !s.is_empty()) else {
+        return Err(conflict(
+            "approval must include the reviewed attempt and patch digest; reload and review before approving",
+        ));
+    };
+    let actual_sha = patch_sha256(s, &e.record);
+    if actual_sha.as_deref() != Some(want_sha) {
+        return Err(conflict(
+            "patch digest changed since preview was loaded; reload and review before approving",
+        ));
     }
     if automatic
         && (mode != Delivery::DraftPr
@@ -2321,11 +2533,38 @@ async fn publish_authorized(
             entry(s, id).await?.record
         }
         Err(error) => {
+            let draft_branch = error
+                .downcast_ref::<fix::deliver::Error>()
+                .and_then(|e| match e {
+                    fix::deliver::Error::DraftFailed { branch, .. } => Some(branch.clone()),
+                    _ => None,
+                });
             let reason = crate::redact::diagnostic(&format!("{error:#}"));
             change(s, id, |e| {
-                e.record.delivery = Some(
-                    json!({"mode":mode,"branch":"","commit":"","pr":0,"url":"","error":reason}),
-                );
+                // Preserve any persisted commit/branch recorded before the ref mutation.
+                let prev_commit = e
+                    .record
+                    .delivery
+                    .as_ref()
+                    .and_then(|d| d["commit"].as_str())
+                    .unwrap_or("")
+                    .to_owned();
+                let prev_branch = draft_branch.unwrap_or_else(|| {
+                    e.record
+                        .delivery
+                        .as_ref()
+                        .and_then(|d| d["branch"].as_str())
+                        .unwrap_or("")
+                        .to_owned()
+                });
+                e.record.delivery = Some(json!({
+                    "mode": mode,
+                    "branch": prev_branch,
+                    "commit": prev_commit,
+                    "pr": 0,
+                    "url": "",
+                    "error": reason
+                }));
                 e.record
                     .transition("publish_failed", Some(&reason), "revera", "failed");
             })
@@ -2335,28 +2574,21 @@ async fn publish_authorized(
     status(s, &record).await;
     Ok(record)
 }
-async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Result<Value> {
-    let job = s
-        .dashboard
-        .lock()
-        .await
-        .jobs
-        .get(&e.record.review_job)
-        .cloned()
-        .context("review no longer available")?;
-    let (repo, pr) = live(s, &job).await?;
-    fresh(&pr, &e.record.head_sha)?;
+#[allow(clippy::too_many_arguments)]
+async fn verify_delivery_grants(
+    s: &Server,
+    e: &Entry,
+    app: &app::App,
+    repo: &Repo,
+    pr: &Value,
+    patch: &fix::workspace::Patch,
+    mode: Delivery,
+    automatic: bool,
+) -> Result<Policy> {
+    fresh(pr, &e.record.head_sha, e.record.base_ref.as_deref())?;
     if repo.id != e.context.repo.id || repo.installation != e.context.repo.installation {
         bail!("installation or repository changed since approval");
     }
-    let app = s
-        .setup
-        .lock()
-        .await
-        .app
-        .clone()
-        .context("app not configured")?;
-    // Live grant lookup; cached installation inventory is not publication authority.
     let installation = s
         .api
         .request(
@@ -2371,7 +2603,7 @@ async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Resu
     }
     let permissions: BTreeMap<String, String> =
         serde_json::from_value(installation["permissions"].clone())?;
-    let caps = capabilities(s, e, Some(&pr), Some(&permissions)).await;
+    let caps = capabilities(s, e, Some(pr), Some(&permissions)).await;
     let cap = caps
         .iter()
         .find(|c| c.mode == mode)
@@ -2383,13 +2615,44 @@ async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Resu
     if automatic && !automatic_draft_allowed(&p, e) {
         bail!("automatic draft publication no longer permitted by settings");
     }
+    if !fix::policy::check(patch, &patch_policy(&p)).allowed() {
+        bail!("patch no longer satisfies current policy");
+    }
+    if !p.test_command.is_empty() {
+        let recorded = e
+            .record
+            .tests
+            .as_ref()
+            .and_then(|v| v.get("command"))
+            .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
+        if recorded.as_ref() != Some(&p.test_command) {
+            bail!("approved test command changed since verification; regenerate before publishing");
+        }
+    }
+    Ok(p)
+}
+async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Result<Value> {
+    let job = s
+        .dashboard
+        .lock()
+        .await
+        .jobs
+        .get(&e.record.review_job)
+        .cloned()
+        .context("review no longer available")?;
+    let (repo, pr) = live(s, &job).await?;
+    let app = s
+        .setup
+        .lock()
+        .await
+        .app
+        .clone()
+        .context("app not configured")?;
     let root = dir(&s.settings.data_dir, &e.record.id)?;
     let path = root.join("patch.json");
     crate::fsutil::check_regular_target(&path)?;
     let patch: fix::workspace::Patch = serde_json::from_slice(&std::fs::read(path)?)?;
-    if !fix::policy::check(&patch, &patch_policy(&p)).allowed() {
-        bail!("patch no longer satisfies current policy");
-    }
+    let _p = verify_delivery_grants(s, e, &app, &repo, &pr, &patch, mode, automatic).await?;
     if !matches!(
         e.record.tests.as_ref().and_then(|v| v["outcome"].as_str()),
         Some("passed" | "not_configured")
@@ -2405,10 +2668,11 @@ async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Resu
     {
         bail!("no independently resolved findings");
     }
-    let workflows = patch
-        .files
-        .iter()
-        .any(|f| f.path.starts_with(".github/workflows/"));
+    let workflows = patch.files.iter().any(|f| {
+        f.path
+            .to_ascii_lowercase()
+            .starts_with(".github/workflows/")
+    });
     let token = s
         .api
         .installation_token(
@@ -2422,7 +2686,11 @@ async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Resu
             },
         )
         .await?;
-    let api = crate::github::api::GitHubApi::with_base(s.api.base(), &token);
+    let api = crate::github::api::GitHubApi::with_base_expiring(
+        s.api.base(),
+        &token,
+        app::INSTALLATION_TOKEN_LIFETIME,
+    );
     let (owner, name) = e
         .record
         .repo
@@ -2450,36 +2718,36 @@ async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Resu
         fix::deliver::create_commit(&api, &target, &e.record.head_sha, &patch.files, &message)
             .await?;
     // Creating Git objects is not a ref mutation. Recheck policy, installation,
-    // PR head and live grants again immediately before the single ref write.
+    // PR head, base_ref, and live grants again immediately before the single ref write.
     check_installation(s, &repo).await?;
     let (_, latest) = live(s, &job).await?;
-    fresh(&latest, &e.record.head_sha)?;
-    let installation = s
-        .api
-        .request(
-            reqwest::Method::GET,
-            &format!("/app/installations/{}", repo.installation_id()?),
-            &app.jwt()?,
-            None,
-        )
-        .await?;
-    let permissions: BTreeMap<String, String> =
-        serde_json::from_value(installation["permissions"].clone())?;
-    if installation["suspended_at"].as_str().is_some()
-        || !capabilities(s, e, Some(&latest), Some(&permissions))
-            .await
-            .iter()
-            .any(|c| c.mode == mode && c.available)
-    {
-        bail!("installation permissions changed before delivery");
-    }
-    if automatic && !automatic_draft_allowed(&policy(s, &e.record.repo).await, e) {
-        bail!("automatic draft publication no longer permitted by settings");
-    }
+    let p = verify_delivery_grants(s, e, &app, &repo, &latest, &patch, mode, automatic).await?;
     let branch = pr["head"]["ref"].as_str().context("PR branch is missing")?;
     if latest["head"]["ref"].as_str() != Some(branch) {
         bail!("PR target branch changed");
     }
+    // Persist the created commit SHA and planned branch before mutating GitHub refs
+    // so a crash or DraftFailed error retains recovery metadata.
+    let planned_branch = match mode {
+        Delivery::SameBranch => branch.to_owned(),
+        Delivery::DraftPr => format!(
+            "{}-{}",
+            p.branch_prefix.trim_end_matches('-'),
+            &commit[..12]
+        ),
+        Delivery::Patch => String::new(),
+    };
+    change(s, &e.record.id, |entry| {
+        entry.record.delivery = Some(json!({
+            "mode": mode,
+            "branch": planned_branch,
+            "commit": commit,
+            "pr": 0,
+            "url": "",
+            "error": ""
+        }));
+    })
+    .await?;
     match mode {
         Delivery::DraftPr => {
             let draft = fix::deliver::open_draft_pr(
@@ -2746,7 +3014,13 @@ async fn completed_followup(s: &Server, e: &Entry, job: &Job, report: &Value) ->
     } else {
         "Draft PR resolution uses the pre-publish independent verifier when the finding is absent from the follow-up review"
     };
-    change(s,&e.record.id,|e|{e.record.verify_review=Some(json!({"job":job.id,"state":"complete","resolved":resolved,"still_open":still_open,"new_findings":accepted.difference(&selected).count(),"note":note}));e.record.transition("verified",None,"revera","verified");}).await
+    // Exclude all baseline findings from the original review (not just selected
+    // ones) when counting newly introduced findings.
+    let mut baseline: BTreeSet<String> = selected.clone();
+    if let Ok((_, orig_findings)) = review(s, &e.record.review_job).await {
+        baseline.extend(orig_findings.iter().map(Finding::id));
+    }
+    change(s,&e.record.id,|e|{e.record.verify_review=Some(json!({"job":job.id,"state":"complete","resolved":resolved,"still_open":still_open,"new_findings":accepted.difference(&baseline).count(),"note":note}));e.record.transition("verified",None,"revera","verified");}).await
 }
 async fn status(s: &Server, r: &Record) {
     if r.repo_source != Source::Installed
@@ -2774,6 +3048,28 @@ async fn status(s: &Server, r: &Record) {
 async fn update_status(s: &Server, r: &Record) -> Result<()> {
     let e = entry(s, &r.id).await?;
     let r = &e.record;
+    // Never let an older fix overwrite a newer fix's status block on the same PR.
+    let is_latest = s
+        .fixes
+        .lock()
+        .await
+        .entries
+        .values()
+        .filter(|other| {
+            other.context.repo.id == e.context.repo.id
+                && other.record.repo_source == r.repo_source
+                && other.record.pr == r.pr
+        })
+        .max_by(|a, b| {
+            a.record
+                .created_at
+                .cmp(&b.record.created_at)
+                .then(a.record.id.cmp(&b.record.id))
+        })
+        .is_none_or(|latest| latest.record.id == r.id);
+    if !is_latest {
+        return Ok(());
+    }
     if review_busy(s, &e).await {
         return Ok(());
     }
@@ -2909,6 +3205,21 @@ pub async fn mention(s: &Server, app: &app::App, command: super::mentions::Reque
     {
         return Ok(());
     }
+    {
+        let d = s.dashboard.lock().await;
+        if d.preferences.trigger(&command.repo.full_name) == dashboard::Trigger::Off {
+            return Ok(());
+        }
+        let p = d.preferences.fixes.effective(
+            d.preferences
+                .repos
+                .get(&command.repo.full_name)
+                .and_then(|r| r.fixes.as_ref()),
+        );
+        if !p.offer && !p.execution {
+            return Ok(());
+        }
+    }
     if !s
         .mentions
         .lock()
@@ -2948,7 +3259,13 @@ pub async fn mention(s: &Server, app: &app::App, command: super::mentions::Reque
             let (_, pr) = live(s, &job).await?;
             let auth = authorize(s, "mention", &command.actor, &command.repo, &pr, &p).await;
             match auth {
-                Err(e) => Err(forbidden(&e.to_string())),
+                Err(e) => {
+                    let mut store = s.fixes.lock().await;
+                    match record_denial(s, &mut store, &command.actor, &job.repo) {
+                        Ok(()) => Err(forbidden(&e.to_string())),
+                        Err(limit) => Err(limit),
+                    }
+                }
                 Ok(preview) => {
                     let mut store = s.fixes.lock().await;
                     if let Err(error) = admit_attempt(s, &mut store, &command.actor, &job.repo, &p)
@@ -3092,28 +3409,46 @@ pub async fn check_action(s: &Server, app: &app::App, payload: &Value) -> Result
         bail!("check head does not match the review");
     }
     let (_, pr) = live(s, &job).await?;
-    fresh(&pr, job.head_sha.as_deref().unwrap_or(""))?;
+    fresh(
+        &pr,
+        job.head_sha.as_deref().unwrap_or(""),
+        job.base_ref.as_deref(),
+    )?;
     // Check deliveries have their own durable claim namespace, separate from
-    // issue-comment IDs. Claim before any request/status write.
+    // issue-comment IDs. Check before running, and persist only after request()
+    // resolves (accepted or explicitly denied) so transient errors remain retryable.
     {
         let _store = s.fixes.lock().await;
-        let mut claims: Vec<(u64, u64, String)> =
+        let claims: Vec<(u64, u64, String)> =
             dashboard::read_json(&s.settings.data_dir, "fix-checks.json")?;
         if claims.contains(&(repo.id, id, actor.into())) {
             return Ok(());
         }
-        claims.push((repo.id, id, actor.into()));
-        if claims.len() > 4096 {
-            claims.remove(0);
-        }
-        crate::fsutil::write_atomic_in(
-            &s.settings.data_dir,
-            "fix-checks.json",
-            &serde_json::to_vec(&claims)?,
-        )?;
     }
-    request(s, "check", actor, &job.id, None, false)
-        .await
-        .map_err(|e| anyhow::anyhow!(e.1))?;
+    let result = request(s, "check", actor, &job.id, None, false).await;
+    let should_claim = match &result {
+        Ok(_) => true,
+        Err(err) => matches!(
+            err.0,
+            StatusCode::FORBIDDEN | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+    };
+    if should_claim {
+        let _store = s.fixes.lock().await;
+        let mut claims: Vec<(u64, u64, String)> =
+            dashboard::read_json(&s.settings.data_dir, "fix-checks.json")?;
+        if !claims.contains(&(repo.id, id, actor.into())) {
+            claims.push((repo.id, id, actor.into()));
+            if claims.len() > 4096 {
+                claims.remove(0);
+            }
+            crate::fsutil::write_atomic_in(
+                &s.settings.data_dir,
+                "fix-checks.json",
+                &serde_json::to_vec(&claims)?,
+            )?;
+        }
+    }
+    result.map_err(|e| anyhow::anyhow!(e.1))?;
     Ok(())
 }

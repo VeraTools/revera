@@ -193,12 +193,33 @@ fn policy_each_rejection_and_warning() {
         ".github/actions/build/action.yml",
         ".GitHub/Actions/build/action.yml",
         ".GitHub/Workflows/test.yml",
+        ".github/dependabot.yml",
+        ".github/dependabot.yaml",
+        ".github/CODEOWNERS",
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
+        ".gitea/workflows/ci.yml",
+        ".semaphore/semaphore.yml",
+        "buildspec.yml",
+        "infra/buildspec.yaml",
+        ".cirrus.yml",
+        ".cirrus.yaml",
         ".circleci/config.yml",
         ".gitlab-ci.yml",
+        "sub/.gitlab-ci.yml",
+        ".gitlab/ci.yml",
         "azure-pipelines.yml",
+        "deploy/azure-pipelines-prod.yaml",
         "Jenkinsfile",
+        "ci/Jenkinsfile",
+        ".travis.yml",
+        "appveyor.yml",
+        ".drone.yml",
+        ".woodpecker.yml",
         ".buildkite/pipeline.yml",
         "bitbucket-pipelines.yml",
+        "cloudbuild.yaml",
+        "ops/cloudbuild-release.yml",
     ] {
         let mut f = change();
         f.path = p.into();
@@ -359,6 +380,39 @@ async fn raw_export_diff_and_apply_ignore_attributes_filters_hooks_and_agent_git
         .unified
         .replace("-    return a - b", "-    wrong original");
     assert!(ws.apply_check(&corrupt).await.is_err());
+}
+
+#[tokio::test]
+async fn sha256_repository_prepares_diffs_and_apply_checks() {
+    let t = temp();
+    let repo = t.path().join("repo-sha256");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "--object-format=sha256"]);
+    std::fs::write(repo.join("bug.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(sha.len(), 64);
+    let ws = workspace::prepare(&repo.join(".git"), &sha, &t.path().join("job-sha256"))
+        .await
+        .unwrap();
+    assert!(ws.diff().await.unwrap().files.is_empty());
+    std::fs::write(ws.tree.join("bug.py"), "def add(a, b):\n    return a + b\n").unwrap();
+    let p = ws.diff().await.unwrap();
+    assert_eq!(p.files.len(), 1);
+    assert!(p.unified.contains("+    return a + b"));
+    ws.apply_check(&p).await.unwrap();
 }
 
 #[cfg(unix)]

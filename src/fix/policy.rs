@@ -3,25 +3,44 @@ use super::workspace::{Patch, Status};
 use serde::{Deserialize, Serialize};
 
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
-/// Explicit CI configuration set, including nested workflow/job definitions.
+/// Explicit CI and ownership configuration set, including nested definitions.
 pub const CI_GLOBS: &[&str] = &[
     ".github/workflows/**",
     ".github/actions/**",
+    ".github/dependabot.yml",
+    ".github/dependabot.yaml",
+    ".github/CODEOWNERS",
+    "CODEOWNERS",
+    "docs/CODEOWNERS",
+    ".gitea/workflows/**",
+    ".semaphore/**",
+    "buildspec.yml",
+    "**/buildspec.yml",
+    "buildspec.yaml",
+    "**/buildspec.yaml",
+    ".cirrus.yml",
+    ".cirrus.yaml",
     ".circleci/**",
     ".buildkite/**",
     ".gitlab-ci.yml",
+    "**/.gitlab-ci.yml",
     ".gitlab/**",
     "azure-pipelines*.yml",
+    "**/azure-pipelines*.yml",
     "azure-pipelines*.yaml",
+    "**/azure-pipelines*.yaml",
     "Jenkinsfile",
     "**/Jenkinsfile",
     ".travis.yml",
+    "**/.travis.yml",
     "appveyor.yml",
     ".drone.yml",
     ".woodpecker*",
     "bitbucket-pipelines.yml",
     "cloudbuild*.yaml",
+    "**/cloudbuild*.yaml",
     "cloudbuild*.yml",
+    "**/cloudbuild*.yml",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -72,6 +91,12 @@ pub fn sensitive(path: &str) -> bool {
         .is_match(path)
 }
 
+pub fn is_ci_path(path: &str) -> bool {
+    static SET: std::sync::OnceLock<globset::GlobSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| case_insensitive_globs(CI_GLOBS))
+        .is_match(path)
+}
+
 fn case_insensitive_globs(patterns: &[&str]) -> globset::GlobSet {
     let mut set = globset::GlobSetBuilder::new();
     for pattern in patterns {
@@ -108,7 +133,6 @@ pub fn check(patch: &Patch, policy: &Policy) -> Report {
     {
         error(None, "deleted_file_count");
     }
-    let ci = case_insensitive_globs(CI_GLOBS);
     for f in &patch.files {
         let path = Some(f.path.as_str());
         if !valid_path(&f.path) {
@@ -123,7 +147,7 @@ pub fn check(patch: &Patch, policy: &Policy) -> Report {
         if sensitive(&f.path) {
             error(path, "sensitive");
         }
-        if ci.is_match(&f.path) && !policy.allow_workflow_changes {
+        if is_ci_path(&f.path) && !policy.allow_workflow_changes {
             error(path, "workflow");
         }
         if [f.old_mode, f.new_mode].contains(&Some(0o120000)) {
@@ -151,10 +175,11 @@ pub fn check(patch: &Patch, policy: &Policy) -> Report {
         if f.new_content.as_ref().is_some_and(|s| s.contains('\0')) {
             error(path, "nul");
         }
-        if [&f.old_content, &f.new_content]
-            .into_iter()
-            .flatten()
-            .any(|s| crate::redact::text(s) != s.as_str())
+        // Check new_content so fixes can remove hardcoded credentials from old_content
+        // instead of failing because the old file contained the secret being removed.
+        if f.new_content
+            .as_deref()
+            .is_some_and(|s| crate::redact::text(s) != s)
         {
             error(path, "credential_material");
         }
