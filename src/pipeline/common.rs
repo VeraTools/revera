@@ -402,12 +402,23 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         let reason = "reused completed review of identical content";
         // lower-severity findings live only in the summary, so the reused
         // summary must list them again or they vanish from the pull request
-        let mut reused_summary_findings = summary_only_open(&state, cfg.review.inline_min_severity);
+        let mut reused_summary_findings = summary_only_open(
+            &state,
+            cfg.review.min_severity,
+            cfg.review.inline_min_severity,
+        );
         let lower_len = reused_summary_findings.len();
         if cfg.review.publish_uncertain {
-            reused_summary_findings.extend(summary_uncertain_open(&state));
+            reused_summary_findings.extend(summary_uncertain_open(&state, cfg.review.min_severity));
         }
-        let carried = crate::report::carried_findings(&state, &reused_summary_findings);
+        // Keep posted lower-severity findings in `report.carried` so handoffs
+        // and fix requests still see them; count only inline-eligible carried
+        // findings in the summary headline to avoid double-counting.
+        let carried = crate::report::carried_findings(&state, &[]);
+        let carried_open = carried
+            .iter()
+            .filter(|c| c.severity >= cfg.review.inline_min_severity)
+            .count();
         let lower: Vec<&Finding> = reused_summary_findings[..lower_len].iter().collect();
         let summary = summary_markdown(&Summary {
             // counted in the headline; listed once, under their own heading
@@ -418,7 +429,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             strategy: strategy_name,
             publish_uncertain: cfg.review.publish_uncertain,
             reused: true,
-            carried_open: carried.len(),
+            carried_open,
             ..Default::default()
         });
         let rep = RunReport {
@@ -823,6 +834,13 @@ pub async fn finish(
         .cloned()
         .collect();
     let reenter_ids: std::collections::HashSet<String> = reenter.iter().map(|f| f.id()).collect();
+    // Unposted rechecks that fell below `min_severity` will not survive the
+    // severity gate, so let an above-threshold rediscovery reach validation.
+    let below_threshold_unposted_recheck_ids: std::collections::HashSet<String> = reenter
+        .iter()
+        .filter(|f| f.severity < cfg.review.min_severity)
+        .map(Finding::id)
+        .collect();
     // dedupe against findings still tracked as open/uncertain (posted or
     // awaiting recheck) as well as unposted rechecks already validated in this
     // run. Resolved/rejected ids are *not* filtered: the same defect coming
@@ -830,7 +848,9 @@ pub async fn finish(
     // Validation-disabled runs skip this so every candidate is scored.
     collapsed.retain(|f| {
         let id = f.id();
-        !(cfg.review.validate && (prep.state.is_tracked_open(&id) || reenter_ids.contains(&id)))
+        !(cfg.review.validate
+            && !below_threshold_unposted_recheck_ids.contains(&id)
+            && (prep.state.is_tracked_open(&id) || reenter_ids.contains(&id)))
     });
     prep.stats.candidates = collapsed.len();
 
@@ -875,21 +895,6 @@ pub async fn finish(
     // the validator may lower severity: the threshold applies to the
     // corrected finding, not the investigator's claim
     let before = collapsed.len();
-    // Posted rechecks bypass `reenter`, but must obey the same threshold.
-    let mut below_threshold_prior: std::collections::BTreeMap<_, _> = prep
-        .rechecks
-        .iter()
-        .filter(|f| {
-            f.validation_status == Some(crate::findings::ValidationStatus::Accepted)
-                && f.severity < cfg.review.min_severity
-        })
-        .map(|f| (f.id(), f.clone()))
-        .collect();
-    // Unposted ones re-entered `collapsed` and are counted by the retain below.
-    let rechecks_below = below_threshold_prior
-        .keys()
-        .filter(|id| !reenter_ids.contains(*id))
-        .count();
     // Closed (resolved/rejected) findings stay closed; only still-open ones
     // are moved out of the carried set.
     let still_open = |id: &str| {
@@ -897,6 +902,8 @@ pub async fn finish(
             .find(id)
             .is_some_and(|f| matches!(f.status, FindingState::Open | FindingState::Uncertain))
     };
+    let mut below_threshold_prior: std::collections::BTreeMap<String, Finding> =
+        std::collections::BTreeMap::new();
     collapsed.retain(|f| {
         let keep = f.severity >= cfg.review.min_severity;
         if !keep && still_open(&f.id()) {
@@ -904,6 +911,23 @@ pub async fn finish(
         }
         keep
     });
+    let surviving_ids: std::collections::HashSet<String> =
+        collapsed.iter().map(Finding::id).collect();
+    // Posted rechecks bypass `reenter`, but must obey the same threshold.
+    let mut rechecks_below = 0usize;
+    for f in prep.rechecks.iter().filter(|f| {
+        f.validation_status == Some(crate::findings::ValidationStatus::Accepted)
+            && f.severity < cfg.review.min_severity
+    }) {
+        let id = f.id();
+        if surviving_ids.contains(&id) {
+            continue;
+        }
+        if !reenter_ids.contains(&id) {
+            rechecks_below += 1;
+        }
+        below_threshold_prior.entry(id).or_insert_with(|| f.clone());
+    }
     prep.stats.below_threshold_after_validation = before - collapsed.len() + rechecks_below;
 
     // Apply corrected recheck metadata and below-threshold demotions to
@@ -1120,11 +1144,17 @@ fn blocks_reuse(state: &ReviewState, inline_min: crate::findings::Severity) -> b
 
 /// Open findings that only ever appear in the summary's lower-severity
 /// section, rebuilt from state for a reused review.
-fn summary_only_open(state: &ReviewState, inline_min: crate::findings::Severity) -> Vec<Finding> {
+fn summary_only_open(
+    state: &ReviewState,
+    min_severity: crate::findings::Severity,
+    inline_min: crate::findings::Severity,
+) -> Vec<Finding> {
     state
         .findings
         .iter()
-        .filter(|f| f.status == FindingState::Open && f.severity < inline_min)
+        .filter(|f| {
+            f.status == FindingState::Open && f.severity >= min_severity && f.severity < inline_min
+        })
         .map(|f| Finding {
             // stored open means it was accepted when it was found
             validation_status: Some(crate::findings::ValidationStatus::Accepted),
@@ -1135,11 +1165,14 @@ fn summary_only_open(state: &ReviewState, inline_min: crate::findings::Severity)
 
 /// Stored uncertain findings preserved in reused summaries when
 /// `review.publish_uncertain` is enabled.
-fn summary_uncertain_open(state: &ReviewState) -> Vec<Finding> {
+fn summary_uncertain_open(
+    state: &ReviewState,
+    min_severity: crate::findings::Severity,
+) -> Vec<Finding> {
     state
         .findings
         .iter()
-        .filter(|f| f.status == FindingState::Uncertain)
+        .filter(|f| f.status == FindingState::Uncertain && f.severity >= min_severity)
         .map(|f| Finding {
             validation_status: Some(crate::findings::ValidationStatus::Uncertain),
             ..crate::report::CarriedFinding::from_state(f).to_finding()
@@ -1513,9 +1546,19 @@ mod tests {
             ..Default::default()
         };
         assert!(!super::blocks_reuse(&state, Severity::Medium));
-        let lower = super::summary_only_open(&state, Severity::Medium);
+        let lower = super::summary_only_open(&state, Severity::Low, Severity::Medium);
         assert_eq!(lower.len(), 1);
         assert_eq!(lower[0].title, "title low");
+        // Below-threshold uncertain findings must not resurface on reuse.
+        let mut uncertain_low = finding("u_low", Severity::Low, false);
+        uncertain_low.status = FindingState::Uncertain;
+        state.findings.push(uncertain_low);
+        assert!(super::summary_uncertain_open(&state, Severity::Medium).is_empty());
+        assert_eq!(
+            super::summary_uncertain_open(&state, Severity::Low).len(),
+            1
+        );
+        state.findings.pop();
         // the reused summary counts them in its headline and lists them once
         let refs: Vec<&crate::findings::Finding> = lower.iter().collect();
         let md = crate::report::summary_markdown(&crate::report::Summary {
@@ -1537,7 +1580,7 @@ mod tests {
         // with every finding eligible inline, the low one blocks again
         state.findings.pop();
         assert!(super::blocks_reuse(&state, Severity::Low));
-        assert!(super::summary_only_open(&state, Severity::Low).is_empty());
+        assert!(super::summary_only_open(&state, Severity::Low, Severity::Low).is_empty());
     }
 
     #[test]
@@ -1647,5 +1690,14 @@ mod tests {
             replacement: "ok\x1b[31m\n".into(),
         };
         assert!(crate::findings::checked_suggestion(&f, &ansi, &diff, "new\n").is_none());
+        for hidden in ["ok\u{200B}bad\n", "ok\u{FEFF}bad\n", "ok\u{E0001}bad\n"] {
+            let s = crate::findings::Suggestion {
+                start_line: 1,
+                end_line: 1,
+                original: "new\n".into(),
+                replacement: hidden.into(),
+            };
+            assert!(crate::findings::checked_suggestion(&f, &s, &diff, "new\n").is_none());
+        }
     }
 }

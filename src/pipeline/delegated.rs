@@ -62,21 +62,56 @@ fn worker_failure_reason(index: usize, model: &str, detail: &str) -> String {
     format!("worker {index} ({model}) did not complete: {detail}")
 }
 
+fn plan_question_id(id: &str, index: usize) -> String {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        format!("q{}", index + 1)
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn plan_terminal_check(args: &serde_json::Value) -> Result<(), String> {
     let Some(arr) = args["questions"].as_array() else {
         return Err("submit_plan requires a `questions` array".into());
     };
     let mut bad = 0usize;
-    for q in arr {
-        if serde_json::from_value::<PlanQuestion>(q.clone()).is_err() {
-            bad += 1;
+    let mut blank = 0usize;
+    let mut dup_ids = 0usize;
+    let mut seen_ids = std::collections::HashSet::new();
+    for (i, q) in arr.iter().enumerate() {
+        match serde_json::from_value::<PlanQuestion>(q.clone()) {
+            Ok(pq) => {
+                if pq.question.trim().is_empty() {
+                    blank += 1;
+                    continue;
+                }
+                let qid = plan_question_id(&pq.id, i);
+                if !seen_ids.insert(qid) {
+                    dup_ids += 1;
+                }
+            }
+            Err(_) => bad += 1,
         }
     }
+    let mut problems = Vec::new();
     if bad > 0 {
-        return Err(format!(
+        problems.push(format!(
             "{bad} of {} plan question(s) are malformed; each must include a string `question`",
             arr.len()
         ));
+    }
+    if blank > 0 {
+        problems.push(format!(
+            "{blank} of {} plan question(s) have a blank `question`",
+            arr.len()
+        ));
+    }
+    if dup_ids > 0 {
+        problems.push(format!("{dup_ids} plan question(s) reuse a duplicate `id`"));
+    }
+    if !problems.is_empty() {
+        return Err(problems.join("; "));
     }
     Ok(())
 }
@@ -203,11 +238,22 @@ async fn delegated_candidates(
             if let Some(c) = run.final_call.as_ref() {
                 if let Some(a) = c.arguments["questions"].as_array() {
                     let mut parsed = Vec::with_capacity(a.len());
+                    let mut seen_ids = std::collections::HashSet::new();
                     let mut dropped = 0usize;
-                    for q in a {
+                    for (i, q) in a.iter().enumerate() {
                         match serde_json::from_value::<PlanQuestion>(q.clone()) {
-                            Ok(pq) => parsed.push(pq),
-                            Err(_) => dropped += 1,
+                            Ok(mut pq) if !pq.question.trim().is_empty() => {
+                                let base = plan_question_id(&pq.id, i);
+                                let mut qid = base.clone();
+                                let mut suffix = 2usize;
+                                while !seen_ids.insert(qid.clone()) {
+                                    qid = format!("{base}-{suffix}");
+                                    suffix += 1;
+                                }
+                                pq.id = qid;
+                                parsed.push(pq);
+                            }
+                            _ => dropped += 1,
                         }
                     }
                     if dropped > 0 {
@@ -283,11 +329,7 @@ async fn delegated_candidates(
         let timing = prep.timing.clone();
         let wall = prep.wall;
         let worker_system = worker_system.clone();
-        let qid = if q.id.is_empty() {
-            format!("q{}", i + 1)
-        } else {
-            q.id.clone()
-        };
+        let qid = plan_question_id(&q.id, i);
         let qtext = format!(
             "Question {}: {}\n\nSymbols to start from: {}\n\nExpected evidence: {}\n\nStop condition: {}\n\nFiles to look at first: {}\n\nDiff (context):\n{}",
             qid,
@@ -331,20 +373,17 @@ async fn delegated_candidates(
             (i, qid, worker_model, Some(run), lane_start)
         }
     });
-    let mut completed: Vec<_> = futures::stream::iter(lane_futs)
-        .buffer_unordered(cfg.review.concurrency.max(1))
-        .collect()
-        .await;
-    // Sort by question index so synthesis input, prompt cache, and attribution are deterministic.
-    completed.sort_by_key(|(i, _, _, _, _)| *i);
+    let mut stream =
+        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut skipped = 0usize;
-    let mut reports: Vec<WorkerReport> = Vec::new();
-    for (i, qid, worker_model, run, lane_start) in completed {
+    let mut completed_reports: Vec<(usize, WorkerReport, Vec<String>)> = Vec::new();
+    while let Some((i, qid, worker_model, run, lane_start)) = stream.next().await {
         let Some(run) = run else {
             skipped += 1;
             continue;
         };
         let mut lane_outcome = "ok";
+        let mut lane_partials: Vec<String> = Vec::new();
         let report = match run {
             Ok(Ok(r)) => {
                 prep.stats.repaired |= r.repaired;
@@ -361,6 +400,7 @@ async fn delegated_candidates(
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let mut findings_problem = false;
                         let mut findings = if let Some(cf) = a.get("candidate_findings")
                             && !cf.is_null()
                         {
@@ -368,7 +408,8 @@ async fn delegated_candidates(
                                 parse_findings_checked(&serde_json::json!({"findings": cf}));
                             prep.stats.malformed_findings += parsed.dropped;
                             if let Some(p) = parsed.problem {
-                                prep.partial_reasons.push(format!(
+                                findings_problem = true;
+                                lane_partials.push(format!(
                                     "worker {qid} candidate findings incomplete: {p}"
                                 ));
                                 lane_outcome = "ok:malformed";
@@ -384,8 +425,20 @@ async fn delegated_candidates(
                             f.source = format!("delegated:worker:{qid}");
                             f.sources = vec![f.source.clone()];
                         }
+                        // Parsed findings are rendered separately below; omit valid
+                        // `candidate_findings` from the raw summary to avoid duplicating them.
                         let raw = {
-                            let s = serde_json::to_string_pretty(a).unwrap_or_default();
+                            let stripped = if !findings.is_empty() && !findings_problem {
+                                a.as_object().map(|obj| {
+                                    let mut cloned = obj.clone();
+                                    cloned.remove("candidate_findings");
+                                    serde_json::Value::Object(cloned)
+                                })
+                            } else {
+                                None
+                            };
+                            let val = stripped.as_ref().unwrap_or(a);
+                            let s = serde_json::to_string_pretty(val).unwrap_or_default();
                             crate::text::truncate_bytes(&s, 6000)
                         };
                         WorkerReport {
@@ -445,9 +498,15 @@ async fn delegated_candidates(
             lane_outcome,
         );
         if report.result == "blocked" {
-            prep.partial_reasons
-                .push(worker_failure_reason(i, &worker_model, &report.answer));
+            lane_partials.push(worker_failure_reason(i, &worker_model, &report.answer));
         }
+        completed_reports.push((i, report, lane_partials));
+    }
+    // Sort by question index so synthesis input, prompt cache, and attribution are deterministic.
+    completed_reports.sort_by_key(|(i, _, _)| *i);
+    let mut reports: Vec<WorkerReport> = Vec::with_capacity(completed_reports.len());
+    for (_, report, lane_partials) in completed_reports {
+        prep.partial_reasons.extend(lane_partials);
         reports.push(report);
     }
     if skipped > 0 {
@@ -668,6 +727,30 @@ vera: {}
         v.truncate(4);
         assert_eq!(v.len(), 4);
         assert_eq!(v[3].id, "q3");
+        assert!(
+            plan_terminal_check(&serde_json::json!({
+                "questions": [{"id": "q1", "question": "   "}]
+            }))
+            .is_err()
+        );
+        assert!(
+            plan_terminal_check(&serde_json::json!({
+                "questions": [
+                    {"id": "q1", "question": "Check A"},
+                    {"id": "q1", "question": "Check B"}
+                ]
+            }))
+            .is_err()
+        );
+        assert!(
+            plan_terminal_check(&serde_json::json!({
+                "questions": [
+                    {"id": "q1", "question": "Check A"},
+                    {"id": "q2", "question": "Check B"}
+                ]
+            }))
+            .is_ok()
+        );
     }
 
     #[test]

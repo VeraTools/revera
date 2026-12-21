@@ -199,88 +199,79 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
                 (lane_index, focus, Some(run), lane_start)
             }
         });
-    let mut completed: Vec<_> = futures::stream::iter(lane_futs)
-        .buffer_unordered(cfg.review.concurrency.max(1))
-        .collect()
-        .await;
-    // Sort by configured lane index before collapsing so Finding::id() and
-    // report ordering do not depend on async completion races.
-    completed.sort_by_key(|(lane_index, _, _, _)| *lane_index);
-
-    let mut raw: Vec<Finding> = vec![];
+    struct CompletedScout {
+        lane_index: usize,
+        findings: Vec<Finding>,
+        partial_reasons: Vec<String>,
+        coverage_gaps: Vec<String>,
+    }
+    let mut stream =
+        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+    let mut completed: Vec<CompletedScout> = vec![];
     let mut skipped = 0usize;
-    for (_, focus, run, lane_start) in completed {
+    while let Some((lane_index, focus, run, lane_start)) = stream.next().await {
         let Some(run) = run else {
             skipped += 1;
             continue;
         };
+        let mut lane_findings: Vec<Finding> = vec![];
+        let mut lane_partials: Vec<String> = vec![];
+        let mut lane_gaps: Vec<String> = vec![];
         let outcome = match run {
             Ok(Ok(r)) => match r.stopped {
                 crate::agent::StopReason::Terminal => {
                     prep.stats.repaired |= r.repaired;
-                    let Some(call) = &r.final_call else {
-                        prep.partial_reasons
-                            .push(format!("scout {focus} ended without a submission"));
-                        prep.timing.record(
-                            "lane",
-                            &format!("panel:{focus}"),
-                            lane_start,
-                            prep.wall,
-                            "error",
-                        );
-                        continue;
-                    };
-                    let unchecked = parse_not_checked(&call.arguments);
-                    if !unchecked.is_empty() {
-                        prep.partial_reasons.push(format!(
-                            "scout {focus} reported {} unchecked area(s)",
-                            unchecked.len()
-                        ));
-                        prep.coverage_gaps.extend(unchecked);
-                    }
-                    let parsed = parse_findings_checked(&call.arguments);
-                    prep.stats.malformed_findings += parsed.dropped;
-                    let mut fs = parsed.findings;
-                    let n = fs.len();
-                    for f in &mut fs {
-                        f.source = format!("panel:{focus}");
-                        f.sources = vec![f.source.clone()];
-                    }
-                    raw.extend(fs);
-                    match parsed.problem {
-                        Some(p) => {
-                            prep.partial_reasons
-                                .push(format!("scout {focus} submission incomplete: {p}"));
-                            "ok:malformed".to_string()
+                    if let Some(call) = &r.final_call {
+                        let unchecked = parse_not_checked(&call.arguments);
+                        if !unchecked.is_empty() {
+                            lane_partials.push(format!(
+                                "scout {focus} reported {} unchecked area(s)",
+                                unchecked.len()
+                            ));
+                            lane_gaps.extend(unchecked);
                         }
-                        None if n > 0 => "ok:candidates".to_string(),
-                        None => "ok".to_string(),
+                        let parsed = parse_findings_checked(&call.arguments);
+                        prep.stats.malformed_findings += parsed.dropped;
+                        let mut fs = parsed.findings;
+                        let n = fs.len();
+                        for f in &mut fs {
+                            f.source = format!("panel:{focus}");
+                            f.sources = vec![f.source.clone()];
+                        }
+                        lane_findings = fs;
+                        match parsed.problem {
+                            Some(p) => {
+                                lane_partials
+                                    .push(format!("scout {focus} submission incomplete: {p}"));
+                                "ok:malformed".to_string()
+                            }
+                            None if n > 0 => "ok:candidates".to_string(),
+                            None => "ok".to_string(),
+                        }
+                    } else {
+                        lane_partials.push(format!("scout {focus} ended without a submission"));
+                        "error".to_string()
                     }
                 }
                 crate::agent::StopReason::TimeBudget => {
-                    prep.partial_reasons
-                        .push(format!("scout {focus} stopped early: TimeBudget"));
+                    lane_partials.push(format!("scout {focus} stopped early: TimeBudget"));
                     "timeout".into()
                 }
                 crate::agent::StopReason::ToolBudget => {
-                    prep.partial_reasons
-                        .push(format!("scout {focus} stopped early: ToolBudget"));
+                    lane_partials.push(format!("scout {focus} stopped early: ToolBudget"));
                     "tool_budget".into()
                 }
                 other => {
-                    prep.partial_reasons
-                        .push(format!("scout {focus} stopped early: {other:?}"));
+                    lane_partials.push(format!("scout {focus} stopped early: {other:?}"));
                     "error".into()
                 }
             },
             Ok(Err(e)) => {
-                prep.partial_reasons
-                    .push(format!("scout {focus} failed: {e}"));
+                lane_partials.push(format!("scout {focus} failed: {e}"));
                 format!("error:{}", crate::text::excerpt_bytes(&e.to_string(), 60))
             }
             Err(_) => {
-                prep.partial_reasons
-                    .push(format!("scout {focus} reached investigation deadline"));
+                lane_partials.push(format!("scout {focus} reached investigation deadline"));
                 "timeout".into()
             }
         };
@@ -291,6 +282,21 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
             prep.wall,
             &outcome,
         );
+        completed.push(CompletedScout {
+            lane_index,
+            findings: lane_findings,
+            partial_reasons: lane_partials,
+            coverage_gaps: lane_gaps,
+        });
+    }
+    // Sort by configured lane index before collapsing so Finding::id() and
+    // report ordering do not depend on async completion races.
+    completed.sort_by_key(|c| c.lane_index);
+    let mut raw: Vec<Finding> = vec![];
+    for c in completed {
+        raw.extend(c.findings);
+        prep.partial_reasons.extend(c.partial_reasons);
+        prep.coverage_gaps.extend(c.coverage_gaps);
     }
     if skipped > 0 {
         prep.partial_reasons.push(format!(

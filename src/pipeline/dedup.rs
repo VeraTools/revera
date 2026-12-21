@@ -12,7 +12,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usize {
-    let carried = crate::report::carried_findings(&prep.state, findings);
+    let carried: Vec<_> = crate::report::carried_findings(&prep.state, findings)
+        .into_iter()
+        .filter(|c| c.severity >= cfg.review.min_severity)
+        .collect();
     let items = items(findings, &carried);
     let new_count = items.iter().filter(|v| v["posted"] != true).count();
     if new_count == 0

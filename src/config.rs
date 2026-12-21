@@ -1610,6 +1610,8 @@ impl Config {
                 self.review.notes.clone_from(v);
             }
         }
+        let prev_agent_calls = self.budget.agent_max_tool_calls;
+        let prev_agent_seconds = self.budget.agent_max_seconds;
         if let Some(b) = &p.budget {
             if let Some(v) = b.agent_max_tool_calls {
                 self.budget.agent_max_tool_calls = v;
@@ -1627,25 +1629,26 @@ impl Config {
                 self.budget.retries = v;
             }
         }
-        if let Some(b) = &p.budget {
-            if b.agent_max_tool_calls.is_some() {
-                if !self.panel.scout_max_tool_calls_explicit {
-                    self.panel.scout_max_tool_calls = self
-                        .panel
-                        .scout_max_tool_calls
-                        .min(self.budget.agent_max_tool_calls);
-                }
-                self.delegated.worker_max_tool_calls = self
-                    .delegated
-                    .worker_max_tool_calls
+        // Only clamp strategy-specific per-agent ceilings when the profile
+        // lowers the general per-agent limit; profiles like `deep` that leave
+        // it unchanged preserve explicit worker caps.
+        if self.budget.agent_max_tool_calls < prev_agent_calls {
+            if !self.panel.scout_max_tool_calls_explicit {
+                self.panel.scout_max_tool_calls = self
+                    .panel
+                    .scout_max_tool_calls
                     .min(self.budget.agent_max_tool_calls);
             }
-            if b.agent_max_seconds.is_some() {
-                self.delegated.worker_max_seconds = self
-                    .delegated
-                    .worker_max_seconds
-                    .min(self.budget.agent_max_seconds);
-            }
+            self.delegated.worker_max_tool_calls = self
+                .delegated
+                .worker_max_tool_calls
+                .min(self.budget.agent_max_tool_calls);
+        }
+        if self.budget.agent_max_seconds < prev_agent_seconds {
+            self.delegated.worker_max_seconds = self
+                .delegated
+                .worker_max_seconds
+                .min(self.budget.agent_max_seconds);
         }
         if deep_panel && !self.panel.scout_max_tool_calls_explicit {
             self.panel.scout_max_tool_calls = self.budget.agent_max_tool_calls;

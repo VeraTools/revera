@@ -260,7 +260,7 @@ pub async fn validate_candidates(
         futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut clean = true;
     let mut reason: Option<String> = None;
-    let mut head_blobs: HashMap<String, Option<String>> = HashMap::new();
+    let mut pending_suggestions: Vec<(usize, crate::findings::Suggestion)> = Vec::new();
     while let Some((i, run, cand_id, exec_start, queue_ms, skipped)) = stream.next().await {
         let cand = &mut candidates[i];
         // only this run's verdict may approve a remedy
@@ -308,28 +308,8 @@ pub async fn validate_candidates(
                                 cand.end_line = None;
                             }
                             cand.validated_fix = approved_fix;
-                            if let Some(suggestion) = v.suggestion.as_ref()
-                                && let Some(head) = toolbox.reviewed_head()
-                            {
-                                if !head_blobs.contains_key(&cand.file) {
-                                    let text = match crate::git::read_blob(
-                                        &toolbox.repo_root,
-                                        head,
-                                        &cand.file,
-                                        4 * 1024 * 1024,
-                                    )
-                                    .await
-                                    {
-                                        Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
-                                        _ => None,
-                                    };
-                                    head_blobs.insert(cand.file.clone(), text);
-                                }
-                                if let Some(Some(text)) = head_blobs.get(&cand.file) {
-                                    cand.suggestion = crate::findings::checked_suggestion(
-                                        cand, suggestion, diff, text,
-                                    );
-                                }
+                            if let Some(suggestion) = v.suggestion {
+                                pending_suggestions.push((i, suggestion));
                             }
                             cand.rationale = Some(v.rationale);
                             if v.validation_status == ValidationStatus::Accepted {
@@ -394,6 +374,32 @@ pub async fn validate_candidates(
             }
         };
         timing.record_queued(phase_name, &cand_id, exec_start, queue_ms, wall, &outcome);
+    }
+    // Check optional suggestions after all validators finish so git blob reads
+    // never pause in-flight futures inside `buffer_unordered` or inflate timings.
+    if let Some(head) = toolbox.reviewed_head() {
+        let mut head_blobs: HashMap<String, Option<String>> = HashMap::new();
+        for (i, suggestion) in pending_suggestions {
+            let cand = &mut candidates[i];
+            if !head_blobs.contains_key(&cand.file) {
+                let text = match crate::git::read_blob(
+                    &toolbox.repo_root,
+                    head,
+                    &cand.file,
+                    4 * 1024 * 1024,
+                )
+                .await
+                {
+                    Ok(Some(bytes)) => String::from_utf8(bytes).ok(),
+                    _ => None,
+                };
+                head_blobs.insert(cand.file.clone(), text);
+            }
+            if let Some(Some(text)) = head_blobs.get(&cand.file) {
+                cand.suggestion =
+                    crate::findings::checked_suggestion(cand, &suggestion, diff, text);
+            }
+        }
     }
     if clean {
         None
