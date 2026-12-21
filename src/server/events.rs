@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Repo {
     pub id: u64,
     /// None is an external public target, never an installation placeholder.
@@ -375,6 +375,7 @@ pub fn map_with_preferences(
         {
             let number = v["check_run"]["external_id"]
                 .as_str()
+                .and_then(|s| s.split(':').next())
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0)
                 .context("check missing PR external_id")?;

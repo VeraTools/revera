@@ -3045,6 +3045,7 @@ pub async fn check_action(s: &Server, app: &app::App, payload: &Value) -> Result
     }
     let number = check["external_id"]
         .as_str()
+        .and_then(|v| v.split(':').next())
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|n| *n > 0)
         .context("invalid check PR association")?;

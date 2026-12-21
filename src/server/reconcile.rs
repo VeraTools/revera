@@ -45,6 +45,9 @@ pub struct Installation {
     pub repo_count: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// True when the last error was an explicit access denial (403 non-rate-limit / 404).
+    #[serde(skip)]
+    pub denied: bool,
 }
 
 pub fn installation_event(event: &str, payload: &Value) -> bool {
@@ -72,8 +75,11 @@ fn permission_level(value: &str) -> u8 {
 }
 
 pub(super) async fn discover(server: &Server, app: &super::app::App) -> Result<Installations> {
+    let epoch_before = server
+        .installation_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let previous = server.installations.lock().await.clone();
-    let jwt = app.jwt()?;
+    let jwt = server.api.jwt_for(app)?;
     let registration = server
         .api
         .request(reqwest::Method::GET, "/app", &jwt, None)
@@ -166,6 +172,11 @@ pub(super) async fn discover(server: &Server, app: &super::app::App) -> Result<I
                 .iter()
                 .find(|i| i.id == Some(id))
                 .and_then(|i| i.error.clone()),
+            denied: previous
+                .installations
+                .iter()
+                .find(|i| i.id == Some(id))
+                .is_some_and(|i| i.denied),
             account,
         });
     }
@@ -211,6 +222,7 @@ pub(super) async fn discover(server: &Server, app: &super::app::App) -> Result<I
             allowed: true,
             repo_count: None,
             error: None,
+            denied: false,
         });
     }
     result
@@ -221,7 +233,16 @@ pub(super) async fn discover(server: &Server, app: &super::app::App) -> Result<I
         dashboard.preferences = preferences;
     }
     drop(dashboard);
-    *server.installations.lock().await = result.clone();
+    {
+        let mut installations = server.installations.lock().await;
+        if server
+            .installation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            == epoch_before
+        {
+            *installations = result.clone();
+        }
+    }
     server.fix_notify.notify_one();
     Ok(result)
 }
@@ -229,7 +250,7 @@ pub(super) async fn discover(server: &Server, app: &super::app::App) -> Result<I
 #[derive(Default, Serialize, Deserialize)]
 pub struct Seen(pub BTreeMap<u64, SeenRepo>);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SeenRepo {
     pub repo: Repo,
     pub pushed_at: String,
@@ -437,11 +458,19 @@ pub async fn save(server: &Server, seen: &Seen) -> Result<()> {
 
 pub(super) async fn once(server: &Server) -> Result<()> {
     let _guard = server.reconcile_lock.lock().await;
-    server.recover_checks().await?;
+    if let Err(error) = server.recover_checks().await {
+        tracing::warn!(
+            "orphan check recovery: {}",
+            crate::redact::diagnostic(&format!("{error:#}"))
+        );
+    }
     once_locked(server).await
 }
 
 pub(super) async fn evict_unapproved(server: &Server, app: &super::app::App) -> Result<()> {
+    server
+        .installation_epoch
+        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
     let mut repos: BTreeMap<_, _> = server
         .dashboard
         .lock()
@@ -484,6 +513,9 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
     let Some(app) = server.setup.lock().await.app.clone() else {
         return Ok(());
     };
+    let epoch_before = server
+        .installation_epoch
+        .load(std::sync::atomic::Ordering::Acquire);
     let mut known: BTreeMap<_, _> = server
         .seen
         .lock()
@@ -514,6 +546,7 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
     }
     let mut accounts = discover(server, &app).await?;
     let mut inventory = BTreeMap::new();
+    let mut listed_repo_ids = BTreeSet::new();
     let mut installed = 0;
     for installation in &mut accounts.installations {
         if !installation.allowed || installation.suspended {
@@ -542,10 +575,11 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
                     "GitHub access unavailable: {error:#}"
                 )));
                 installation.repo_count = None;
-                if !error
+                let denied = error
                     .downcast_ref::<super::app::ApiStatus>()
-                    .is_some_and(|status| status.denied())
-                {
+                    .is_some_and(|status| status.denied());
+                installation.denied = denied;
+                if !denied {
                     // A temporary outage is not an uninstall. Preserve the last
                     // inventory for this approved installation, without new jobs.
                     inventory.extend(
@@ -558,165 +592,282 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
                             .filter(|(_, info)| info.repo.installation == Some(id))
                             .map(|(name, info)| (name.clone(), info.clone())),
                     );
+                    // Preserve any known repo from seen/queue that wasn't in dashboard.repos yet.
+                    for repo in known.values().filter(|r| r.installation == Some(id)) {
+                        inventory.entry(repo.full_name.clone()).or_insert_with(|| {
+                            super::dashboard::RepoInfo {
+                                repo: repo.clone(),
+                                private: false,
+                                html_url: format!("https://github.com/{}", repo.full_name),
+                                has_override: false,
+                                open_prs: None,
+                            }
+                        });
+                    }
                 }
                 continue;
             }
         };
         installation.repo_count = Some(repos.len());
         installation.error = None;
-        if let Some(cached) = server
-            .installations
-            .lock()
-            .await
-            .installations
-            .iter_mut()
-            .find(|i| i.id == Some(id))
+        installation.denied = false;
         {
-            cached.error = None;
+            let mut installations = server.installations.lock().await;
+            if server
+                .installation_epoch
+                .load(std::sync::atomic::Ordering::Acquire)
+                == epoch_before
+                && let Some(cached) = installations
+                    .installations
+                    .iter_mut()
+                    .find(|i| i.id == Some(id))
+            {
+                cached.error = None;
+                cached.denied = false;
+            }
         }
         for value in repos {
-            let repo = Repo::parse(&value, id)?;
-            if let Some(previous) = known.get(&repo.id)
-                && previous.full_name != repo.full_name
-            {
-                server.remove_repo(previous.clone()).await?;
-            }
+            let repo = match Repo::parse(&value, id) {
+                Ok(repo) => repo,
+                Err(error) => {
+                    if let Some(repo_id) = value["id"].as_u64() {
+                        listed_repo_ids.insert(repo_id);
+                    }
+                    tracing::warn!(
+                        "reconcile skipping malformed repo payload: {}",
+                        crate::redact::diagnostic(&format!("{error:#}"))
+                    );
+                    continue;
+                }
+            };
             if !repo
                 .full_name
                 .split('/')
                 .next()
                 .is_some_and(|owner| owner.eq_ignore_ascii_case(&installation.account.login))
             {
-                anyhow::bail!("repository owner differs from installation account");
+                tracing::warn!(
+                    "reconcile skipping {} because owner differs from installation account {}",
+                    repo.full_name,
+                    installation.account.login
+                );
+                continue;
             }
-            let admission = server.queue.lock().await.review_admission((
-                repo.id,
-                0,
-                super::events::Source::Installed,
-            ));
-            let generation = server.pulls.lock().unwrap().generation(repo.id);
-            let prs = server
-                .api
-                .list(
-                    &format!("/repos/{}/pulls?state=open", repo.full_name),
-                    &token,
-                    None,
-                )
-                .await?;
-            server
-                .pulls
-                .lock()
-                .unwrap()
-                .listing_since(&repo, &prs, generation);
-            let queue = server.queue.lock().await;
-            let mut seen = server.seen.lock().await;
-            let before = seen.0.get(&repo.id).map(serde_json::to_value).transpose()?;
-            let (preferences, retry, retry_at) = {
-                let dashboard = server.dashboard.lock().await;
-                (
-                    dashboard.preferences.clone(),
-                    dashboard.unconfigured_reviews(&repo.full_name),
-                    dashboard
-                        .preferences
-                        .index_on_push
-                        .then(|| dashboard.index_retry_at(&repo.full_name))
-                        .flatten(),
-                )
-            };
-            let jobs = if queue.admits((repo.id, 0, super::events::Source::Installed), &admission) {
-                let observed: Vec<_> = prs
-                    .iter()
-                    .filter(|pr| {
-                        pr["number"].as_u64().is_some_and(|number| {
-                            queue.admits(
-                                (repo.id, number, super::events::Source::Installed),
-                                &admission,
-                            )
-                        })
-                    })
-                    .cloned()
-                    .collect();
-                seen.observe_with_preferences(
-                    &repo,
-                    &observed,
-                    &preferences,
-                    &retry,
-                    retry_at.is_some(),
-                )
-            } else {
-                Vec::new()
-            };
-            drop(queue);
-            // An unchanged repository needs no rewrite of the whole seen state,
-            // unless an earlier write failed and memory is ahead of disk.
-            if server
-                .seen_unsaved
-                .load(std::sync::atomic::Ordering::Relaxed)
-                || seen.0.get(&repo.id).map(serde_json::to_value).transpose()? != before
-            {
-                save(server, &seen).await?;
-            }
-            drop(seen);
-            let workspace = server.settings.data_dir.join("repos").join(&repo.full_name);
-            let reference = format!("refs/remotes/origin/{}", repo.default_branch);
-            let mut has_override = false;
-            let env = super::runner::child_env(
-                "GITHUB_TOKEN",
-                &token,
-                &server.settings.data_dir,
-                &repo.full_name,
-            );
-            if workspace.join(".git").is_dir()
-                && let Ok(sha) = crate::git::rev_parse_with_env(&workspace, &reference, &env).await
-            {
-                has_override = crate::git::read_blob_with_env(
-                    &workspace,
-                    &sha,
-                    "revera.yaml",
-                    1024 * 1024,
-                    &env,
-                )
-                .await?
-                .is_some();
-            }
-            let info = super::dashboard::RepoInfo {
-                repo: repo.clone(),
-                private: value["private"].as_bool().unwrap_or(false),
-                html_url: value["html_url"].as_str().unwrap_or("").into(),
-                has_override,
-                open_prs: Some(prs.len() as u64),
-            };
-            inventory.insert(repo.full_name.clone(), info.clone());
-            for job in jobs {
-                // Both an unadvanced push checkpoint and a failed legacy job can
-                // request an index. Neither may bypass reconcile retry backoff.
-                if matches!(job.kind, Kind::Index)
-                    && retry_at.is_some_and(|at| at > crate::timeutil::now_utc())
+            listed_repo_ids.insert(repo.id);
+            let repo_result: Result<super::dashboard::RepoInfo> = async {
+                if let Some(previous) = known.get(&repo.id)
+                    && previous.full_name != repo.full_name
                 {
-                    continue;
+                    server.remove_repo(previous.clone()).await?;
                 }
-                if matches!(job.kind, Kind::Index) && server.queue.lock().await.contains(job.key())
+                let admission = server.queue.lock().await.review_admission((
+                    repo.id,
+                    0,
+                    super::events::Source::Installed,
+                ));
+                let generation = server.pulls.lock().unwrap().generation(repo.id);
+                let prs = server
+                    .api
+                    .list(
+                        &format!("/repos/{}/pulls?state=open", repo.full_name),
+                        &token,
+                        None,
+                    )
+                    .await?;
+                server
+                    .pulls
+                    .lock()
+                    .unwrap()
+                    .listing_since(&repo, &prs, generation);
+                let open_numbers: BTreeSet<u64> =
+                    prs.iter().filter_map(|pr| pr["number"].as_u64()).collect();
+                let queue = server.queue.lock().await;
+                let mut seen = server.seen.lock().await;
+                let before = seen.0.get(&repo.id).cloned();
+                let (preferences, retry, retry_at) = {
+                    let dashboard = server.dashboard.lock().await;
+                    (
+                        dashboard.preferences.clone(),
+                        dashboard.unconfigured_reviews(&repo.full_name),
+                        dashboard
+                            .preferences
+                            .index_on_push
+                            .then(|| dashboard.index_retry_at(&repo.full_name))
+                            .flatten(),
+                    )
+                };
+                let jobs =
+                    if queue.admits((repo.id, 0, super::events::Source::Installed), &admission) {
+                        let observed: Vec<_> = prs
+                            .iter()
+                            .filter(|pr| {
+                                pr["number"].as_u64().is_some_and(|number| {
+                                    queue.admits(
+                                        (repo.id, number, super::events::Source::Installed),
+                                        &admission,
+                                    )
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        let jobs = seen.observe_with_preferences(
+                            &repo,
+                            &observed,
+                            &preferences,
+                            &retry,
+                            retry_at.is_some(),
+                        );
+                        // Prune closed/merged PR checkpoints so seen.json stays bounded.
+                        if let Some(known_repo) = seen.0.get_mut(&repo.id) {
+                            known_repo.heads.retain(|number, _| {
+                                open_numbers.contains(number)
+                                    || queue.contains((
+                                        repo.id,
+                                        *number,
+                                        super::events::Source::Installed,
+                                    ))
+                                    || !queue.admits(
+                                        (repo.id, *number, super::events::Source::Installed),
+                                        &admission,
+                                    )
+                            });
+                            known_repo
+                                .base_refs
+                                .retain(|number, _| known_repo.heads.contains_key(number));
+                        }
+                        jobs
+                    } else {
+                        Vec::new()
+                    };
+                drop(queue);
+                // An unchanged repository needs no rewrite of the whole seen state,
+                // unless an earlier write failed and memory is ahead of disk.
+                if server
+                    .seen_unsaved
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    || seen.0.get(&repo.id) != before.as_ref()
                 {
-                    continue;
-                }
-                if matches!(job.kind, Kind::Index)
-                    && index_head_current(server, &repo, &token).await
-                {
-                    let mut seen = server.seen.lock().await;
-                    if let Some(known) = seen.0.get_mut(&repo.id) {
-                        known.pushed_at.clone_from(&repo.pushed_at);
-                    }
                     save(server, &seen).await?;
-                    continue;
                 }
-                server.enqueue_reconcile(job, &admission).await;
+                drop(seen);
+                let workspace = server.settings.data_dir.join("repos").join(&repo.full_name);
+                let reference = format!("refs/remotes/origin/{}", repo.default_branch);
+                let mut has_override = false;
+                if workspace.join(".git").is_dir() {
+                    // Partial clones (`--filter=blob:none`) may lazy-fetch `revera.yaml`
+                    // from origin, so keep git auth env scoped to cloned repos.
+                    let env = super::runner::child_env(
+                        "GITHUB_TOKEN",
+                        &token,
+                        &server.settings.data_dir,
+                        &repo.full_name,
+                    );
+                    if let Ok(sha) =
+                        crate::git::rev_parse_with_env(&workspace, &reference, &env).await
+                    {
+                        has_override = crate::git::read_blob_with_env(
+                            &workspace,
+                            &sha,
+                            "revera.yaml",
+                            1024 * 1024,
+                            &env,
+                        )
+                        .await?
+                        .is_some();
+                    }
+                }
+                let info = super::dashboard::RepoInfo {
+                    repo: repo.clone(),
+                    private: value["private"].as_bool().unwrap_or(false),
+                    html_url: value["html_url"].as_str().unwrap_or("").into(),
+                    has_override,
+                    open_prs: Some(prs.len() as u64),
+                };
+                for job in jobs {
+                    // Both an unadvanced push checkpoint and a failed legacy job can
+                    // request an index. Neither may bypass reconcile retry backoff.
+                    if matches!(job.kind, Kind::Index)
+                        && retry_at.is_some_and(|at| at > crate::timeutil::now_utc())
+                    {
+                        continue;
+                    }
+                    if matches!(job.kind, Kind::Index)
+                        && server.queue.lock().await.contains(job.key())
+                    {
+                        continue;
+                    }
+                    if matches!(job.kind, Kind::Index)
+                        && index_head_current(server, &repo, &token).await
+                    {
+                        let mut seen = server.seen.lock().await;
+                        if let Some(known) = seen.0.get_mut(&repo.id) {
+                            known.pushed_at.clone_from(&repo.pushed_at);
+                        }
+                        save(server, &seen).await?;
+                        continue;
+                    }
+                    if server
+                        .installation_epoch
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        != epoch_before
+                    {
+                        break;
+                    }
+                    server.enqueue_reconcile(job, &admission).await;
+                }
+                server.notify.notify_one();
+                Ok(info)
             }
-            server.notify.notify_one();
+            .await;
+            match repo_result {
+                Ok(info) => {
+                    inventory.insert(repo.full_name.clone(), info);
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        "reconcile failed for {}: {}",
+                        repo.full_name,
+                        crate::redact::diagnostic(&format!("{error:#}"))
+                    );
+                    // Preserve previous or fallback inventory entry: this repo
+                    // was returned by /installation/repositories, so a per-repo
+                    // PR-listing failure must not evict it as uninstalled.
+                    let existing = server
+                        .dashboard
+                        .lock()
+                        .await
+                        .repos
+                        .get(&repo.full_name)
+                        .cloned();
+                    let fallback = existing.unwrap_or_else(|| super::dashboard::RepoInfo {
+                        repo: repo.clone(),
+                        private: value["private"].as_bool().unwrap_or(false),
+                        html_url: value["html_url"].as_str().unwrap_or("").into(),
+                        has_override: false,
+                        open_prs: None,
+                    });
+                    inventory.insert(repo.full_name.clone(), fallback);
+                }
+            }
         }
+    }
+    // If an installation removal, suspension, or revocation landed while this
+    // reconcile pass was in flight, do not overwrite live state with a stale
+    // snapshot; schedule a fresh reconcile instead.
+    if server
+        .installation_epoch
+        .load(std::sync::atomic::Ordering::Acquire)
+        != epoch_before
+    {
+        server.request_reconcile();
+        return Ok(());
     }
     let removed: Vec<_> = known
         .into_values()
-        .filter(|repo| !inventory.values().any(|info| info.repo.id == repo.id))
+        .filter(|repo| {
+            !listed_repo_ids.contains(&repo.id)
+                && !inventory.values().any(|info| info.repo.id == repo.id)
+        })
         .collect();
     // The per-repository retry above never runs on an empty inventory.
     if server
@@ -726,29 +877,54 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
         save(server, &*server.seen.lock().await).await?;
     }
     for repo in removed {
+        if server
+            .installation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != epoch_before
+        {
+            server.request_reconcile();
+            return Ok(());
+        }
         server.remove_repo(repo).await?;
     }
-    server
-        .pulls
-        .lock()
-        .unwrap()
-        .retain_repos(&inventory.values().map(|info| info.repo.id).collect());
-    let mut dashboard = server.dashboard.lock().await;
-    super::dashboard::write_inventory(&server.settings.data_dir, installed, &inventory)?;
-    dashboard.installations = installed;
-    dashboard.repos = inventory;
-    let errors: Vec<_> = accounts
-        .installations
-        .iter()
-        .filter_map(|i| i.error.as_deref())
+    let retained_ids: BTreeSet<u64> = inventory
+        .values()
+        .map(|info| info.repo.id)
+        .chain(listed_repo_ids)
         .collect();
-    dashboard.github = if errors.is_empty() {
-        serde_json::json!({"ok": true})
-    } else {
-        serde_json::json!({"ok": false, "error": errors.join("; ")})
-    };
-    drop(dashboard);
-    *server.installations.lock().await = accounts;
+    // Re-check installation_epoch atomically under both live inventory locks
+    // (consistent lock order: installations -> dashboard) so a concurrent
+    // removal or suspension webhook cannot be overwritten by a stale snapshot.
+    {
+        let mut installations = server.installations.lock().await;
+        let mut dashboard = server.dashboard.lock().await;
+        if server
+            .installation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+            != epoch_before
+        {
+            drop(dashboard);
+            drop(installations);
+            server.request_reconcile();
+            return Ok(());
+        }
+        server.pulls.lock().unwrap().retain_repos(&retained_ids);
+        super::dashboard::write_inventory(&server.settings.data_dir, installed, &inventory)?;
+        dashboard.installations = installed;
+        dashboard.repos = inventory;
+        let errors: Vec<_> = accounts
+            .installations
+            .iter()
+            .filter_map(|i| i.error.as_deref())
+            .collect();
+        dashboard.github = if errors.is_empty() {
+            serde_json::json!({"ok": true})
+        } else {
+            serde_json::json!({"ok": false, "error": errors.join("; ")})
+        };
+        *installations = accounts;
+    }
+    *server.stage_cache.lock().await = None;
     let _ = server.events.send(("repos", serde_json::json!({})));
     Ok(())
 }

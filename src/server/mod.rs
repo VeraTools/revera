@@ -85,6 +85,20 @@ pub(super) struct Server {
     /// The in-memory seen state has a change whose write to disk failed.
     seen_unsaved: std::sync::atomic::AtomicBool,
     reconcile_request: watch::Sender<u64>,
+    /// Monotonically bumped on installation deletion/suspension/revocation so an
+    /// in-flight reconcile pass cannot commit a stale snapshot over live removals.
+    installation_epoch: std::sync::atomic::AtomicU64,
+    /// Per-user minimum session epoch (lowercased login -> min valid epoch +
+    /// expiry), persisted under `data_dir` and bumped on logout so previously
+    /// issued stateless cookies stay revoked across restarts.
+    session_epochs: std::sync::Mutex<std::collections::HashMap<String, auth::SessionEpoch>>,
+    /// Bounded FIFO + set of recent `X-GitHub-Delivery` IDs for deduplicating
+    /// redelivered forced-rerun webhooks (`check_run` `rerequested`).
+    deliveries: std::sync::Mutex<(std::collections::VecDeque<String>, HashSet<String>)>,
+    /// Per-server cache of live PR head SHAs for review staleness checks.
+    head_cache: Mutex<api::HeadCache>,
+    /// Cached setup stage for unauthenticated `GET /api/session`.
+    stage_cache: Mutex<Option<(api::StageKey, &'static str)>>,
     /// One refresh shared by concurrent first sign-ins (see `auth::callback`).
     sign_in_refresh: std::sync::Mutex<Option<auth::Refresh>>,
     installations: Mutex<reconcile::Installations>,
@@ -156,7 +170,7 @@ impl Server {
             let installations = self.installations.lock().await;
             if !installations.install_url.is_empty()
                 && !installations.installations.iter().any(|i| {
-                    i.id == job.repo.installation && i.allowed && !i.suspended && i.error.is_none()
+                    i.id == job.repo.installation && i.allowed && !i.suspended && !i.denied
                 })
             {
                 return false;
@@ -293,6 +307,45 @@ impl Server {
     fn request_reconcile(&self) {
         self.reconcile_request
             .send_modify(|generation| *generation = generation.wrapping_add(1));
+    }
+
+    async fn cancel_job_id(&self, id: &str) -> Result<bool> {
+        let mut queue = self.queue.lock().await;
+        if let Some(key) = queue
+            .pending
+            .iter()
+            .find(|(_, j)| j.id == id)
+            .map(|(k, _)| *k)
+        {
+            let job = queue.pending.remove(&key).expect("pending job exists");
+            let has_other_active = queue.running.contains_key(&key);
+            drop(queue);
+            self.transition(&job, "cancelled", Some("cancelled".into()))
+                .await?;
+            if !has_other_active {
+                fixes::invalidate(self, key.0, key.2, Some(key.1), "review cancelled").await?;
+            }
+            return Ok(true);
+        }
+        if let Some(key) = queue
+            .running
+            .iter()
+            .find(|(_, r)| r.job.id == id)
+            .map(|(k, _)| *k)
+        {
+            let running = queue.running.get(&key).expect("running job exists");
+            let _ = running.cancel.send(true);
+            let job = running.job.clone();
+            let has_pending = queue.pending.contains_key(&key);
+            drop(queue);
+            self.transition(&job, "cancelled", Some("cancelled".into()))
+                .await?;
+            if !has_pending {
+                fixes::invalidate(self, key.0, key.2, Some(key.1), "review cancelled").await?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     async fn close(&self, key: events::Key) -> Result<()> {
@@ -487,10 +540,20 @@ fn read_config(settings: &Settings, path: &Path) -> Result<Option<String>> {
     }
 }
 
+#[cfg(test)]
 async fn initialize(
+    settings: Settings,
+    runner: runner::Runner,
+    api: app::Api,
+) -> Result<Arc<Server>> {
+    initialize_inner(settings, runner, api, true).await
+}
+
+async fn initialize_inner(
     mut settings: Settings,
     runner: runner::Runner,
     api: app::Api,
+    recover_sync: bool,
 ) -> Result<Arc<Server>> {
     let url = url::Url::parse(&settings.public_url).context("invalid --public-url")?;
     if url.scheme() != "https"
@@ -602,6 +665,7 @@ async fn initialize(
     dashboard.preferences.external.validate()?;
     dashboard.preferences.fixes.validate()?;
     let fixes = fixes::Store::load(&settings.data_dir)?;
+    let session_epochs = auth::load_session_epochs(&settings.data_dir)?;
     let server = Arc::new(Server {
         settings,
         config,
@@ -624,6 +688,11 @@ async fn initialize(
         reconcile_lock: Mutex::new(()),
         seen_unsaved: std::sync::atomic::AtomicBool::new(false),
         reconcile_request: watch::channel(0).0,
+        installation_epoch: std::sync::atomic::AtomicU64::new(0),
+        session_epochs: std::sync::Mutex::new(session_epochs),
+        deliveries: std::sync::Mutex::new((std::collections::VecDeque::new(), HashSet::new())),
+        head_cache: Mutex::new(api::HeadCache::new()),
+        stage_cache: Mutex::new(None),
         sign_in_refresh: std::sync::Mutex::new(None),
         installations: Mutex::new(reconcile::Installations::default()),
         fixes: Mutex::new(fixes),
@@ -632,7 +701,7 @@ async fn initialize(
         pulls: std::sync::Mutex::new(pulls::Cache::default()),
         playbook: Mutex::new(()),
     });
-    if let Err(error) = server.recover_checks().await {
+    if recover_sync && let Err(error) = server.recover_checks().await {
         tracing::warn!(
             "orphan check recovery: {}",
             crate::redact::diagnostic(&error.to_string())
@@ -645,8 +714,17 @@ pub async fn serve(settings: Settings) -> Result<()> {
     let api = app::Api::new(
         std::env::var("GITHUB_API_URL").unwrap_or_else(|_| "https://api.github.com".into()),
     )?;
-    let server = initialize(settings, runner::Runner::current()?, api).await?;
+    let server = initialize_inner(settings, runner::Runner::current()?, api, false).await?;
     let listener = tokio::net::TcpListener::bind(server.settings.listen).await?;
+    let recovery = server.clone();
+    tokio::spawn(async move {
+        if let Err(error) = recovery.recover_checks().await {
+            tracing::warn!(
+                "orphan check recovery: {}",
+                crate::redact::diagnostic(&error.to_string())
+            );
+        }
+    });
     serve_until(
         server,
         listener,
@@ -796,22 +874,31 @@ struct SetupQuery {
     state: String,
 }
 
-async fn callback(State(server): State<Arc<Server>>, Query(query): Query<SetupQuery>) -> Response {
-    let mut setup = server.setup.lock().await;
-    if setup.app.is_some() {
-        return StatusCode::NOT_FOUND.into_response();
-    }
-    if !setup
-        .token
-        .as_ref()
-        .is_some_and(|t| app::token_matches(t, &query.state))
-        || query.code.is_empty()
-        || !query
-            .code
-            .bytes()
-            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+async fn callback(
+    State(server): State<Arc<Server>>,
+    headers: HeaderMap,
+    Query(query): Query<SetupQuery>,
+) -> Response {
     {
-        return StatusCode::UNAUTHORIZED.into_response();
+        let setup = server.setup.lock().await;
+        if setup.app.is_some() {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        let valid_state = auth::setup_nonce(&server, &headers)
+            .is_some_and(|nonce| app::token_matches(&nonce, &query.state))
+            || setup
+                .token
+                .as_ref()
+                .is_some_and(|t| app::token_matches(t, &query.state));
+        if !valid_state
+            || query.code.is_empty()
+            || !query
+                .code
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
     }
     let result: Result<app::App> = async {
         let value = server
@@ -824,19 +911,33 @@ async fn callback(State(server): State<Arc<Server>>, Query(query): Query<SetupQu
             )
             .await?;
         let app = app::App::from_conversion(&value)?;
-        crate::fsutil::write_secret_atomic(
-            &server.settings.data_dir,
-            "app.json",
-            &serde_json::to_vec_pretty(&app)?,
-        )?;
         Ok(app)
     }
     .await;
     match result {
         Ok(app) => {
+            let mut setup = server.setup.lock().await;
+            if setup.app.is_some() {
+                return StatusCode::NOT_FOUND.into_response();
+            }
+            if let Err(e) = (|| -> Result<()> {
+                crate::fsutil::write_secret_atomic(
+                    &server.settings.data_dir,
+                    "app.json",
+                    &serde_json::to_vec_pretty(&app)?,
+                )
+            })() {
+                tracing::warn!(
+                    "app setup failed: {}",
+                    crate::redact::diagnostic(&format!("{e:#}"))
+                );
+                return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+            }
             let redirect = format!("{}/auth/login", server.settings.public_url);
             setup.app = Some(app);
             setup.token = None;
+            drop(setup);
+            *server.stage_cache.lock().await = None;
             if let Err(e) = std::fs::remove_file(server.settings.data_dir.join("setup-token")) {
                 tracing::warn!(
                     "cannot delete setup token: {}",
@@ -880,6 +981,14 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     // Lifecycle events from unapproved installers can refresh account status,
     // but must never reach the job mapper (or expose their repositories).
     if reconcile::installation_event(event, &payload) {
+        if matches!(
+            payload["action"].as_str(),
+            Some("deleted" | "removed" | "suspend")
+        ) {
+            server
+                .installation_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
         if event == "installation"
             && matches!(payload["action"].as_str(), Some("deleted" | "suspend"))
         {
@@ -977,10 +1086,33 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     } else {
         events::map_with_preferences(event, &payload, app.id, &preferences)
     };
-    let Ok(event) = mapped else {
+    let Ok(mapped_event) = mapped else {
         return StatusCode::BAD_REQUEST;
     };
-    if let events::Event::Job(job) = &event
+    let delivery_id = if matches!(mapped_event, events::Event::Rerequest(_, _))
+        && let Some(delivery) = headers
+            .get("X-GitHub-Delivery")
+            .and_then(|h| h.to_str().ok())
+            .filter(|s| !s.is_empty() && s.len() <= 128)
+    {
+        let mut deliveries = server
+            .deliveries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !deliveries.1.insert(delivery.to_owned()) {
+            return StatusCode::ACCEPTED;
+        }
+        deliveries.0.push_back(delivery.to_owned());
+        while deliveries.0.len() > 4096 {
+            if let Some(old) = deliveries.0.pop_front() {
+                deliveries.1.remove(&old);
+            }
+        }
+        Some(delivery.to_owned())
+    } else {
+        None
+    };
+    if let events::Event::Job(job) = &mapped_event
         && matches!(job.kind, events::Kind::Index)
     {
         let sha = if job.trigger == "pull_request" {
@@ -996,19 +1128,28 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     }
     // Apply ordinary queue mutations in delivery order; only API work is detached.
     if matches!(
-        event,
+        mapped_event,
         events::Event::Rerequest(_, _) | events::Event::Mention(_)
     ) {
         let server = server.clone();
         tokio::spawn(async move {
-            if let Err(e) = server.handle(&app, event).await {
+            if let Err(e) = server.handle(&app, mapped_event).await {
+                if let Some(id) = delivery_id {
+                    let mut deliveries = server
+                        .deliveries
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if deliveries.1.remove(&id) {
+                        deliveries.0.retain(|existing| existing != &id);
+                    }
+                }
                 tracing::warn!(
                     "webhook work failed: {}",
                     crate::redact::diagnostic(&format!("{e:#}"))
                 );
             }
         });
-    } else if let Err(e) = server.handle(&app, event).await {
+    } else if let Err(e) = server.handle(&app, mapped_event).await {
         tracing::warn!(
             "webhook work failed: {}",
             crate::redact::diagnostic(&format!("{e:#}"))

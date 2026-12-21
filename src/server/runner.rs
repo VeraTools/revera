@@ -13,7 +13,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncRead, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::Command,
     sync::{Mutex, watch},
 };
@@ -112,32 +112,188 @@ fn isolated(command: &mut Command) {
     command.process_group(0);
 }
 
-type Log = Arc<Mutex<std::fs::File>>;
+struct LogState {
+    file: tokio::fs::File,
+    bytes: usize,
+    truncated: bool,
+    last_error: Option<String>,
+}
+
+type Log = Arc<Mutex<LogState>>;
+
+const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
+const MAX_LOG_FILE_BYTES: usize = 4 * 1024 * 1024;
+const LINE_TRUNCATED_MARKER: &[u8] = b" [line truncated]\n";
+const LOG_TRUNCATED_MARKER: &[u8] = b"\n[log truncated after 4 MiB]\n";
+const MIN_REDACT_LOOKAHEAD: usize = 4 * 1024;
+const MAX_REDACT_LOOKAHEAD: usize = 64 * 1024;
+const PEM_SCAN_OVERLAP: usize = 128;
+
+impl LogState {
+    fn from_std(file: std::fs::File) -> Self {
+        Self {
+            file: tokio::fs::File::from_std(file),
+            bytes: 0,
+            truncated: false,
+            last_error: None,
+        }
+    }
+
+    fn record_error_line(&mut self, line: &str) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Error:") || trimmed.starts_with("error:") {
+            self.last_error = Some(
+                crate::redact::diagnostic(trimmed)
+                    .chars()
+                    .take(300)
+                    .collect(),
+            );
+        }
+    }
+
+    async fn flush(&mut self) -> Result<()> {
+        self.file.flush().await?;
+        Ok(())
+    }
+
+    async fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
+        if self.truncated {
+            return Ok(());
+        }
+        let body_limit = MAX_LOG_FILE_BYTES - LOG_TRUNCATED_MARKER.len();
+        if self.bytes.saturating_add(bytes.len()) > body_limit {
+            let remaining = body_limit.saturating_sub(self.bytes);
+            if remaining > 0 {
+                self.file.write_all(&bytes[..remaining]).await?;
+                self.bytes += remaining;
+            }
+            self.file.write_all(LOG_TRUNCATED_MARKER).await?;
+            self.bytes += LOG_TRUNCATED_MARKER.len();
+            self.truncated = true;
+            return Ok(());
+        }
+        self.file.write_all(bytes).await?;
+        self.bytes += bytes.len();
+        Ok(())
+    }
+}
 
 pub const UNCONFIGURED: &str = "models are not configured yet";
 
-async fn pump(input: impl AsyncRead + Unpin, log: Log) -> Result<()> {
-    use std::io::Write;
-    let mut reader = BufReader::new(input);
-    let mut line = String::new();
-    let mut pem = false;
+struct PemTracker {
+    in_pem: bool,
+    line_touched_pem: bool,
+    tail: Vec<u8>,
+}
+
+impl PemTracker {
+    fn new() -> Self {
+        Self {
+            in_pem: false,
+            line_touched_pem: false,
+            tail: Vec::new(),
+        }
+    }
+
+    fn start_line(&mut self) {
+        self.line_touched_pem = self.in_pem;
+        self.tail.clear();
+    }
+
+    fn feed(&mut self, chunk: &[u8]) {
+        static PEM_RE: std::sync::OnceLock<regex::bytes::Regex> = std::sync::OnceLock::new();
+        let re = PEM_RE.get_or_init(|| {
+            regex::bytes::Regex::new(r"-----(BEGIN|END) [A-Z0-9 ]*PRIVATE KEY-----")
+                .expect("valid PEM delimiter regex")
+        });
+        let old_len = self.tail.len();
+        self.tail.extend_from_slice(chunk);
+        for cap in re.captures_iter(&self.tail) {
+            if let Some(m) = cap.get(0)
+                && m.end() > old_len
+            {
+                if cap.get(1).is_some_and(|k| k.as_bytes() == b"BEGIN") {
+                    self.in_pem = true;
+                    self.line_touched_pem = true;
+                } else {
+                    self.in_pem = false;
+                }
+            }
+        }
+        if self.tail.len() > PEM_SCAN_OVERLAP {
+            let drain = self.tail.len() - PEM_SCAN_OVERLAP;
+            self.tail.drain(..drain);
+        }
+    }
+}
+
+async fn read_bounded_line(
+    reader: &mut BufReader<impl AsyncRead + Unpin>,
+    buf: &mut Vec<u8>,
+    keep_cap: usize,
+    pem: &mut PemTracker,
+) -> std::io::Result<usize> {
+    buf.clear();
+    pem.start_line();
+    let mut total = 0usize;
     loop {
-        line.clear();
-        if reader.read_line(&mut line).await? == 0 {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let (consume, done) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        let slice = &available[..consume];
+        pem.feed(slice);
+        if buf.len() < keep_cap {
+            let take = consume.min(keep_cap - buf.len());
+            buf.extend_from_slice(&slice[..take]);
+        }
+        reader.consume(consume);
+        total += consume;
+        if done {
+            return Ok(total);
+        }
+    }
+}
+
+async fn pump(input: impl AsyncRead + Unpin, log: Log) -> Result<()> {
+    let mut reader = BufReader::new(input);
+    let mut raw = Vec::new();
+    let mut pem = PemTracker::new();
+    let keep_limit = MAX_LOG_LINE_BYTES - LINE_TRUNCATED_MARKER.len();
+    loop {
+        let lookahead =
+            crate::redact::max_secret_len().clamp(MIN_REDACT_LOOKAHEAD, MAX_REDACT_LOOKAHEAD);
+        let total =
+            read_bounded_line(&mut reader, &mut raw, keep_limit + lookahead, &mut pem).await?;
+        if total == 0 {
             break;
         }
-        if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
-            pem = true;
-        }
-        let text = if pem {
+        let text: std::borrow::Cow<'_, str> = if pem.line_touched_pem {
             "[REDACTED]\n".into()
+        } else if total > MAX_LOG_LINE_BYTES {
+            let mut prefix_end = keep_limit.min(raw.len());
+            while prefix_end > 0 && prefix_end < raw.len() && (raw[prefix_end] & 0xC0) == 0x80 {
+                prefix_end -= 1;
+            }
+            let prefix = String::from_utf8_lossy(&raw[..prefix_end]);
+            let tail = String::from_utf8_lossy(&raw[prefix_end..]);
+            let mut combined = String::with_capacity(prefix.len() + tail.len());
+            combined.push_str(&prefix);
+            combined.push_str(&tail);
+            let mut redacted = crate::redact::text_prefix(&combined, prefix.len());
+            redacted.push_str(std::str::from_utf8(LINE_TRUNCATED_MARKER).unwrap());
+            redacted.into()
         } else {
-            crate::redact::text(&line)
+            let line = String::from_utf8_lossy(&raw);
+            crate::redact::text(&line).into_owned().into()
         };
-        log.lock().await.write_all(text.as_bytes())?;
-        if line.contains("-----END ") && line.contains("PRIVATE KEY-----") {
-            pem = false;
-        }
+        let mut state = log.lock().await;
+        state.record_error_line(&text);
+        state.write_bytes(text.as_bytes()).await?;
     }
     Ok(())
 }
@@ -199,20 +355,18 @@ where
             && ws.join(".git").is_dir()
             && let Err(error) = clear_checkout_locks(ws)
         {
-            use std::io::Write;
-            writeln!(
-                log.lock().await,
-                "could not clear stale Git locks: {}",
+            let msg = format!(
+                "could not clear stale Git locks: {}\n",
                 crate::redact::diagnostic(&format!("{error:#}"))
-            )?;
+            );
+            log.lock().await.write_bytes(msg.as_bytes()).await?;
         }
         let seconds = if attempt == 1 { 3 } else { 10 };
-        use std::io::Write;
-        writeln!(
-            log.lock().await,
-            "{label} {operation} failed; retrying in {seconds}s (attempt {} of 3)",
+        let msg = format!(
+            "{label} {operation} failed; retrying in {seconds}s (attempt {} of 3)\n",
             attempt + 1
-        )?;
+        );
+        log.lock().await.write_bytes(msg.as_bytes()).await?;
         tokio::time::sleep(if cfg!(test) {
             Duration::ZERO
         } else {
@@ -551,6 +705,21 @@ async fn execute_external(
         log.clone(),
     )
     .await?;
+    // Keep external/private review state outside the git checkout so untrusted
+    // PR trees cannot spoof .revera/state.json and git clean never wipes prior
+    // private review history across follow-up runs.
+    clear_checkout_state(&ws)?;
+    let _state_cleanup = CheckoutStateGuard(ws.clone());
+    let checkout_dir = ws.join(".revera");
+    let checkout_state = checkout_dir.join("state.json");
+    let trusted_state_dir = server.settings.data_dir.join(&relative);
+    let trusted_state_name = format!("pull-{number}-state.json");
+    let trusted_state = trusted_state_dir.join(&trusted_state_name);
+    crate::fsutil::check_regular_target(&trusted_state)?;
+    if trusted_state.exists() {
+        let bytes = std::fs::read(&trusted_state)?;
+        crate::fsutil::write_output(&server.settings.data_dir, &checkout_state, &bytes)?;
+    }
     let event = execution.report.parent().unwrap().join("event.json");
     let mut value = job.event();
     value["repository"]["private"] = json!(false);
@@ -591,7 +760,53 @@ async fn execute_external(
         command.arg("--profile").arg(profile);
     }
     review_playbook(server, &mut command)?;
-    logged(&mut command, log).await
+    let exit = logged(&mut command, log).await?;
+    if std::fs::symlink_metadata(&checkout_dir).is_ok_and(|meta| meta.file_type().is_dir())
+        && std::fs::symlink_metadata(&checkout_state).is_ok_and(|meta| meta.file_type().is_file())
+        && let Ok(bytes) = std::fs::read(&checkout_state)
+    {
+        let redacted = crate::redact::text(&String::from_utf8_lossy(&bytes)).into_owned();
+        if let Err(error) = crate::fsutil::write_atomic_in(
+            &trusted_state_dir,
+            &trusted_state_name,
+            redacted.as_bytes(),
+        ) {
+            tracing::warn!(
+                "external review state save: {}",
+                crate::redact::diagnostic(&format!("{error:#}"))
+            );
+        }
+    }
+    Ok(exit)
+}
+
+/// Remove `.revera/state.json` inside a PR checkout without following symlinks
+/// in `.revera` (unlinking a symlinked `.revera` itself rather than its target).
+fn clear_checkout_state(ws: &Path) -> Result<()> {
+    let checkout_dir = ws.join(".revera");
+    match std::fs::symlink_metadata(&checkout_dir) {
+        Ok(meta) if meta.file_type().is_symlink() || meta.file_type().is_file() => {
+            std::fs::remove_file(&checkout_dir)?;
+            return Ok(());
+        }
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let checkout_state = checkout_dir.join("state.json");
+    if std::fs::symlink_metadata(&checkout_state).is_ok() {
+        let _ = std::fs::remove_file(&checkout_state);
+    }
+    Ok(())
+}
+
+struct CheckoutStateGuard(PathBuf);
+
+impl Drop for CheckoutStateGuard {
+    fn drop(&mut self) {
+        let _ = clear_checkout_state(&self.0);
+    }
 }
 
 /// Both review launch paths use operator files; index commands never do.
@@ -618,10 +833,6 @@ async fn execute(
 ) -> Result<i32> {
     let relative = PathBuf::from("repos").join(&job.repo.full_name);
     let ws = crate::fsutil::ensure_dir(&server.settings.data_dir, &relative)?;
-    if matches!(job.kind, Kind::Remove) {
-        std::fs::remove_dir_all(&ws)?;
-        return Ok(0);
-    }
     execution.token = server
         .api
         .installation_token(
@@ -640,6 +851,15 @@ async fn execute(
         if !crate::git::is_oid(head) {
             bail!("PR has invalid commit ids");
         }
+        server
+            .patch_job(&job.id, |summary| {
+                summary.check_creating = Some(super::dashboard::CheckCreating {
+                    repo: job.repo.clone(),
+                    head_sha: head.to_owned(),
+                    pr: *number,
+                });
+            })
+            .await?;
         let response = server
             .api
             .request(
@@ -648,7 +868,7 @@ async fn execute(
                 &execution.token,
                 Some(json!({
                     "name": "Revera", "head_sha": head,
-                    "status": "in_progress", "external_id": number.to_string()
+                    "status": "in_progress", "external_id": format!("{number}:{}", job.id)
                 })),
             )
             .await?;
@@ -659,6 +879,7 @@ async fn execute(
         server
             .patch_job(&job.id, |summary| {
                 summary.check_run_url = response["html_url"].as_str().map(str::to_owned);
+                summary.check_creating = None;
                 summary.check = Some(super::dashboard::CheckRecovery {
                     id: check,
                     repo: job.repo.clone(),
@@ -706,11 +927,17 @@ async fn execute(
             git(
                 &ws,
                 &env,
-                &["fetch", "origin", &format!("refs/pull/{number}/head")],
+                &[
+                    "fetch",
+                    "--no-tags",
+                    "origin",
+                    &format!("refs/pull/{number}/head"),
+                    head,
+                    base,
+                ],
                 log.clone(),
             )
             .await?;
-            git(&ws, &env, &["fetch", "origin", head, base], log.clone()).await?;
             (head.to_string(), base.to_string())
         }
         Kind::Index => {
@@ -792,8 +1019,12 @@ async fn execute(
             if *force {
                 command.arg("--force");
             }
+            let mut effective_cfg = cfg.clone();
             if let Some(profile) = job.mode.profile() {
                 command.arg("--profile").arg(profile);
+                if effective_cfg.apply_profile(profile).is_ok() {
+                    register_cfg_secrets(&effective_cfg);
+                }
             }
             review_playbook(server, &mut command)?;
             let preference = server
@@ -814,7 +1045,7 @@ async fn execute(
                 // instead of failing the review, after redaction so a cut
                 // cannot split a secret
                 let notes = crate::redact::text(notes.trim()).into_owned();
-                let fitted = crate::guidance::fit_notes(&cfg.review.notes, &notes);
+                let fitted = crate::guidance::fit_notes(&effective_cfg.review.notes, &notes);
                 if fitted.len() < notes.len() {
                     tracing::warn!(
                         "{}: repository notes trimmed to fit the 8000-character notes limit",
@@ -875,7 +1106,11 @@ fn prepare_job(server: &Server, job: &Job) -> Result<(PathBuf, Log, Execution)> 
         report: dir.join("report.json"),
         indexed_sha: None,
     };
-    Ok((dir, Arc::new(Mutex::new(file)), execution))
+    Ok((
+        dir,
+        Arc::new(Mutex::new(LogState::from_std(file))),
+        execution,
+    ))
 }
 
 async fn cancellation(mut cancel: watch::Receiver<bool>) {
@@ -906,12 +1141,11 @@ async fn bounded_execute(
                 Err(_) => "job exceeded 55 minute limit".into(),
                 _ => unreachable!(),
             };
-            use std::io::Write;
-            writeln!(
-                log.lock().await,
-                "error: {}",
-                crate::redact::diagnostic(&message)
-            )?;
+            let msg = format!("error: {}\n", crate::redact::diagnostic(&message));
+            let mut state = log.lock().await;
+            state.record_error_line(&msg);
+            state.write_bytes(msg.as_bytes()).await?;
+            state.flush().await?;
             Ok(1)
         }
     }
@@ -921,20 +1155,21 @@ async fn complete_check(
     server: &Server,
     job: &Job,
     execution: &Execution,
+    report: Option<&Value>,
+    log_reason: Option<&str>,
     exit: i32,
     cancelled: bool,
 ) -> Result<()> {
     let Some(check) = execution.check else {
         return Ok(());
     };
-    let report = std::fs::read(&execution.report)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
-    let (conclusion, title, mut summary) = conclusion(exit, report.as_ref(), cancelled);
+    let (conclusion, title, mut summary) = conclusion(exit, report, cancelled);
     if conclusion == "failure" && report.is_none() {
+        let reason = log_reason
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("process exited with status {exit}"));
         summary = format!(
-            "Review failed: {}. Details: {}",
-            failure_reason(&execution.report.with_file_name("log.txt"), exit),
+            "Review failed: {reason}. Details: {}",
             review_url(server, job)
         );
     }
@@ -946,7 +1181,7 @@ async fn complete_check(
     });
     if !cancelled
         && exit == 0
-        && report.as_ref().is_some_and(|r| {
+        && report.is_some_and(|r| {
             r["status"] == "complete"
                 && (accepted_findings(r).next().is_some()
                     || !super::api::report_carried(r).is_empty())
@@ -996,17 +1231,51 @@ async fn record_finish(
     Ok(())
 }
 
+fn remove_if_present(root: &Path, relative: &Path) -> Result<()> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            std::path::Component::Normal(part) => {
+                current.push(part);
+                match std::fs::symlink_metadata(&current) {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        bail!("refusing to follow symlink at {}", current.display());
+                    }
+                    Ok(_) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            _ => bail!("invalid relative path {}", relative.display()),
+        }
+    }
+    match std::fs::remove_dir_all(&current) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) -> Result<()> {
     if matches!(job.kind, Kind::Remove) {
-        let path = Path::new("repos").join(&job.repo.full_name);
-        let ws = crate::fsutil::ensure_dir(&server.settings.data_dir, &path)?;
-        std::fs::remove_dir_all(ws)?;
-        server
-            .dashboard
-            .lock()
-            .await
-            .repos
-            .remove(&job.repo.full_name);
+        let data_dir = server.settings.data_dir.clone();
+        let full_name = job.repo.full_name.clone();
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            remove_if_present(&data_dir, &Path::new("repos").join(&full_name))?;
+            remove_if_present(&data_dir, &Path::new("cache").join(&full_name))?;
+            Ok(())
+        })
+        .await??;
+        {
+            let mut dashboard = server.dashboard.lock().await;
+            if dashboard
+                .repos
+                .get(&job.repo.full_name)
+                .is_some_and(|info| info.repo.id == job.repo.id)
+            {
+                dashboard.repos.remove(&job.repo.full_name);
+            }
+        }
         let _ = server.events.send(("repos", json!({})));
         return record_finish(server, job, false, None).await;
     }
@@ -1025,15 +1294,49 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
         .context("app not configured")?;
     let (dir, log, mut execution) = prepare_job(server, job)?;
     server.transition(job, "running", None).await?;
-    let work = bounded_execute(server, job, &app, &mut execution, log);
+    let work = bounded_execute(server, job, &app, &mut execution, log.clone());
     let (exit, cancelled) = tokio::select! {
         biased;
         _ = cancellation(cancel.clone()) => (1, true),
         result = work => (result?, false),
     };
     let mut cancelled = cancelled || *cancel.borrow();
+    // Flush async log writes and capture any tracked error line before reading
+    // report/log.txt off the async runtime.
+    let tracked_error = {
+        let mut state = log.lock().await;
+        let _ = state.flush().await;
+        state.last_error.clone()
+    };
+    let report_path = execution.report.clone();
+    let (report, log_reason) = tokio::task::spawn_blocking(move || {
+        let report = std::fs::read(&report_path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let log_reason =
+            if exit != 0 && exit != 2 {
+                Some(tracked_error.unwrap_or_else(|| {
+                    failure_reason(&report_path.with_file_name("log.txt"), exit)
+                }))
+            } else {
+                None
+            };
+        (report, log_reason)
+    })
+    .await
+    .unwrap_or((None, None));
     loop {
-        if let Err(e) = complete_check(server, job, &execution, exit, cancelled).await {
+        if let Err(e) = complete_check(
+            server,
+            job,
+            &execution,
+            report.as_ref(),
+            log_reason.as_deref(),
+            exit,
+            cancelled,
+        )
+        .await
+        {
             tracing::warn!(
                 "check completion failed: {}",
                 crate::redact::diagnostic(&format!("{e:#}"))
@@ -1065,7 +1368,15 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
             seen.index_failed(job);
             reconcile::save(server, &seen).await?;
         }
-        finish_summary(server, job, &execution, exit, cancelled).await?;
+        finish_summary(
+            server,
+            job,
+            report.as_ref(),
+            log_reason.as_deref(),
+            exit,
+            cancelled,
+        )
+        .await?;
         if queue
             .running
             .get(&job.key())
@@ -1075,7 +1386,7 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
         }
         break;
     }
-    if let Err(error) = notify_failure(server, job, &app, &execution).await {
+    if let Err(error) = notify_failure(server, job, &app, report.as_ref()).await {
         tracing::warn!(
             "failure notification: {}",
             crate::redact::diagnostic(&format!("{error:#}"))
@@ -1103,7 +1414,7 @@ async fn notify_failure(
     server: &Server,
     job: &Job,
     app: &super::app::App,
-    execution: &Execution,
+    report: Option<&Value>,
 ) -> Result<()> {
     let Kind::Review { number, .. } = &job.kind else {
         return Ok(());
@@ -1121,10 +1432,8 @@ async fn notify_failure(
             .clone()
             .unwrap_or_else(|| "review failed".into())
     };
-    let published = std::fs::read(&execution.report)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
-        .is_some_and(|report| !report["publication"]["summary_comment_id"].is_null());
+    let published =
+        report.is_some_and(|report| !report["publication"]["summary_comment_id"].is_null());
     if published && job.comment.is_none() {
         return Ok(());
     }
@@ -1192,13 +1501,11 @@ fn clear_checkout_locks(ws: &Path) -> Result<()> {
 async fn finish_summary(
     server: &Server,
     job: &Job,
-    execution: &Execution,
+    report: Option<&Value>,
+    log_reason: Option<&str>,
     exit: i32,
     cancelled: bool,
 ) -> Result<()> {
-    let report = std::fs::read(&execution.report)
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
     let status = if cancelled {
         "cancelled"
     } else if exit == 2 {
@@ -1208,15 +1515,13 @@ async fn finish_summary(
     } else {
         "failed"
     };
-    let reason = report
-        .as_ref()
-        .and_then(|r| r["reason"].as_str())
-        .map(str::to_owned);
+    let reason = report.and_then(|r| r["reason"].as_str()).map(str::to_owned);
     let reason = if status == "failed" {
-        Some(failure_reason(
-            &execution.report.with_file_name("log.txt"),
-            exit,
-        ))
+        Some(
+            log_reason
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("process exited with status {exit}")),
+        )
     } else {
         reason
     };
@@ -1225,7 +1530,7 @@ async fn finish_summary(
         .patch_job(&job.id, |summary| {
             summary.set_state(if skipped { "skipped" } else { status }, reason);
             if let Some(report) = report {
-                let counts = crate::findings::accepted_counts_json(&report);
+                let counts = crate::findings::accepted_counts_json(report);
                 summary.findings = super::dashboard::FindingCounts {
                     total: counts.total,
                     high: counts.high,
@@ -1272,9 +1577,9 @@ mod git_retry_tests {
     async fn fetch_retries_transient_and_permanent_failures() {
         for (succeed_at, anonymous) in [(2, false), (4, false), (4, true)] {
             let dir = tempfile::tempdir().unwrap();
-            let log = Arc::new(Mutex::new(
+            let log = Arc::new(Mutex::new(LogState::from_std(
                 crate::fsutil::create_private(dir.path(), "log.txt").unwrap(),
-            ));
+            )));
             let mut attempts = 0;
             let result = retry_git(dir.path(), "fetch", anonymous, log, || {
                 attempts += 1;
@@ -1312,9 +1617,9 @@ mod git_retry_tests {
             ("remote", false, 1),
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let log = Arc::new(Mutex::new(
+            let log = Arc::new(Mutex::new(LogState::from_std(
                 crate::fsutil::create_private(dir.path(), "log.txt").unwrap(),
-            ));
+            )));
             let mut attempts = 0;
             let result = retry_git(dir.path(), operation, false, log, || {
                 attempts += 1;
@@ -1334,9 +1639,9 @@ mod git_retry_tests {
         let dir = tempfile::tempdir().unwrap();
         let git_dir = dir.path().join(".git");
         std::fs::create_dir(&git_dir).unwrap();
-        let log = Arc::new(Mutex::new(
+        let log = Arc::new(Mutex::new(LogState::from_std(
             crate::fsutil::create_private(dir.path(), "log.txt").unwrap(),
-        ));
+        )));
         let mut attempts = 0;
         retry_git(dir.path(), "checkout", false, log, || {
             attempts += 1;
@@ -1425,9 +1730,9 @@ mod external_tests {
             "protocol.file.allow".into(),
         ));
         env.push((format!("GIT_CONFIG_VALUE_{count}"), "always".into()));
-        let log = Arc::new(Mutex::new(
+        let log = Arc::new(Mutex::new(LogState::from_std(
             crate::fsutil::create_private(scratch.path(), "git.log").unwrap(),
-        ));
+        )));
         prepare_external(
             &ws,
             &format!("file://{}", bare.display()),

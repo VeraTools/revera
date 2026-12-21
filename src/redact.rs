@@ -214,6 +214,10 @@ fn registry() -> &'static RwLock<Registry> {
     R.get_or_init(|| RwLock::new(Registry::default()))
 }
 
+fn read_registry() -> std::sync::RwLockReadGuard<'static, Registry> {
+    registry().read().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn write_registry() -> std::sync::RwLockWriteGuard<'static, Registry> {
     registry().write().unwrap_or_else(PoisonError::into_inner)
 }
@@ -286,6 +290,9 @@ pub fn register(value: &str) {
     if v.len() < MIN_SECRET_LEN {
         return;
     }
+    if read_registry().permanent.contains(v) {
+        return;
+    }
     write_registry().register(v);
 }
 
@@ -299,7 +306,19 @@ pub fn register_expiring(value: &str, valid_for: Duration) {
         return;
     }
     let now = Instant::now();
-    write_registry().register_until(v, now + valid_for + EXPIRED_GRACE, now);
+    let until = now + valid_for + EXPIRED_GRACE;
+    {
+        let reg = read_registry();
+        if reg.permanent.contains(v)
+            || reg
+                .expiring
+                .get(v)
+                .is_some_and(|existing| *existing >= until)
+        {
+            return;
+        }
+    }
+    write_registry().register_until(v, until, now);
 }
 
 /// Read an environment variable holding a credential and register it.
@@ -311,6 +330,83 @@ pub fn secret_env(name: &str) -> Option<String> {
     }
     register(trimmed);
     Some(trimmed.to_string())
+}
+
+/// Length in bytes of the longest currently registered secret.
+pub fn max_secret_len() -> usize {
+    matcher().secrets.first().map_or(0, String::len)
+}
+
+/// Mask registered secrets and recognizable credential material across `s`,
+/// returning only the redacted rendering of `s[..prefix_len]`. Matches that
+/// straddle `prefix_len` are masked as `[REDACTED]` without leaking any bytes
+/// from `s[prefix_len..]`.
+pub fn text_prefix(s: &str, prefix_len: usize) -> String {
+    let prefix_len = prefix_len.min(s.len());
+    if prefix_len == 0 {
+        return String::new();
+    }
+    debug_assert!(s.is_char_boundary(prefix_len));
+    let m = matcher();
+    let mut reach: Vec<usize> = Vec::new();
+    let mut cover = |start: usize, end: usize| {
+        if start >= prefix_len {
+            return;
+        }
+        if reach.is_empty() {
+            reach.resize(prefix_len, 0);
+        }
+        reach[start] = reach[start].max(end.min(prefix_len));
+    };
+    match &m.automaton {
+        Some(automaton) => {
+            for hit in automaton.find_overlapping_iter(s) {
+                cover(hit.start(), hit.end());
+            }
+        }
+        None => {
+            for secret in &m.secrets {
+                let mut from = 0;
+                while let Some(found) = s.get(from..).and_then(|rest| rest.find(secret.as_str())) {
+                    let start = from + found;
+                    if start >= prefix_len {
+                        break;
+                    }
+                    cover(start, start + secret.len());
+                    from = start + s[start..].chars().next().map_or(1, char::len_utf8);
+                }
+            }
+        }
+    }
+    for p in patterns() {
+        for hit in p.find_iter(s) {
+            cover(hit.start(), hit.end());
+        }
+    }
+    if reach.is_empty() {
+        return s[..prefix_len].to_owned();
+    }
+    let mut out = String::with_capacity(prefix_len);
+    let mut copied = 0;
+    let mut start = 0;
+    while start < prefix_len {
+        if reach[start] == 0 {
+            start += 1;
+            continue;
+        }
+        let mut end = reach[start];
+        let mut i = start + 1;
+        while i < end {
+            end = end.max(reach[i]);
+            i += 1;
+        }
+        out.push_str(&s[copied..start]);
+        out.push_str(REDACTED);
+        copied = end;
+        start = end;
+    }
+    out.push_str(&s[copied..prefix_len]);
+    out
 }
 
 /// Mask registered secrets and recognizable credential material.
