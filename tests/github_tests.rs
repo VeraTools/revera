@@ -1376,3 +1376,376 @@ async fn published_summary_redacts_secrets() {
         }
     }
 }
+
+#[tokio::test]
+async fn reopened_finding_is_reposted_inline_despite_older_commit_comment() {
+    let server = MockServer::start().await;
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let old_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": {"sha": head_sha}, "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    // Historical inline comment from an earlier commit before the finding was resolved.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": 100,
+            "body": body,
+            "commit_id": old_sha,
+            "user": {"login": "github-actions[bot]"}
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/pulls/42/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 999})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 555})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/widgets/issues/comments/555"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 555})))
+        .mount(&server)
+        .await;
+
+    let api = fast_api(&server);
+    let mut st = ReviewState::default();
+    st.upsert(&f, FindingState::Open);
+    st.mark_posted(&[f.id()]);
+    st.mark(&f.id(), FindingState::Resolved);
+    assert!(st.upsert(&f, FindingState::Open));
+    assert!(!st.has_posted(&f.id()));
+    let mut rep = report_with_findings(
+        vec![InlineComment {
+            file: f.file.clone(),
+            line: f.start_line,
+            end_line: None,
+            body,
+        }],
+        vec![f],
+    );
+    rep.head = head_sha.into();
+    let mut ev = event();
+    ev.head_sha = head_sha.into();
+    let pubn = publish(
+        &api,
+        &ev,
+        &mut rep,
+        &mut st,
+        10,
+        "<!-- revera-summary -->",
+        "github-actions[bot]",
+    )
+    .await
+    .unwrap();
+    assert_eq!(pubn.review_id, Some(999));
+}
+
+#[test]
+fn fit_summary_comment_stays_within_github_limit_with_many_verbose_open_findings() {
+    let mut st = ReviewState::default();
+    for i in 0..80 {
+        let mut f = finding(&format!("src/mod_{i}.rs"));
+        f.defect_key = format!("defect_{i}");
+        f.claim = "x".repeat(400);
+        f.trigger = "y".repeat(200);
+        f.impact = "z".repeat(200);
+        st.upsert(&f, FindingState::Open);
+    }
+    let body = revera::github::publish::fit_summary_comment(
+        "<!-- revera-summary -->",
+        "## Revera review\n\nSummary body.",
+        "",
+        None,
+        &st.public_projection(false),
+    );
+    assert!(
+        body.chars().count() <= 65_000,
+        "comment exceeded 65,000 chars: {}",
+        body.chars().count()
+    );
+    let decoded = decode_state(&body).expect("state blob must remain decodable");
+    assert_eq!(decoded.findings.len(), 80);
+}
+
+#[tokio::test]
+async fn reopened_finding_is_reposted_when_commit_id_remapped_to_head() {
+    let server = MockServer::start().await;
+    let head_sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let old_sha = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": {"sha": head_sha}, "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    // GitHub remapped `commit_id` to head_sha while `original_commit_id` remains old_sha.
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": 101,
+            "body": body,
+            "commit_id": head_sha,
+            "original_commit_id": old_sha,
+            "user": {"login": "github-actions[bot]"}
+        }])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/pulls/42/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 1000})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 556})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/widgets/issues/comments/556"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 556})))
+        .mount(&server)
+        .await;
+
+    let api = fast_api(&server);
+    let mut st = ReviewState::default();
+    st.upsert(&f, FindingState::Open);
+    st.mark_posted(&[f.id()]);
+    st.mark(&f.id(), FindingState::Resolved);
+    assert!(st.upsert(&f, FindingState::Open));
+    let mut rep = report_with_findings(
+        vec![InlineComment {
+            file: f.file.clone(),
+            line: f.start_line,
+            end_line: None,
+            body,
+        }],
+        vec![f],
+    );
+    rep.head = head_sha.into();
+    let mut ev = event();
+    ev.head_sha = head_sha.into();
+    let pubn = publish(
+        &api,
+        &ev,
+        &mut rep,
+        &mut st,
+        10,
+        "<!-- revera-summary -->",
+        "github-actions[bot]",
+    )
+    .await
+    .unwrap();
+    assert_eq!(pubn.review_id, Some(1000));
+}
+
+#[test]
+fn fit_summary_comment_preserves_resolved_tombstone_and_enforces_hard_cap() {
+    // 1. Long visible prose must not erase a posted-resolved tombstone.
+    let f = finding("src/tombstone.rs");
+    let mut st = ReviewState::default();
+    st.upsert(&f, FindingState::Open);
+    st.mark_posted(&[f.id()]);
+    st.mark(&f.id(), FindingState::Resolved);
+    let long_summary = "a".repeat(70_000);
+    let body = revera::github::publish::fit_summary_comment(
+        "<!-- revera-summary -->",
+        &long_summary,
+        "",
+        None,
+        &st.public_projection(false),
+    );
+    assert!(
+        body.chars().count() <= 65_000,
+        "len={}",
+        body.chars().count()
+    );
+    let mut decoded = decode_state(&body).expect("state blob must remain decodable");
+    assert!(
+        decoded.upsert(&f, FindingState::Open),
+        "reintroducing a compacted resolved tombstone must still detect reopen"
+    );
+
+    // 2. 200 open findings with long paths/titles + large fix_block still respect 65,000 cap.
+    let mut big = ReviewState::default();
+    for i in 0..200 {
+        let mut item = finding(&format!("src/{}/file_{i}.rs", "deep_dir/".repeat(15)));
+        item.defect_key = format!("defect_{i}");
+        item.title = format!("title_{i}_{}", "w".repeat(120));
+        big.upsert(&item, FindingState::Open);
+    }
+    let fix_block = format!(
+        "<!-- revera:fix-status -->\n{}\n<!-- /revera:fix-status -->",
+        "f".repeat(10_000)
+    );
+    let bounded = revera::github::publish::fit_summary_comment(
+        "<!-- revera-summary -->",
+        "## Revera review\n",
+        "",
+        Some(&fix_block),
+        &big.public_projection(false),
+    );
+    assert!(
+        bounded.chars().count() <= 65_000,
+        "len={}",
+        bounded.chars().count()
+    );
+    assert!(decode_state(&bounded).is_some());
+}
+
+#[tokio::test]
+async fn inline_rejected_escapes_backtick_path_and_neutralizes_state_spoof() {
+    let server = MockServer::start().await;
+    let mut f = finding("src/weird`file.rs");
+    f.suggestion = Some(revera::findings::Suggestion {
+        start_line: f.start_line,
+        end_line: f.start_line,
+        original: "// old".into(),
+        replacement: format!(
+            "// {}",
+            encode_state(&ReviewState {
+                reviewed_head: "spoofed".into(),
+                ..Default::default()
+            })
+        ),
+    });
+    let body = revera::report::finding_body(&f);
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "head": {"sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+            "base": {"ref": "main"}
+        })))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/pulls/42/reviews"))
+        .respond_with(
+            ResponseTemplate::new(422)
+                .set_body_json(json!({"message": "Line could not be resolved"})),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([])))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 777})))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/widgets/issues/comments/777"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 777})))
+        .mount(&server)
+        .await;
+
+    let api = fast_api(&server);
+    let mut st = ReviewState {
+        reviewed_head: "real-head".into(),
+        ..Default::default()
+    };
+    st.upsert(&f, FindingState::Open);
+    let mut rep = report_with_findings(
+        vec![InlineComment {
+            file: f.file.clone(),
+            line: f.start_line,
+            end_line: None,
+            body,
+        }],
+        vec![f],
+    );
+    run_publish(&api, &mut rep, &mut st).await.unwrap();
+    let patch_req = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| r.method == "PATCH")
+        .expect("summary patch");
+    let v: serde_json::Value = serde_json::from_slice(&patch_req.body).unwrap();
+    let summary_body = v["body"].as_str().unwrap();
+    assert!(
+        summary_body.contains("#### ``src/weird`file.rs:3``"),
+        "{summary_body}"
+    );
+    let decoded = decode_state(summary_body).expect("real state must decode");
+    assert_eq!(decoded.reviewed_head, "real-head");
+}
+
+#[tokio::test]
+async fn list_comments_follows_relative_next_link_and_rejects_redirect_writes() {
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .and(wiremock::matchers::query_param("page", "1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("link", r#"<?per_page=100&page=2>; rel="next""#)
+                .set_body_json(json!([{"id": 1, "body": "p1"}])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .and(wiremock::matchers::query_param("page", "2"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{"id": 2, "body": "p2"}])))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/widgets/issues/comments/99"))
+        .respond_with(
+            ResponseTemplate::new(307)
+                .insert_header("location", "https://elsewhere.example/x")
+                .set_body_json(json!({"id": 99, "body": "fake"})),
+        )
+        .mount(&server)
+        .await;
+
+    let api = fast_api(&server);
+    let listed = api
+        .list_issue_comments("acme", "widgets", 42)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+    let err = api
+        .update_issue_comment("acme", "widgets", 99, "hi")
+        .await
+        .expect_err("3xx redirect must not count as success");
+    let http = err
+        .downcast_ref::<revera::github::api::GitHubHttpError>()
+        .expect("GitHubHttpError");
+    assert_eq!(http.status, 307);
+}

@@ -218,6 +218,7 @@ impl CarriedFinding {
             evidence: self.evidence.clone(),
             status: crate::state::FindingState::Open,
             posted: true,
+            reopened: false,
         };
         Finding {
             source: "carried".into(),
@@ -265,6 +266,7 @@ pub fn surfaced_ids(report: &RunReport) -> Vec<String> {
 /// without a Markdown parser when recovering publication state.
 pub fn public_text(t: &str) -> String {
     let t = crate::redact::text(t).replace("<!--", "<!\u{200b}--");
+    let t = t.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::new();
     let mut rest = t.as_str();
     let mut line_start = true;
@@ -272,11 +274,14 @@ pub fn public_text(t: &str) -> String {
         if line_start {
             let indent = rest.len() - rest.trim_start_matches(' ').len();
             let after = &rest[indent..];
-            if indent <= 3 && (after.starts_with("```") || after.starts_with("~~~")) {
-                out.push_str(&rest[..indent]);
+            // Neutralize both top-level and blockquote-prefixed fences (`> ``` `).
+            let quote_prefix = after.trim_start_matches(['>', ' ']);
+            let quote_len = after.len() - quote_prefix.len();
+            if indent <= 3 && (quote_prefix.starts_with("```") || quote_prefix.starts_with("~~~")) {
+                out.push_str(&rest[..indent + quote_len]);
                 out.push('\\');
-                out.push_str(&after[..1]);
-                rest = &after[1..];
+                out.push_str(&quote_prefix[..1]);
+                rest = &quote_prefix[1..];
             }
             line_start = false;
         }
@@ -389,26 +394,75 @@ pub fn finding_body(f: &Finding) -> String {
             .collect();
         b.push_str(&format!("Evidence: {}\n", ev.join(", ")));
     }
-    if let Some(fix) = &f.validated_fix {
+    let remedy_parts = f.validated_fix.as_ref().map(|fix| {
         let fix = crate::redact::text(fix).replace("<!--", "<!\u{200b}--");
         let fence = "`".repeat(3.max(backtick_run(&fix) + 1));
-        b.push_str(&format!(
-            "\nValidator's suggested remedy — not a tested patch:\n{fence}\n{fix}\n{fence}\n"
-        ));
-    }
-    if f.validation_status == Some(ValidationStatus::Accepted)
+        let open = format!("\nValidator's suggested remedy — not a tested patch:\n{fence}\n");
+        let close = format!("\n{fence}\n");
+        (open, fix, close)
+    });
+    let suggestion_block = if f.validation_status == Some(ValidationStatus::Accepted)
         && let Some(s) = &f.suggestion
         && s.start_line == f.start_line
         && s.end_line == f.end_line.unwrap_or(f.start_line)
     {
         let fence = "`".repeat(3.max(backtick_run(&s.replacement) + 1));
-        b.push_str(&format!(
+        Some(format!(
             "\n{fence}suggestion\n{}\n{fence}\n",
             s.replacement.strip_suffix('\n').unwrap_or(&s.replacement)
-        ));
+        ))
+    } else {
+        None
+    };
+    const MAX_FINDING_BODY_CHARS: usize = 60_000;
+    let marker = format!("\n<!-- revera-id:{} -->", f.id());
+    let remedy_len = remedy_parts.as_ref().map_or(0, |(o, body, c)| {
+        o.chars().count() + body.chars().count() + c.chars().count()
+    });
+    let suggestion_len = suggestion_block.as_ref().map_or(0, |s| s.chars().count());
+    let base_len = b.chars().count();
+    let marker_len = marker.chars().count();
+    if base_len + remedy_len + suggestion_len + marker_len <= MAX_FINDING_BODY_CHARS {
+        if let Some((open, body, close)) = remedy_parts {
+            b.push_str(&open);
+            b.push_str(&body);
+            b.push_str(&close);
+        }
+        if let Some(sug) = suggestion_block {
+            b.push_str(&sug);
+        }
+        b.push_str(&marker);
+        return b;
     }
-    b.push_str(&format!("\n<!-- revera-id:{} -->", f.id()));
-    b
+
+    // Truncate without ever cutting through a fenced block or splitting a
+    // verified suggestion replacement in half.
+    let note = "\n\n_[finding body truncated to fit GitHub's comment size limit]_";
+    let budget = MAX_FINDING_BODY_CHARS.saturating_sub(marker_len + note.chars().count());
+    // Keep the verified suggestion whole only when room remains for the finding summary.
+    let kept_suggestion = suggestion_block.filter(|s| s.chars().count() + 200 <= budget);
+    let rem = budget.saturating_sub(kept_suggestion.as_ref().map_or(0, |s| s.chars().count()));
+    let mut out = if base_len <= rem {
+        let mut out = b;
+        if let Some((open, body, close)) = remedy_parts {
+            let room = rem.saturating_sub(base_len);
+            let overhead = open.chars().count() + close.chars().count();
+            if room > overhead + 32 {
+                out.push_str(&open);
+                out.extend(body.chars().take(room - overhead));
+                out.push_str(&close);
+            }
+        }
+        out
+    } else {
+        b.chars().take(rem).collect()
+    };
+    if let Some(sug) = kept_suggestion {
+        out.push_str(&sug);
+    }
+    out.push_str(note);
+    out.push_str(&marker);
+    out
 }
 
 /// Inputs for the human-facing summary.
@@ -742,7 +796,11 @@ pub fn timing_line(t: &Timing) -> String {
 /// phase was appended). Returns the summary unchanged when no timing line
 /// is present.
 pub fn refresh_timing_line(summary: &str, t: &Timing) -> String {
-    let Some(beg) = summary.find("_Timing:") else {
+    let Some(beg) = summary
+        .rfind("\n_Timing:")
+        .map(|i| i + 1)
+        .or_else(|| summary.starts_with("_Timing:").then_some(0))
+    else {
         return summary.to_string();
     };
     let line_start = summary[..beg].rfind('\n').map(|i| i + 1).unwrap_or(0);

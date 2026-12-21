@@ -30,7 +30,14 @@ impl GitHubHttpError {
     }
 
     fn is_transient(&self) -> bool {
-        self.status == 429 || self.status >= 500
+        if self.status == 429 || self.status >= 500 {
+            return true;
+        }
+        if self.status == 403 {
+            let lower = self.body.to_ascii_lowercase();
+            return lower.contains("rate limit") || lower.contains("abuse detection");
+        }
+        false
     }
 }
 
@@ -54,6 +61,10 @@ pub struct GhComment {
     /// Author login when the API reported one.
     pub author: Option<String>,
     pub author_is_bot: bool,
+    /// Commit SHA for inline review comments when reported by GitHub.
+    pub commit_id: Option<String>,
+    /// Original commit SHA where an inline review comment was first created.
+    pub original_commit_id: Option<String>,
 }
 
 /// Comment payload for `create_review`: a RIGHT-side inline comment.
@@ -109,18 +120,77 @@ fn parse_comment(c: &Value, what: &str) -> Result<GhComment> {
         body: c["body"].as_str().unwrap_or("").to_string(),
         author: c["user"]["login"].as_str().map(str::to_string),
         author_is_bot: c["user"]["type"].as_str() == Some("Bot"),
+        commit_id: c["commit_id"].as_str().map(str::to_string),
+        original_commit_id: c["original_commit_id"].as_str().map(str::to_string),
     })
 }
 
+/// Upper bound on a single GitHub API response body (16 MiB).
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 fn retry_after(resp: &reqwest::Response) -> Option<Duration> {
-    resp.headers()
-        .get("retry-after")?
-        .to_str()
-        .ok()?
-        .trim()
-        .parse::<u64>()
-        .ok()
-        .map(Duration::from_secs)
+    if let Some(raw) = resp
+        .headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+    {
+        let raw = raw.trim();
+        if let Ok(secs) = raw.parse::<u64>() {
+            return Some(Duration::from_secs(secs));
+        }
+        if let Some(dt) = crate::timeutil::parse_rfc2822(raw) {
+            let now = crate::timeutil::now_unix();
+            let diff = dt.unix_timestamp().saturating_sub(now).max(0) as u64;
+            return Some(Duration::from_secs(diff));
+        }
+    }
+    if resp
+        .headers()
+        .get("x-ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        == Some("0")
+        && let Some(reset) = resp
+            .headers()
+            .get("x-ratelimit-reset")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<i64>().ok())
+    {
+        let now = crate::timeutil::now_unix();
+        return Some(Duration::from_secs(reset.saturating_sub(now).max(1) as u64));
+    }
+    None
+}
+
+fn next_link(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    let raw = headers.get("link")?.to_str().ok()?;
+    for part in raw.split(',') {
+        let mut pieces = part.split(';');
+        let Some(url_part) = pieces.next().map(str::trim) else {
+            continue;
+        };
+        let is_next = pieces.any(|p| p.trim() == r#"rel="next""# || p.trim() == "rel=next");
+        if is_next && let Some(inner) = url_part.strip_prefix('<').and_then(|s| s.strip_suffix('>'))
+        {
+            return Some(inner.to_string());
+        }
+    }
+    None
+}
+
+async fn read_body_bounded(mut resp: reqwest::Response) -> Result<String> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("github response body read failed")?
+    {
+        if bytes.len() + chunk.len() > MAX_BODY_BYTES {
+            bail!("GitHub response exceeds {MAX_BODY_BYTES} bytes");
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
 }
 
 impl GitHubApi {
@@ -132,9 +202,10 @@ impl GitHubApi {
             .to_string();
         let http = crate::tls::with_bundled_roots(reqwest::Client::builder())
             .user_agent("revera")
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(60))
             .build()
-            .unwrap_or_default();
+            .expect("build GitHub HTTP client");
         crate::redact::register(token);
         Self {
             base,
@@ -153,7 +224,10 @@ impl GitHubApi {
 
     /// Send once and parse a JSON body. Non-JSON success bodies are errors:
     /// a malformed acknowledgement must never read as success.
-    async fn send_once(&self, req: reqwest::RequestBuilder) -> Result<(Value, Option<Duration>)> {
+    async fn send_once(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(Value, Option<Duration>, Option<String>)> {
         let resp = req
             .bearer_auth(&self.token)
             .header("Accept", "application/vnd.github+json")
@@ -163,18 +237,29 @@ impl GitHubApi {
             .context("github request failed")?;
         let status = resp.status().as_u16();
         let wait = retry_after(&resp);
-        let text = resp.text().await.unwrap_or_default();
-        if status >= 400 {
-            return Err(GitHubHttpError { status, body: text }.into_anyhow_with_wait(wait));
+        let next = next_link(resp.headers());
+        if !(200..300).contains(&status) {
+            let text = match read_body_bounded(resp).await {
+                Ok(t) => t,
+                Err(err) => format!("<error body unreadable: {err}>"),
+            };
+            let transient_403 = status == 403 && wait.is_some();
+            let err = GitHubHttpError { status, body: text };
+            return Err(err.into_anyhow_with_wait(wait, transient_403));
         }
+        let text = read_body_bounded(resp).await?;
         let v = serde_json::from_str(&text)
             .with_context(|| format!("malformed GitHub response (HTTP {status}): not JSON"))?;
-        Ok((v, wait))
+        Ok((v, wait, next))
     }
 
-    /// Idempotent request with bounded retries on 429/5xx/transport errors,
-    /// honouring `Retry-After` within the policy deadline.
-    async fn send_idempotent(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+    /// Idempotent request with bounded retries on 429/403-rate-limit/5xx/transport
+    /// errors, honouring `Retry-After` without retrying prematurely when the
+    /// requested delay exceeds `max_wait` or the remaining deadline.
+    async fn send_idempotent_with_link(
+        &self,
+        req: reqwest::RequestBuilder,
+    ) -> Result<(Value, Option<String>)> {
         let start = Instant::now();
         let mut attempt = 0u32;
         loop {
@@ -183,34 +268,45 @@ impl GitHubApi {
                 .try_clone()
                 .context("github request cannot be retried")?;
             let err = match self.send_once(this).await {
-                Ok((v, _)) => return Ok(v),
+                Ok((v, _, next)) => return Ok((v, next)),
                 Err(e) => e,
             };
             let (transient, hint) = match err.downcast_ref::<RetryableHttp>() {
-                Some(r) => (r.inner.is_transient(), r.wait),
+                Some(r) => (r.inner.is_transient() || r.rate_limited, r.wait),
                 None => (
                     err.downcast_ref::<reqwest::Error>().is_some() || is_transport(&err),
                     None,
                 ),
             };
-            let backoff = hint
-                .unwrap_or_else(|| Duration::from_millis(500 * 2u64.pow(attempt - 1)))
-                .min(self.retry.max_wait);
+            let backoff = match hint {
+                Some(h) if h > self.retry.max_wait => {
+                    return Err(unwrap_retryable(err));
+                }
+                Some(h) => h,
+                None => Duration::from_millis(500 * 2u64.pow(attempt - 1)).min(self.retry.max_wait),
+            };
             if !transient
                 || attempt >= self.retry.attempts
                 || start.elapsed() + backoff > self.retry.deadline
             {
                 return Err(unwrap_retryable(err));
             }
-            tracing::warn!("github request failed ({err:#}); retrying in {backoff:?}");
+            tracing::warn!(
+                "github request failed ({}); retrying in {backoff:?}",
+                crate::redact::diagnostic(&format!("{err:#}"))
+            );
             tokio::time::sleep(backoff).await;
         }
+    }
+
+    async fn send_idempotent(&self, req: reqwest::RequestBuilder) -> Result<Value> {
+        self.send_idempotent_with_link(req).await.map(|(v, _)| v)
     }
 
     async fn send_post(&self, req: reqwest::RequestBuilder) -> Result<Value> {
         self.send_once(req)
             .await
-            .map(|(v, _)| v)
+            .map(|(v, _, _)| v)
             .map_err(unwrap_retryable)
     }
 
@@ -240,6 +336,9 @@ impl GitHubApi {
         n: u64,
     ) -> Result<(String, String)> {
         let v = self.pull(owner, repo, n).await?;
+        if v["state"].as_str() == Some("closed") || v["merged"].as_bool() == Some(true) {
+            bail!("pull request #{n} is already closed or merged");
+        }
         let head = v["head"]["sha"]
             .as_str()
             .filter(|s| crate::git::is_oid(s))
@@ -359,9 +458,17 @@ impl GitHubApi {
 
     async fn list_comments(&self, url: String, what: &str) -> Result<Vec<GhComment>> {
         let mut out = Vec::new();
+        let mut next_url = format!("{url}?per_page=100&page=1");
+        let base_origin = url::Url::parse(&self.base).ok().map(|u| {
+            (
+                u.scheme().to_string(),
+                u.host_str().map(str::to_string),
+                u.port_or_known_default(),
+            )
+        });
         for page in 1..=MAX_PAGES {
-            let v = self
-                .send_idempotent(self.http.get(format!("{url}?per_page=100&page={page}")))
+            let (v, link_next) = self
+                .send_idempotent_with_link(self.http.get(&next_url))
                 .await?;
             let arr = v
                 .as_array()
@@ -369,8 +476,32 @@ impl GitHubApi {
             for c in arr {
                 out.push(parse_comment(c, what)?);
             }
+            if let Some(next) = link_next {
+                // Resolve relative Link references against the current request URL,
+                // then enforce that pagination stays within the configured API origin.
+                let resolved = url::Url::parse(&next_url)
+                    .ok()
+                    .and_then(|cur| cur.join(&next).ok());
+                let same_origin = resolved.as_ref().is_some_and(|u| {
+                    base_origin.as_ref().is_some_and(|(s, h, p)| {
+                        u.scheme() == s
+                            && u.host_str().map(str::to_string) == *h
+                            && u.port_or_known_default() == *p
+                    })
+                });
+                let Some(resolved) = resolved.filter(|_| same_origin) else {
+                    bail!("GitHub {what} pagination link points outside configured API origin");
+                };
+                next_url = resolved.into();
+                continue;
+            }
             if arr.len() < 100 {
                 return Ok(out);
+            }
+            if page < MAX_PAGES {
+                next_url = format!("{url}?per_page=100&page={}", page + 1);
+            } else {
+                bail!("GitHub {what} list exceeds {MAX_PAGES} pages");
             }
         }
         bail!("GitHub {what} list exceeds {MAX_PAGES} pages");
@@ -411,13 +542,27 @@ impl GitHubApi {
     }
 
     /// Login of the authenticated identity; `None` when the token cannot
-    /// answer `/user` (e.g. the Actions installation token).
+    /// answer `/user` (e.g. the Actions installation token returning 403/404).
+    /// Logs a warning on unexpected transient failures.
     pub async fn viewer_login(&self) -> Option<String> {
-        let v = self
+        match self
             .send_idempotent(self.http.get(format!("{}/user", self.base)))
             .await
-            .ok()?;
-        v["login"].as_str().map(str::to_string)
+        {
+            Ok(v) => v["login"].as_str().map(str::to_string),
+            Err(err) => {
+                if !err
+                    .downcast_ref::<GitHubHttpError>()
+                    .is_some_and(|e| matches!(e.status, 401 | 403 | 404))
+                {
+                    tracing::warn!(
+                        "GET /user failed unexpectedly; falling back to bot_login: {}",
+                        crate::redact::diagnostic(&format!("{err:#}"))
+                    );
+                }
+                None
+            }
+        }
     }
 
     pub async fn create_issue_comment(
@@ -533,6 +678,7 @@ impl GitHubApi {
 struct RetryableHttp {
     inner: GitHubHttpError,
     wait: Option<Duration>,
+    rate_limited: bool,
 }
 
 impl fmt::Display for RetryableHttp {
@@ -544,8 +690,13 @@ impl fmt::Display for RetryableHttp {
 impl std::error::Error for RetryableHttp {}
 
 impl GitHubHttpError {
-    fn into_anyhow_with_wait(self, wait: Option<Duration>) -> anyhow::Error {
-        RetryableHttp { inner: self, wait }.into()
+    fn into_anyhow_with_wait(self, wait: Option<Duration>, rate_limited: bool) -> anyhow::Error {
+        RetryableHttp {
+            inner: self,
+            wait,
+            rate_limited,
+        }
+        .into()
     }
 }
 

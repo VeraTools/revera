@@ -609,9 +609,15 @@ async fn review(a: ReviewArgs) -> i32 {
         .unwrap_or_default();
 
     // Event mode supplies base/head/title/body and GitHub-backed state.
-    let api = ev.as_ref().filter(|_| !a.private).map(|e| {
-        let token = crate::redact::secret_env(&cfg.github.token_env).unwrap_or_default();
-        (e.clone(), crate::github::api::GitHubApi::new(&token))
+    let api = ev.as_ref().filter(|_| !a.private).and_then(|e| {
+        let token = crate::redact::secret_env(&cfg.github.token_env);
+        match token {
+            Some(token) => Some((e.clone(), crate::github::api::GitHubApi::new(&token))),
+            None if publish == PublishMode::Comment => {
+                Some((e.clone(), crate::github::api::GitHubApi::new("")))
+            }
+            None => None,
+        }
     });
     let (base, head, title, pr_body) = match &ev {
         Some(e) => {
@@ -640,10 +646,14 @@ async fn review(a: ReviewArgs) -> i32 {
                     e.head_sha, current
                 );
             }
-            // seed state from our managed summary comment (fallback: empty)
-            if let Some((_, api)) = &api {
+            // Seed state from our managed summary comment. In comment mode, fail
+            // closed if GitHub comments cannot be read so we never overwrite
+            // existing PR history with an empty state. When remote seeding is
+            // unavailable in dry-run/private mode, reset local state so stale
+            // state from another PR in a reused workspace is never inherited.
+            let seeded_state = if let Some((_, api)) = &api {
                 let (owner, rname) = e.owner_repo();
-                let seeded = match api.list_issue_comments(owner, rname, e.number).await {
+                match api.list_issue_comments(owner, rname, e.number).await {
                     Ok(comments) => {
                         let me =
                             crate::github::publish::Identity::resolve(api, &cfg.github.bot_login)
@@ -662,11 +672,26 @@ async fn review(a: ReviewArgs) -> i32 {
                         .unwrap_or_default()
                     }
                     Err(err) => {
-                        tracing::warn!("could not list PR comments for state: {err:#}");
+                        let msg = crate::redact::diagnostic(&format!("{err:#}"));
+                        if publish == PublishMode::Comment {
+                            eprintln!(
+                                "error: could not read PR comments to load prior review state: {msg}"
+                            );
+                            return 1;
+                        }
+                        tracing::warn!("could not list PR comments for state: {msg}");
                         crate::state::ReviewState::default()
                     }
-                };
-                let _ = seeded.save(&repo);
+                }
+            } else {
+                crate::state::ReviewState::default()
+            };
+            if let Err(err) = seeded_state.save(&repo) {
+                eprintln!(
+                    "error: cannot seed PR state: {}",
+                    crate::redact::diagnostic(&format!("{err:#}"))
+                );
+                return 1;
             }
             (
                 e.base_sha.clone(),
