@@ -1283,6 +1283,7 @@ impl Config {
                 }
             }
             Strategy::Panel => {
+                self.check_panel_lanes()?;
                 if let Some(ss) = &self.models.scouts {
                     for s in ss.iter() {
                         check_route_credentials(&format!("scouts.{}", s.name), &s.route, is_set)?;
@@ -1460,6 +1461,8 @@ impl Config {
                 "temperature": r.temperature,
                 "reasoning": r.reasoning.effort().as_str(),
                 "reasoning_budget": r.reasoning.effective_budget(),
+                "reasoning_budget_explicit": r.reasoning.budget_tokens(),
+                "reasoning_field": format!("{:?}", r.reasoning.field()).to_lowercase(),
                 "script": r.script.as_ref().map(|p| p.to_string_lossy().to_string()),
             });
             if !r.fallback.is_empty() {
@@ -1552,6 +1555,7 @@ impl Config {
 
     pub fn apply_profile(&mut self, name: &str) -> Result<()> {
         let builtin_deep = name == "deep" && !self.profiles.contains_key(name);
+        let builtin_quick = name == "quick" && !self.profiles.contains_key(name);
         let deep_panel = builtin_deep && self.review.strategy == Strategy::Baseline;
         let p = self
             .profiles
@@ -1623,6 +1627,20 @@ impl Config {
             if let Some(v) = b.retries {
                 self.budget.retries = v;
             }
+        }
+        if builtin_quick {
+            self.panel.scout_max_tool_calls = self
+                .panel
+                .scout_max_tool_calls
+                .min(self.budget.agent_max_tool_calls);
+            self.delegated.worker_max_tool_calls = self
+                .delegated
+                .worker_max_tool_calls
+                .min(self.budget.agent_max_tool_calls);
+            self.delegated.worker_max_seconds = self
+                .delegated
+                .worker_max_seconds
+                .min(self.budget.agent_max_seconds);
         }
         if deep_panel && !self.panel.scout_max_tool_calls_explicit {
             self.panel.scout_max_tool_calls = self.budget.agent_max_tool_calls;

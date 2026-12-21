@@ -1,9 +1,9 @@
 use super::common::{
-    PrepareOut, ReviewRequest, clamp_budget, findings_terminal_check, finish, investigator_user,
-    parse_candidate_findings, parse_findings_checked, parse_not_checked, prepare,
+    PrepareOut, ReviewRequest, clamp_budget, findings_terminal_check, finish,
+    parse_findings_checked, parse_not_checked, prepare,
 };
 use super::make_client;
-use crate::agent::{run_agent, run_agent_checked};
+use crate::agent::run_agent_checked;
 use crate::config::Config;
 use crate::findings::Finding;
 use crate::prompts;
@@ -62,6 +62,37 @@ fn worker_failure_reason(index: usize, model: &str, detail: &str) -> String {
     format!("worker {index} ({model}) did not complete: {detail}")
 }
 
+fn plan_terminal_check(args: &serde_json::Value) -> Result<(), String> {
+    let Some(arr) = args["questions"].as_array() else {
+        return Err("submit_plan requires a `questions` array".into());
+    };
+    let mut bad = 0usize;
+    for q in arr {
+        if serde_json::from_value::<PlanQuestion>(q.clone()).is_err() {
+            bad += 1;
+        }
+    }
+    if bad > 0 {
+        return Err(format!(
+            "{bad} of {} plan question(s) are malformed; each must include a string `question`",
+            arr.len()
+        ));
+    }
+    Ok(())
+}
+
+fn worker_terminal_check(args: &serde_json::Value) -> Result<(), String> {
+    if let Some(cf) = args.get("candidate_findings")
+        && !cf.is_null()
+    {
+        let parsed = parse_findings_checked(&serde_json::json!({"findings": cf}));
+        if let Some(p) = parsed.problem {
+            return Err(format!("invalid `candidate_findings`: {p}"));
+        }
+    }
+    Ok(())
+}
+
 /// Delegated strategy: lead plans bounded questions, workers answer them
 /// concurrently, the lead synthesizes final candidates.
 pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, ReviewState)> {
@@ -89,19 +120,40 @@ async fn delegated_candidates(
         .clone()
         .unwrap_or_else(|| cfg.models.investigator.clone());
 
+    // Render the bounded diff once and reuse across planner, workers, and synthesis.
+    let diff_text = prep.diff.render_truncated(cfg.review.max_diff_bytes);
+    let fingerprint = serde_json::to_string(&cfg.review_fingerprint("delegated"))
+        .expect("serializing a JSON value cannot fail");
+    let investigation_deadline = prep.investigation_deadline();
+
     // ---- 1. lead plans ----
     let plan_terminal = terminal_submit_plan_spec();
     let lead = make_client(
         &lead_route,
         "lead",
-        Some(super::cache_key(cfg, "delegated", "lead", None)),
+        Some(super::cache_key_from_fingerprint(
+            &fingerprint,
+            "lead",
+            None,
+        )),
         prep.ledger.clone(),
         cfg.budget.run_max_requests,
         cfg.budget.retries,
         &plan_terminal.name,
     )?;
-    let mut user = investigator_user(req, &prep.diff, cfg.review.max_diff_bytes)
-        + &prep.guidance.prompt_block()
+    let changed: Vec<String> = prep
+        .diff
+        .files
+        .iter()
+        .map(|f| format!("{:?} {}", f.status, f.new_path))
+        .collect();
+    let mut user = format!(
+        "PR title: {}\n\nPR body:\n{}\n\nChanged files:\n{}\n\nDiff:\n{}",
+        req.title.as_deref().unwrap_or("(untitled)"),
+        req.body,
+        changed.join("\n"),
+        diff_text,
+    ) + &prep.guidance.prompt_block()
         + &prep.tracked_block(cfg.review.validate);
     if !prep.rechecks.is_empty() {
         user.push_str("\n\nPrior findings under recheck:\n");
@@ -114,15 +166,30 @@ async fn delegated_candidates(
         + &cfg.playbook.investigator_block();
     let plan_start = std::time::Instant::now();
     let plan_tools = prep.toolbox.without_web();
-    let run = run_agent(
-        lead.as_ref(),
-        &system,
-        &user,
-        &plan_tools,
-        &plan_terminal,
-        &prep.budget(6, cfg.budget.agent_max_seconds),
+    let run = match tokio::time::timeout_at(
+        investigation_deadline.into(),
+        run_agent_checked(
+            lead.as_ref(),
+            &system,
+            &user,
+            &plan_tools,
+            &plan_terminal,
+            &prep.budget(6, cfg.budget.agent_max_seconds),
+            &plan_terminal_check,
+        ),
     )
-    .await?;
+    .await
+    {
+        Ok(run) => run?,
+        Err(_) => {
+            prep.timing
+                .record("plan", "lead", plan_start, prep.wall, "timeout");
+            prep.partial_reasons
+                .push("lead planner reached investigation deadline".into());
+            return Ok(vec![]);
+        }
+    };
+    prep.stats.repaired |= run.repaired;
     let plan_outcome = match run.stopped {
         crate::agent::StopReason::Terminal => "ok",
         crate::agent::StopReason::TimeBudget => "timeout",
@@ -132,20 +199,34 @@ async fn delegated_candidates(
     prep.timing
         .record("plan", "lead", plan_start, prep.wall, plan_outcome);
     let mut questions: Vec<PlanQuestion> = match run.stopped {
-        crate::agent::StopReason::Terminal => run
-            .final_call
-            .as_ref()
-            .map(|c| {
-                c.arguments["questions"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|q| serde_json::from_value::<PlanQuestion>(q.clone()).ok())
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            })
-            .unwrap_or_default(),
+        crate::agent::StopReason::Terminal => {
+            if let Some(c) = run.final_call.as_ref() {
+                if let Some(a) = c.arguments["questions"].as_array() {
+                    let mut parsed = Vec::with_capacity(a.len());
+                    let mut dropped = 0usize;
+                    for q in a {
+                        match serde_json::from_value::<PlanQuestion>(q.clone()) {
+                            Ok(pq) => parsed.push(pq),
+                            Err(_) => dropped += 1,
+                        }
+                    }
+                    if dropped > 0 {
+                        prep.partial_reasons.push(format!(
+                            "lead planner dropped {dropped} malformed question(s)"
+                        ));
+                    }
+                    parsed
+                } else {
+                    prep.partial_reasons
+                        .push("lead planner submission had no `questions` array".into());
+                    vec![]
+                }
+            } else {
+                prep.partial_reasons
+                    .push("lead planner ended without a submission".into());
+                vec![]
+            }
+        }
         other => {
             prep.partial_reasons
                 .push(format!("lead planner stopped early: {other:?}"));
@@ -165,7 +246,7 @@ async fn delegated_candidates(
     let worker_routes = cfg.models.workers.as_deref().unwrap_or(&[]);
     let worker_terminal = submit_worker_result_spec(&cfg.playbook);
     let worker_tb = std::sync::Arc::new(prep.toolbox.restricted(WORKER_TOOLS));
-    let investigation_deadline = prep.investigation_deadline();
+    let worker_cache_key = super::cache_key_from_fingerprint(&fingerprint, "workers", None);
     // Create clients in lane order so scripted conversations pop deterministically.
     let mut worker_clients = Vec::new();
     for (i, _q) in questions.iter().enumerate() {
@@ -173,7 +254,7 @@ async fn delegated_candidates(
         let c = match make_client(
             route,
             "workers",
-            Some(super::cache_key(cfg, "delegated", "workers", None)),
+            Some(worker_cache_key.clone()),
             prep.ledger.clone(),
             cfg.budget.run_max_requests,
             cfg.budget.retries,
@@ -186,6 +267,11 @@ async fn delegated_candidates(
     }
     let max_req = cfg.budget.run_max_requests;
     let worker_context = prep.guidance.prompt_block() + &prep.tracked_block(cfg.review.validate);
+    let worker_system: std::sync::Arc<str> = std::sync::Arc::from(format!(
+        "{}\n\n{}",
+        prompts::WORKER,
+        cfg.playbook.classes_block()
+    ));
     let lane_futs = questions.iter().enumerate().map(|(i, q)| {
         let client = worker_clients[i].clone();
         let worker_model = select_worker_route(worker_routes, &cfg.models.investigator, i)
@@ -196,6 +282,7 @@ async fn delegated_candidates(
         let ledger = prep.ledger.clone();
         let timing = prep.timing.clone();
         let wall = prep.wall;
+        let worker_system = worker_system.clone();
         let qid = if q.id.is_empty() {
             format!("q{}", i + 1)
         } else {
@@ -209,9 +296,8 @@ async fn delegated_candidates(
             q.expected_evidence,
             q.stop_condition,
             q.files_hint.join(", "),
-            prep.diff.render_truncated(cfg.review.max_diff_bytes),
+            diff_text,
         ) + &worker_context;
-        let worker_system = format!("{}\n\n{}", prompts::WORKER, cfg.playbook.classes_block());
         async move {
             let lane_start = std::time::Instant::now();
             if ledger.request_count() >= max_req || lane_start >= investigation_deadline {
@@ -229,83 +315,105 @@ async fn delegated_candidates(
                 cfg.delegated.worker_max_seconds,
                 investigation_deadline,
             );
-            let run = tokio::time::timeout_at(investigation_deadline.into(), run_agent(
-                client.as_ref(),
-                &worker_system,
-                &qtext,
-                &tb,
-                &terminal,
-                &budget,
-            ))
+            let run = tokio::time::timeout_at(
+                investigation_deadline.into(),
+                run_agent_checked(
+                    client.as_ref(),
+                    &worker_system,
+                    &qtext,
+                    &tb,
+                    &terminal,
+                    &budget,
+                    &worker_terminal_check,
+                ),
+            )
             .await;
             (i, qid, worker_model, Some(run), lane_start)
         }
     });
-    let mut lanes =
-        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+    let mut completed: Vec<_> = futures::stream::iter(lane_futs)
+        .buffer_unordered(cfg.review.concurrency.max(1))
+        .collect()
+        .await;
+    // Sort by question index so synthesis input, prompt cache, and attribution are deterministic.
+    completed.sort_by_key(|(i, _, _, _, _)| *i);
     let mut skipped = 0usize;
     let mut reports: Vec<WorkerReport> = Vec::new();
-    while let Some((i, qid, worker_model, run, lane_start)) = lanes.next().await {
+    for (i, qid, worker_model, run, lane_start) in completed {
         let Some(run) = run else {
             skipped += 1;
             continue;
         };
         let mut lane_outcome = "ok";
         let report = match run {
-            Ok(Ok(r)) => match r.final_call {
-                Some(call) => {
-                    let a = &call.arguments;
-                    let result = a["result"].as_str().unwrap_or("answered").to_string();
-                    let answer = a["answer"].as_str().unwrap_or("").to_string();
-                    let gaps: Vec<String> = a["gaps"]
-                        .as_array()
-                        .map(|g| {
-                            g.iter()
-                                .filter_map(|x| x.as_str().map(str::to_string))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    let mut findings = parse_candidate_findings(&a["candidate_findings"]);
-                    if !findings.is_empty() {
-                        lane_outcome = "ok:candidates";
-                    }
-                    for f in &mut findings {
-                        f.source = format!("delegated:worker:{qid}");
-                        f.sources = vec![f.source.clone()];
-                    }
-                    let raw = {
-                        let s = serde_json::to_string_pretty(a).unwrap_or_default();
-                        if s.len() > 6000 {
-                            format!("{}...[truncated]", &s[..6000])
+            Ok(Ok(r)) => {
+                prep.stats.repaired |= r.repaired;
+                match r.final_call {
+                    Some(call) => {
+                        let a = &call.arguments;
+                        let result = a["result"].as_str().unwrap_or("answered").to_string();
+                        let answer = a["answer"].as_str().unwrap_or("").to_string();
+                        let gaps: Vec<String> = a["gaps"]
+                            .as_array()
+                            .map(|g| {
+                                g.iter()
+                                    .filter_map(|x| x.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let mut findings = if let Some(cf) = a.get("candidate_findings")
+                            && !cf.is_null()
+                        {
+                            let parsed =
+                                parse_findings_checked(&serde_json::json!({"findings": cf}));
+                            prep.stats.malformed_findings += parsed.dropped;
+                            if let Some(p) = parsed.problem {
+                                prep.partial_reasons.push(format!(
+                                    "worker {qid} candidate findings incomplete: {p}"
+                                ));
+                                lane_outcome = "ok:malformed";
+                            }
+                            parsed.findings
                         } else {
-                            s
+                            vec![]
+                        };
+                        if !findings.is_empty() && lane_outcome == "ok" {
+                            lane_outcome = "ok:candidates";
                         }
-                    };
-                    WorkerReport {
-                        question_id: qid.clone(),
-                        result,
-                        answer,
-                        raw,
-                        findings,
-                        gaps,
+                        for f in &mut findings {
+                            f.source = format!("delegated:worker:{qid}");
+                            f.sources = vec![f.source.clone()];
+                        }
+                        let raw = {
+                            let s = serde_json::to_string_pretty(a).unwrap_or_default();
+                            crate::text::truncate_bytes(&s, 6000)
+                        };
+                        WorkerReport {
+                            question_id: qid.clone(),
+                            result,
+                            answer,
+                            raw,
+                            findings,
+                            gaps,
+                        }
+                    }
+                    None => {
+                        lane_outcome = match r.stopped {
+                            crate::agent::StopReason::TimeBudget => "timeout",
+                            crate::agent::StopReason::ToolBudget => "tool_budget",
+                            _ => "error",
+                        };
+                        WorkerReport {
+                            question_id: qid.clone(),
+                            result: "blocked".into(),
+                            answer: format!("worker stopped without submitting ({:?})", r.stopped),
+                            raw: String::new(),
+                            findings: vec![],
+                            gaps: vec![format!("question {qid}: worker did not submit")],
+                        }
                     }
                 }
-                None => {
-                    lane_outcome = match r.stopped {
-                        crate::agent::StopReason::TimeBudget => "timeout",
-                        crate::agent::StopReason::ToolBudget => "tool_budget",
-                        _ => "error",
-                    };
-                    WorkerReport {
-                        question_id: qid.clone(),
-                        result: "blocked".into(),
-                        answer: format!("worker stopped without submitting ({:?})", r.stopped),
-                        raw: String::new(),
-                        findings: vec![],
-                        gaps: vec![format!("question {qid}: worker did not submit")],
-                    }
-                }
-            },
+            }
             Ok(Err(e)) => {
                 lane_outcome = "error";
                 WorkerReport {
@@ -340,7 +448,6 @@ async fn delegated_candidates(
             prep.partial_reasons
                 .push(worker_failure_reason(i, &worker_model, &report.answer));
         }
-        let _ = i;
         reports.push(report);
     }
     if skipped > 0 {
@@ -377,11 +484,19 @@ async fn delegated_candidates(
             "\n### Worker report for {}\n\n{}\n",
             r.question_id, r.raw
         ));
+        if !r.findings.is_empty() {
+            let structured = serde_json::to_string_pretty(&r.findings).unwrap_or_default();
+            worker_section.push_str(&format!(
+                "\nParsed candidate findings for {}:\n{}\n",
+                r.question_id,
+                crate::text::truncate_bytes(&structured, 6000)
+            ));
+        }
     }
     let synth_user = format!(
         "PR title: {}\n\nDiff summary:\n{}\n\nWorker reports:\n{}",
         req.title.as_deref().unwrap_or("(untitled)"),
-        prep.diff.render_truncated(cfg.review.max_diff_bytes),
+        diff_text,
         worker_section,
     ) + &prep.guidance.prompt_block()
         + &prep.tracked_block(cfg.review.validate);
@@ -394,7 +509,11 @@ async fn delegated_candidates(
     let lead2 = make_client(
         &lead_route,
         "lead",
-        Some(super::cache_key(cfg, "delegated", "lead", None)),
+        Some(super::cache_key_from_fingerprint(
+            &fingerprint,
+            "lead",
+            None,
+        )),
         prep.ledger.clone(),
         cfg.budget.run_max_requests,
         cfg.budget.retries,
@@ -683,5 +802,19 @@ vera: {}
                 .iter()
                 .all(|e| e.role != "workers")
         );
+    }
+
+    #[test]
+    fn prompts_match_terminal_tool_schemas() {
+        let playbook = crate::playbook::Playbook::builtin();
+        assert!(prompts::WORKER.contains(&submit_worker_result_spec(&playbook).name));
+        assert!(!prompts::WORKER.contains("submit_report"));
+        assert!(prompts::LEAD_PLAN.contains(&terminal_submit_plan_spec().name));
+        assert!(prompts::LEAD_SYNTHESIZE.contains(&submit_findings_spec(&playbook).name));
+        assert!(prompts::LEAD_SYNTHESIZE.contains("`not_checked`"));
+        assert!(!prompts::LEAD_SYNTHESIZE.contains("`unresolved`"));
+        assert!(prompts::INVESTIGATOR.contains(&submit_findings_spec(&playbook).name));
+        assert!(prompts::VALIDATOR.contains(&crate::tools::terminal_submit_verdict_spec().name));
+        assert!(prompts::DEDUP.contains("submit_groups"));
     }
 }

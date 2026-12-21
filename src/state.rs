@@ -190,8 +190,8 @@ impl ReviewState {
         if !p.exists() {
             return Ok(None);
         }
-        let s = std::fs::read_to_string(&p)?;
-        match serde_json::from_str::<Self>(&s) {
+        let bytes = std::fs::read(&p)?;
+        match serde_json::from_slice::<Self>(&bytes) {
             Ok(st) => Ok(Some(st)),
             Err(e) => {
                 tracing::warn!("ignoring corrupt state {}: {e}", p.display());
@@ -338,10 +338,24 @@ impl ReviewState {
         }
     }
 
+    /// Apply a recheck verdict to an existing tracked finding, updating status
+    /// and any validator-corrected severity or line bounds while preserving
+    /// its posting history.
+    pub fn apply_recheck(&mut self, rc: &Finding, status: FindingState) {
+        let id = rc.id();
+        if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
+            f.status = status;
+            f.severity = rc.severity;
+            f.start_line = rc.start_line;
+            f.end_line = rc.end_line;
+        }
+    }
+
     /// Upsert a finding into state. An existing `posted` flag is preserved
     /// while the finding stays open; a resolved/rejected finding that comes
-    /// back open is a reopen and needs publishing again. Returns true when
-    /// the call reopened a previously closed finding.
+    /// back open resets `posted` so it publishes again. Returns true only when
+    /// a previously `Resolved` finding was reopened (never for a previously
+    /// `Rejected` candidate that was never surfaced).
     pub fn upsert(&mut self, f: &Finding, status: FindingState) -> bool {
         if f.duplicate_of.is_some() {
             self.findings.retain(|old| old.id != f.id());
@@ -349,9 +363,11 @@ impl ReviewState {
         }
         let id = f.id();
         if let Some(e) = self.findings.iter_mut().find(|x| x.id == id) {
-            let reopened = matches!(e.status, FindingState::Resolved | FindingState::Rejected)
+            let was_closed = matches!(e.status, FindingState::Resolved | FindingState::Rejected)
                 && matches!(status, FindingState::Open | FindingState::Uncertain);
-            let posted = e.posted && !reopened;
+            let reopened = e.status == FindingState::Resolved
+                && matches!(status, FindingState::Open | FindingState::Uncertain);
+            let posted = e.posted && !was_closed;
             *e = StateFinding {
                 posted,
                 ..StateFinding::from_finding(f, status)

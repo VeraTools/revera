@@ -199,6 +199,25 @@ pub fn accepted_counts_json(report: &serde_json::Value) -> AcceptedCounts {
     count_severities(accepted_values(report).map(|f| f["severity"].as_str().unwrap_or("")))
 }
 
+fn sensitive_glob_set() -> &'static globset::GlobSet {
+    static SET: std::sync::OnceLock<globset::GlobSet> = std::sync::OnceLock::new();
+    SET.get_or_init(|| crate::tools::glob_set(crate::config::SENSITIVE_GLOBS))
+}
+
+fn has_unsafe_suggestion_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200E}'
+                    | '\u{200F}'
+                    | '\u{061C}'
+            )
+    })
+}
+
 /// Fail closed unless this is an exact, small replacement of added RIGHT-side lines.
 pub fn checked_suggestion(
     f: &Finding,
@@ -218,11 +237,11 @@ pub fn checked_suggestion(
         || s.replacement.len() > 2000
         || s.replacement.lines().count() > 20
         || [&s.original, &s.replacement].iter().any(|v| {
-            v.contains(['\0', '\r'])
+            has_unsafe_suggestion_char(v)
                 || v.contains("<!--")
                 || crate::redact::text(v).as_ref() != v.as_str()
         })
-        || crate::tools::glob_set(crate::config::SENSITIVE_GLOBS).is_match(&f.file)
+        || sensitive_glob_set().is_match(&f.file)
     {
         return None;
     }

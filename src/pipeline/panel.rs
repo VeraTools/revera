@@ -118,86 +118,98 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
     let n_scouts = lanes.len();
 
     let terminal = submit_findings_spec(&cfg.playbook);
-    let user = investigator_user(req, &prep.diff, cfg.review.max_diff_bytes)
-        + &prep.guidance.prompt_block()
-        + &prep.tracked_block(cfg.review.validate);
+    let user: std::sync::Arc<str> = std::sync::Arc::from(
+        investigator_user(req, &prep.diff, cfg.review.max_diff_bytes)
+            + &prep.guidance.prompt_block()
+            + &prep.tracked_block(cfg.review.validate),
+    );
+    let fingerprint = serde_json::to_string(&cfg.review_fingerprint("panel"))
+        .expect("serializing a JSON value cannot fail");
     let max_req = cfg.budget.run_max_requests;
     let ledger0 = prep.ledger.clone();
     let tb0 = prep.toolbox.clone();
     let timing0 = prep.timing.clone();
     let wall = prep.wall;
     let investigation_deadline = prep.investigation_deadline();
-    let lane_futs = lanes.iter().map(|(focus, route)| {
-        let ledger = ledger0.clone();
-        let tb = tb0.clone();
-        let user = user.clone();
-        let terminal = terminal.clone();
-        let focus = focus.clone();
-        let route = route.clone();
-        let retries = cfg.budget.retries;
-        let timing = timing0.clone();
-        async move {
-            let lane_start = std::time::Instant::now();
-            if ledger.request_count() >= max_req || lane_start >= investigation_deadline {
-                timing.record(
-                    "lane",
-                    &format!("panel:{focus}"),
-                    lane_start,
-                    wall,
-                    "skipped",
+    let lane_futs = lanes
+        .iter()
+        .enumerate()
+        .map(|(lane_index, (focus, route))| {
+            let ledger = ledger0.clone();
+            let tb = tb0.clone();
+            let user = user.clone();
+            let terminal = terminal.clone();
+            let focus = focus.clone();
+            let route = route.clone();
+            let retries = cfg.budget.retries;
+            let timing = timing0.clone();
+            let key = super::cache_key_from_fingerprint(&fingerprint, &focus, None);
+            async move {
+                let lane_start = std::time::Instant::now();
+                if ledger.request_count() >= max_req || lane_start >= investigation_deadline {
+                    timing.record(
+                        "lane",
+                        &format!("panel:{focus}"),
+                        lane_start,
+                        wall,
+                        "skipped",
+                    );
+                    return (lane_index, focus, None, lane_start);
+                }
+                let budget = clamp_budget(
+                    cfg.scout_tool_calls(),
+                    cfg.budget.agent_max_seconds,
+                    investigation_deadline,
                 );
-                return (focus, None, lane_start);
+                let client = match make_client(
+                    &route,
+                    &focus,
+                    Some(key),
+                    ledger,
+                    max_req,
+                    retries,
+                    &terminal.name,
+                ) {
+                    Ok(c) => c,
+                    Err(e) => return (lane_index, focus, Some(Ok(Err(e))), lane_start),
+                };
+                let addendum =
+                    focus_addendum_for(&focus, &cfg.playbook).expect("validated before prepare");
+                let system = format!(
+                    "{}{}\n\n# Focus: {}\n\n{}",
+                    prompts::INVESTIGATOR,
+                    cfg.playbook.investigator_block(),
+                    focus,
+                    addendum
+                );
+                // Even the agent's terminal grace must leave validation time intact.
+                let run = tokio::time::timeout_at(
+                    investigation_deadline.into(),
+                    run_agent_checked(
+                        client.as_ref(),
+                        &system,
+                        &user,
+                        &tb,
+                        &terminal,
+                        &budget,
+                        &findings_terminal_check,
+                    ),
+                )
+                .await;
+                (lane_index, focus, Some(run), lane_start)
             }
-            let budget = clamp_budget(
-                cfg.scout_tool_calls(),
-                cfg.budget.agent_max_seconds,
-                investigation_deadline,
-            );
-            let key = super::cache_key(cfg, "panel", &focus, None);
-            let client = match make_client(
-                &route,
-                &focus,
-                Some(key),
-                ledger,
-                max_req,
-                retries,
-                &terminal.name,
-            ) {
-                Ok(c) => c,
-                Err(e) => return (focus, Some(Ok(Err(e))), lane_start),
-            };
-            let addendum =
-                focus_addendum_for(&focus, &cfg.playbook).expect("validated before prepare");
-            let system = format!(
-                "{}{}\n\n# Focus: {}\n\n{}",
-                prompts::INVESTIGATOR,
-                cfg.playbook.investigator_block(),
-                focus,
-                addendum
-            );
-            // Even the agent's terminal grace must leave validation time intact.
-            let run = tokio::time::timeout_at(
-                investigation_deadline.into(),
-                run_agent_checked(
-                    client.as_ref(),
-                    &system,
-                    &user,
-                    &tb,
-                    &terminal,
-                    &budget,
-                    &findings_terminal_check,
-                ),
-            )
-            .await;
-            (focus, Some(run), lane_start)
-        }
-    });
-    let mut stream =
-        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+        });
+    let mut completed: Vec<_> = futures::stream::iter(lane_futs)
+        .buffer_unordered(cfg.review.concurrency.max(1))
+        .collect()
+        .await;
+    // Sort by configured lane index before collapsing so Finding::id() and
+    // report ordering do not depend on async completion races.
+    completed.sort_by_key(|(lane_index, _, _, _)| *lane_index);
 
     let mut raw: Vec<Finding> = vec![];
     let mut skipped = 0usize;
-    while let Some((focus, run, lane_start)) = stream.next().await {
+    for (_, focus, run, lane_start) in completed {
         let Some(run) = run else {
             skipped += 1;
             continue;
@@ -286,7 +298,8 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
         ));
     }
     let n_raw = raw.len();
-    let n_unique = crate::findings::collapse(raw.clone()).len();
+    let unique = crate::findings::collapse(raw);
+    let n_unique = unique.len();
     prep.report_note = Some(format!(
         "panel: {n_scouts} scouts, {n_raw} raw candidates → {n_unique} unique"
     ));
@@ -296,7 +309,7 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
     );
 
     let labels: Vec<String> = lanes.iter().map(|(f, _)| format!("scout:{f}")).collect();
-    finish(cfg, prep, raw, &labels).await
+    finish(cfg, prep, unique, &labels).await
 }
 
 #[cfg(test)]

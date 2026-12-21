@@ -566,11 +566,16 @@ async fn review(a: ReviewArgs) -> i32 {
         eprintln!("error: {e}");
         return 1;
     }
-    let body = a
-        .body_file
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .unwrap_or_default();
+    let body = match a.body_file.as_ref() {
+        Some(p) => match std::fs::read_to_string(p) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error: cannot read --body-file {}: {e}", p.display());
+                return 1;
+            }
+        },
+        None => String::new(),
+    };
 
     // Event mode supplies base/head/title/body and GitHub-backed state.
     let api = ev.as_ref().filter(|_| !a.private).map(|e| {
@@ -590,7 +595,7 @@ async fn review(a: ReviewArgs) -> i32 {
                 if let Err(err) = crate::git::materialize_head(&repo, &e.head_sha).await {
                     if crate::git::tracked_dirty(&repo).await.unwrap_or(false) {
                         eprintln!("error: {err:#}");
-                        return 2;
+                        return 1;
                     }
                     eprintln!("error: cannot check out PR head {}: {err:#}", e.head_sha);
                     return 1;

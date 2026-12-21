@@ -133,10 +133,19 @@ fn make_single_client(
 
 /// Deterministic, credential-free cache identity for one review strategy and lane.
 pub fn cache_key(cfg: &Config, strategy: &str, role: &str, file: Option<&str>) -> String {
-    use sha2::{Digest, Sha256};
-
     let fingerprint = serde_json::to_string(&cfg.review_fingerprint(strategy))
         .expect("serializing a JSON value cannot fail");
+    cache_key_from_fingerprint(&fingerprint, role, file)
+}
+
+/// Same as [`cache_key`], reusing a pre-serialized `review_fingerprint` string.
+pub(crate) fn cache_key_from_fingerprint(
+    fingerprint: &str,
+    role: &str,
+    file: Option<&str>,
+) -> String {
+    use sha2::{Digest, Sha256};
+
     let material = format!("{fingerprint}\0{role}\0{}", file.unwrap_or(""));
     let digest = hex::encode(Sha256::digest(material.as_bytes()));
     format!("revera-{}", &digest[..16])

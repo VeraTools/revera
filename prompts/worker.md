@@ -5,7 +5,7 @@ If web tools are listed, use local evidence first; send only public package/vers
 
 Start from the given symbols. Search for callers and exact strings with the available search tools, and use `read_file` to confirm exact lines. Stop when the stop condition is met.
 
-Call `submit_report` exactly once with:
+Call `submit_worker_result` exactly once with:
 - `result`: `complete` or `blocked` (with `blocked_reason`)
 - `answer`: 1-5 sentences answering the question directly
 - `evidence`: list of `{path, start_line, end_line, note}` you actually read; every claim in `answer` must be backed by one
