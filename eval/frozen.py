@@ -175,7 +175,9 @@ def score(findings, truth, min_sev, candidate_fixes):
             or rationale == "run time budget exhausted"
         )
         surfaced = (
-            st == "accepted" and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
+            st == "accepted"
+            and not f.get("duplicate_of")
+            and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
         )
         fix = f.get("validated_fix")
         cases.append(
@@ -439,6 +441,7 @@ def main():
                 1
                 for f in rep["findings"]
                 if f.get("validation_status") == "accepted"
+                and not f.get("duplicate_of")
                 and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
             ),
             "candidate_digest": got,

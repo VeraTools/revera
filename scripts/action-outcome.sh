@@ -31,13 +31,28 @@ findings=0
 if [ "$report" = - ]; then
   if [ "$code" != 0 ]; then status=failed; fi
 elif [ "$status" != failed ] && [ ! -L "$report" ] && [ -f "$report" ]; then
-  if findings=$(python3 - "$report" <<'PY'
+  if findings=$(python3 -I - "$report" "${GITHUB_STEP_SUMMARY:-}" <<'PY'
 import json, sys
 try:
-    rep = json.load(open(sys.argv[1]))
+    with open(sys.argv[1], encoding="utf-8") as fh:
+        rep = json.load(fh)
     if not isinstance(rep.get("findings"), list) or not isinstance(rep.get("plan", {}).get("summary_markdown"), str):
         raise ValueError("missing findings/plan.summary_markdown")
-    print(len([f for f in rep["findings"] if f.get("validation_status") == "accepted"]))
+    accepted = [
+        f
+        for f in rep["findings"]
+        if isinstance(f, dict)
+        and f.get("validation_status") == "accepted"
+        and f.get("duplicate_of") is None
+    ]
+    summary_path = sys.argv[2]
+    if summary_path:
+        try:
+            with open(summary_path, "a", encoding="utf-8") as sf:
+                sf.write(rep["plan"]["summary_markdown"] + "\n")
+        except OSError:
+            pass
+    print(len(accepted))
 except Exception as e:
     sys.stderr.write(f"revera: cannot read report: {e}\n")
     sys.exit(1)
@@ -64,12 +79,7 @@ out=${GITHUB_OUTPUT:-/dev/null}
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   if [ "$report" = - ]; then
     printf '## Revera index\n\n**Status: %s** — revera exited %s; see the step log.\n' "$status" "$code" >> "$GITHUB_STEP_SUMMARY"
-  elif [ -n "$report_out" ]; then
-    python3 - "$report_out" <<'PY' >> "$GITHUB_STEP_SUMMARY" || true
-import json, sys
-print(json.load(open(sys.argv[1]))["plan"]["summary_markdown"])
-PY
-  else
+  elif [ -z "$report_out" ]; then
     printf '## Revera review\n\n**Status: failed** — revera exited %s before writing a report; see the step log.\n' "$code" >> "$GITHUB_STEP_SUMMARY"
   fi
 fi

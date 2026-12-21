@@ -41,7 +41,12 @@ models:
   validator: {protocol: scripted, script: $W/$arm.json, model: $arm}
 YAML
 done
-sed -i 's/min_severity: low/min_severity: medium/' "$W/accept.yaml"
+python3 -I - "$W/accept.yaml" <<'PY'
+from pathlib import Path
+import sys
+p = Path(sys.argv[1])
+p.write_text(p.read_text().replace("min_severity: low", "min_severity: medium"))
+PY
 
 cat > "$W/truth.json" <<'JSON'
 {"div-zero": {"label": "true", "high_impact": true, "fix_safe": false}, "overflow": {"label": "false"}}

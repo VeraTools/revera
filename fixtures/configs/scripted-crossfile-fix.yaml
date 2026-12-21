@@ -12,7 +12,7 @@ models:
     model: scripted-validator
 vera:
   executable: vera
-  version: "1.4.1"
+  version: "3.0.0"
   backend: api
   embedding:
     base_url: ${REVERA_EMBEDDING_BASE_URL}

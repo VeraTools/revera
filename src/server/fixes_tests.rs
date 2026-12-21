@@ -1698,10 +1698,13 @@ async fn worker_checkout(s: &Server, job_id: &str) -> (PathBuf, String) {
 }
 
 #[tokio::test]
+#[ignore = "requires Linux bubblewrap sandbox (set REVERA_TEST_SANDBOX=1)"]
 async fn sandbox_empty_patch_retries_exhaust_attempts_and_preserve_honest_report() {
-    if std::env::var("REVERA_TEST_SANDBOX").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("REVERA_TEST_SANDBOX").as_deref(),
+        Ok("1"),
+        "set REVERA_TEST_SANDBOX=1 to run bubblewrap sandbox tests"
+    );
     assert!(fix::sandbox::probe().await.available);
     let (_data, s, mock, job) = fixture().await;
     let (checkout, head) = worker_checkout(&s, &job).await;
@@ -1817,10 +1820,13 @@ async fn execution_rechecks_requester_or_confirming_admin_and_keeps_author_previ
 }
 
 #[tokio::test]
+#[ignore = "requires Linux bubblewrap sandbox (set REVERA_TEST_SANDBOX=1)"]
 async fn sandbox_retry_rechecks_live_requester_permission_before_more_paid_work() {
-    if std::env::var("REVERA_TEST_SANDBOX").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("REVERA_TEST_SANDBOX").as_deref(),
+        Ok("1"),
+        "set REVERA_TEST_SANDBOX=1 to run bubblewrap sandbox tests"
+    );
     let (_data, s, mock, job) = fixture().await;
     let (_, head) = worker_checkout(&s, &job).await;
     Mock::given(method("GET"))
@@ -1866,10 +1872,13 @@ fn completion(name: &str, args: Value) -> Value {
 }
 
 #[tokio::test]
+#[ignore = "requires Linux bubblewrap sandbox (set REVERA_TEST_SANDBOX=1)"]
 async fn sandbox_ready_automatically_publishes_opted_in_draft_once_with_controller_audit() {
-    if std::env::var("REVERA_TEST_SANDBOX").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("REVERA_TEST_SANDBOX").as_deref(),
+        Ok("1"),
+        "set REVERA_TEST_SANDBOX=1 to run bubblewrap sandbox tests"
+    );
     let (_data, s, mock, job) = fixture().await;
     let (_, head) = worker_checkout(&s, &job).await;
     {
@@ -1921,10 +1930,13 @@ async fn sandbox_ready_automatically_publishes_opted_in_draft_once_with_controll
 }
 
 #[tokio::test]
+#[ignore = "requires Linux bubblewrap sandbox (set REVERA_TEST_SANDBOX=1)"]
 async fn sandbox_overall_deadline_cancels_generation_tests_and_cumulative_retries() {
-    if std::env::var("REVERA_TEST_SANDBOX").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("REVERA_TEST_SANDBOX").as_deref(),
+        Ok("1"),
+        "set REVERA_TEST_SANDBOX=1 to run bubblewrap sandbox tests"
+    );
     assert!(seconds_left(tokio::time::Instant::now() - Duration::from_millis(1)).is_err());
     for stage in ["generation", "tests", "retries"] {
         let (_data, s, mock, job) = fixture().await;
@@ -2473,10 +2485,13 @@ async fn followup_resolution_requires_state_or_independent_verifier_evidence() {
     }
 }
 #[tokio::test]
+#[ignore = "requires Linux bubblewrap sandbox (set REVERA_TEST_SANDBOX=1)"]
 async fn sandbox_full_worker_generate_tests_verify_approve_deliver_followup() {
-    if std::env::var("REVERA_TEST_SANDBOX").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("REVERA_TEST_SANDBOX").as_deref(),
+        Ok("1"),
+        "set REVERA_TEST_SANDBOX=1 to run bubblewrap sandbox tests"
+    );
     assert!(fix::sandbox::probe().await.available);
     let (_data, s, mock, job_id) = fixture().await;
     let (checkout, head) = worker_checkout(&s, &job_id).await;

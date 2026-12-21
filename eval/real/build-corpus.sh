@@ -59,7 +59,7 @@ while IFS=$'\t' read -r name repo url intro subject; do
     # the intro commit's full message is the PR's stated intent in eval
     msg="$(git -C "$m" log -1 --format=%B "$intro")"
     [ -n "$msg" ] || msg="$subject"
-    GIT_COMMITTER_DATE="${GIT_COMMITTER_DATE} +1 hour" git -C "$d" commit -q -F - <<<"$msg"
+    GIT_COMMITTER_DATE="2026-01-01T01:00:00Z" git -C "$d" commit -q -F - <<<"$msg"
     git -C "$d" tag head
     echo "built $name"
 done < "$EVAL/tmp/real-cases.tsv"

@@ -1102,10 +1102,13 @@ async fn live_generate_diff_test_verify() {
 }
 
 #[tokio::test]
+#[ignore = "requires Linux bubblewrap sandbox (set REVERA_TEST_SANDBOX=1)"]
 async fn sandbox_isolation_limits_and_test_runner() {
-    if std::env::var("REVERA_TEST_SANDBOX").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("REVERA_TEST_SANDBOX").as_deref(),
+        Ok("1"),
+        "set REVERA_TEST_SANDBOX=1 to run bubblewrap sandbox tests"
+    );
     let status = sandbox::probe().await;
     assert!(status.available, "{status:?}");
     let t = temp();

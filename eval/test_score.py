@@ -83,16 +83,31 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(inline_findings([explicit], [comment(explicit)]), [explicit])
 
     def test_matching_uses_augmenting_paths(self):
-        flexible, narrow = finding("both", line=80), finding("first", line=80)
+        flexible, narrow = finding("both", line=5), finding("first", line=5)
         defects = [
-            {"file": "src/a.rs", "line_min": 1, "line_max": 1, "keywords": ["both", "first"]},
-            {"file": "src/a.rs", "line_min": 10, "line_max": 10, "keywords": ["both"]},
+            {"file": "src/a.rs", "line_min": 4, "line_max": 6, "keywords": ["both", "first"]},
+            {"file": "src/a.rs", "line_min": 4, "line_max": 6, "keywords": ["both"]},
         ]
         self.assertEqual(len(match_findings([flexible, narrow], defects)), 2)
         row = score_report(
             [flexible, narrow], [comment(flexible), comment(narrow)], {"defects": defects}
         )
         self.assertEqual((row["tp"], row["tp_inline"], row["fp_inline"]), (2, 2, 0))
+
+    def test_tp_requires_both_window_and_keyword_and_excludes_duplicates(self):
+        truth = {
+            "defects": [{"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]}],
+            "also_valid": [{"file": "src/a.rs", "lines": [40, 45], "keywords": ["leak"]}],
+        }
+        wrong_text = finding("unrelated", line=21, title="unrelated")
+        wrong_line = finding("null-far", line=80, title="null deref")
+        matched = finding("null-hit", line=20, title="null deref")
+        dup = finding("null-dup", line=20, title="null deref", duplicate_of="0123456789ab")
+        also1 = finding("leak-1", line=42, title="memory leak")
+        also2 = finding("leak-2", line=43, title="memory leak")
+        row = score_report([wrong_text, wrong_line, matched, dup, also1, also2], [], truth)
+        # matched -> TP; dup -> ignored; also1 -> extra_valid (1-to-1); wrong_text, wrong_line, also2 -> 3 FP
+        self.assertEqual((row["tp"], row["fn"], row["extra_valid"], row["fp"]), (1, 0, 1, 3))
 
     def test_also_valid_requires_keyword_and_overlapping_window(self):
         truth = {

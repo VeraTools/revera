@@ -22,7 +22,7 @@ repo() {
 
 commit() {
     git -C "$1" add -A
-    GIT_COMMITTER_DATE="${GIT_COMMITTER_DATE} +1 hour" git -C "$1" commit -qm "$2"
+    GIT_COMMITTER_DATE="2026-01-01T01:00:00Z" git -C "$1" commit -qm "$2"
     [ -n "${3:-}" ] && git -C "$1" tag "$3"
 }
 

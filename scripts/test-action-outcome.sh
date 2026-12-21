@@ -11,6 +11,7 @@ good="$tmp/good.json"
 cat > "$good" <<'EOF'
 {"status":"complete","plan":{"summary_markdown":"## Revera review\n"},"findings":[
   {"validation_status":"accepted"},
+  {"validation_status":"accepted","duplicate_of":"0123456789ab"},
   {"validation_status":"rejected"},
   {"validation_status":"accepted"}
 ]}
@@ -95,7 +96,7 @@ fi
 
 mkdir "$tmp/checkout"
 cd "$tmp/checkout"
-for path in .revera .vera .revera/vera-cache.json; do
+for path in .revera .vera .revera/vera-cache.json .revera/report.json; do
     mkdir -p "$(dirname "$path")"
     ln -s "$tmp/missing" "$path"
     if "$HERE/action-mode.sh" pull_request >/dev/null 2>&1; then
@@ -104,6 +105,12 @@ for path in .revera .vera .revera/vera-cache.json; do
     fi
     rm "$path"
 done
+mkdir -p .revera/report.json
+if "$HERE/action-mode.sh" pull_request >/dev/null 2>&1; then
+    echo "FAIL: accepted directory at .revera/report.json" >&2
+    fails=$((fails + 1))
+fi
+rmdir .revera/report.json
 for event in pull_request pull_request_target push schedule workflow_dispatch; do
     case "$event" in pull_request*) want=review ;; *) want=index ;; esac
     if ! mode=$("$HERE/action-mode.sh" "$event") || [ "$mode" != "$want" ]; then
