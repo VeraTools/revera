@@ -80,6 +80,11 @@ struct RepoPulls {
     refreshed_at: String,
 }
 
+enum PullChange {
+    Open(Box<PullSummary>),
+    Closed { updated_at: String },
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     repos: BTreeMap<u64, RepoPulls>,
@@ -87,7 +92,7 @@ pub(super) struct Cache {
     details: BTreeMap<(u64, u64), (Instant, Value)>,
     generations: BTreeMap<u64, u64>,
     // Webhook observations made while a listing is in flight, including closes.
-    changes: BTreeMap<(u64, u64), (u64, Option<PullSummary>)>,
+    changes: BTreeMap<(u64, u64), (u64, PullChange)>,
 }
 
 impl Cache {
@@ -146,20 +151,20 @@ impl Cache {
                 }
             }
         }
-        for ((id, number), (at, pull)) in &self.changes {
+        for ((id, number), (at, change)) in &self.changes {
             if *id == repo.id && *at > generation {
-                match pull {
-                    Some(pull) => {
+                match change {
+                    PullChange::Open(pull) => {
                         if pulls
                             .get(number)
                             // GitHub timestamps have second precision: on a tie the
                             // change observed during the listing wins.
                             .is_none_or(|listed| pull.updated_at >= listed.updated_at)
                         {
-                            pulls.insert(*number, pull.clone());
+                            pulls.insert(*number, (**pull).clone());
                         }
                     }
-                    None => {
+                    PullChange::Closed { .. } => {
                         pulls.remove(number);
                     }
                 }
@@ -203,13 +208,52 @@ impl Cache {
         let Some(pull) = PullSummary::parse(&repo, &payload["pull_request"]) else {
             return;
         };
+        let open = action != "closed" && payload["pull_request"]["state"] != "closed";
+        // Ignore strictly older out-of-order open webhooks so stale labeled/edited
+        // deliveries never overwrite a newer head_sha or resurrect a closed PR.
+        if open {
+            if let Some(existing) = self
+                .repos
+                .get(&repo.id)
+                .and_then(|cached| cached.pulls.iter().find(|pr| pr.number == pull.number))
+                && !existing.updated_at.is_empty()
+                && !pull.updated_at.is_empty()
+                && pull.updated_at < existing.updated_at
+            {
+                return;
+            }
+            if let Some((_, change)) = self.changes.get(&(repo.id, pull.number))
+                && !pull.updated_at.is_empty()
+            {
+                let stale = match change {
+                    PullChange::Open(changed) => {
+                        !changed.updated_at.is_empty() && pull.updated_at < changed.updated_at
+                    }
+                    PullChange::Closed { updated_at } => {
+                        !updated_at.is_empty()
+                            && if action == "reopened" {
+                                pull.updated_at < *updated_at
+                            } else {
+                                pull.updated_at <= *updated_at
+                            }
+                    }
+                };
+                if stale {
+                    return;
+                }
+            }
+        }
         self.details.remove(&(repo.id, pull.number));
         let generation = self.invalidate(repo.id);
-        let open = action != "closed" && payload["pull_request"]["state"] != "closed";
-        self.changes.insert(
-            (repo.id, pull.number),
-            (generation, open.then(|| pull.clone())),
-        );
+        let change = if open {
+            PullChange::Open(Box::new(pull.clone()))
+        } else {
+            PullChange::Closed {
+                updated_at: pull.updated_at.clone(),
+            }
+        };
+        self.changes
+            .insert((repo.id, pull.number), (generation, change));
         // an unlisted repository waits for its first full listing; one
         // upserted PR would otherwise pass for the whole open set
         let Some(cached) = self.repos.get_mut(&repo.id) else {
@@ -254,23 +298,6 @@ fn github_error() -> api::Error {
         StatusCode::BAD_GATEWAY,
         "GitHub pull request unavailable".into(),
     )
-}
-
-async fn allowed(server: &Server, app: &app::App, repo: &Repo) -> bool {
-    if repo.source() != Source::Installed
-        || !server
-            .allowed_owner(app, repo.full_name.split('/').next().unwrap_or(""))
-            .await
-    {
-        return false;
-    }
-    let installations = server.installations.lock().await;
-    // Before initial discovery, the persisted inventory is the known installation set.
-    installations.install_url.is_empty()
-        || installations
-            .installations
-            .iter()
-            .any(|i| i.id == repo.installation && i.allowed && !i.suspended)
 }
 
 fn jobs_for<'a>(
@@ -337,20 +364,41 @@ pub(super) async fn inbox(State(server): State<Arc<Server>>) -> Json<Value> {
             dashboard.jobs.values().cloned().collect::<Vec<_>>(),
         )
     };
+    let installations = server.installations.lock().await.clone();
     let mut ids = BTreeSet::new();
     for repo in repos {
-        if allowed(&server, &app, &repo).await {
+        if repo.source() != Source::Installed {
+            continue;
+        }
+        let owner = repo.full_name.split('/').next().unwrap_or("");
+        if !preferences.owner_allowed(
+            owner,
+            None,
+            server.implicit_owner(&preferences, &app, owner, None),
+        ) {
+            continue;
+        }
+        let inst_ok = installations.install_url.is_empty()
+            || installations
+                .installations
+                .iter()
+                .any(|i| i.id == repo.installation && i.allowed && !i.suspended);
+        if inst_ok {
             ids.insert(repo.id);
         }
     }
-    let cache = server.pulls.lock().unwrap();
-    let refreshed_at = cache.refreshed_at(&ids);
-    let mut pulls: Vec<_> = cache
-        .repos
-        .iter()
-        .filter(|(id, _)| ids.contains(id))
-        .flat_map(|(_, repo)| repo.pulls.iter())
-        .collect();
+    // Clone cached PR summaries and release the sync mutex before sorting/redacting.
+    let (refreshed_at, mut pulls) = {
+        let cache = server.pulls.lock().unwrap();
+        let refreshed_at = cache.refreshed_at(&ids).map(str::to_owned);
+        let pulls: Vec<PullSummary> = cache
+            .repos
+            .iter()
+            .filter(|(id, _)| ids.contains(id))
+            .flat_map(|(_, repo)| repo.pulls.iter().cloned())
+            .collect();
+        (refreshed_at, pulls)
+    };
     pulls.sort_by(|a, b| {
         b.updated_at
             .cmp(&a.updated_at)
@@ -421,9 +469,11 @@ fn truncated(connection: &Value) -> bool {
     connection["totalCount"].as_u64().unwrap_or(0) > nodes(connection).len() as u64
 }
 fn author(value: &Value, bot: &str) -> Value {
-    json!({"login": value["login"], "bot": value["__typename"] == "Bot",
-        // GraphQL names a Bot actor by its slug; REST appends `[bot]`
-        "revera": value["login"].as_str().is_some_and(|l| l == bot || l.strip_suffix("[bot]") == Some(bot))})
+    let is_bot = value["__typename"] == "Bot";
+    json!({"login": value["login"], "bot": is_bot,
+        // GraphQL names a Bot actor by its slug; REST appends `[bot]`. Require
+        // Bot typename so a human user with the same login cannot spoof Revera.
+        "revera": is_bot && value["login"].as_str().is_some_and(|l| l == bot || l.strip_suffix("[bot]") == Some(bot))})
 }
 fn comment(value: &Value, bot: &str) -> Value {
     json!({"id": value["id"], "author": author(&value["author"], bot),
@@ -467,11 +517,7 @@ pub(super) async fn detail(
     State(server): State<Arc<Server>>,
     Path((owner, name, number)): Path<(String, String, u64)>,
 ) -> Result<Json<Value>, api::Error> {
-    let repo = api::repo(&server, &format!("{owner}/{name}")).await?;
-    let app = server.setup.lock().await.app.clone().ok_or_else(missing)?;
-    if !allowed(&server, &app, &repo).await {
-        return Err(missing());
-    }
+    let (app, repo) = server.installed_repo(&owner, &name).await?;
     let (cached, generation) = {
         let mut cache = server.pulls.lock().unwrap();
         (cache.detail((repo.id, number)), cache.generation(repo.id))

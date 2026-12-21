@@ -380,6 +380,24 @@ fn persist(data: &FsPath, entry: &Entry) -> Result<()> {
     crate::fsutil::write_atomic_in(&root, "log.txt", crate::redact::text(&log).as_bytes())
 }
 impl Store {
+    pub(super) fn active_external_targets(&self) -> Vec<(u64, u64)> {
+        self.entries
+            .values()
+            .filter(|entry| {
+                entry.context.repo.source() == Source::External
+                    && (matches!(
+                        entry.record.state.as_str(),
+                        "awaiting_confirmation"
+                            | "queued"
+                            | "generating"
+                            | "validating"
+                            | "publishing"
+                            | "verifying"
+                    ) || self.running.contains_key(&entry.record.id))
+            })
+            .map(|entry| (entry.context.repo.id, entry.record.pr))
+            .collect()
+    }
     pub(super) fn for_pull(&self, repo_id: u64, number: u64) -> Vec<Value> {
         let mut entries: Vec<_> = self
             .entries

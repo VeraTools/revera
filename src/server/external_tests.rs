@@ -428,10 +428,10 @@ async fn external_tracking_discover_choose_ignore_etag_close_untrack_and_caps() 
 
 #[tokio::test]
 async fn external_rate_limits_back_off_and_persist() {
-    for (status, retry, remaining) in [
-        (429, Some("120"), false),
-        (403, None, true),
-        (403, None, false),
+    for (status, retry, remaining, body) in [
+        (429, Some("120"), false, ""),
+        (403, None, true, ""),
+        (403, None, false, r#"{"message":"API rate limit exceeded"}"#),
     ] {
         let mock = MockServer::start().await;
         no_writes(&mock).await;
@@ -447,6 +447,9 @@ async fn external_rate_limits_back_off_and_persist() {
                     "x-ratelimit-reset",
                     (crate::timeutil::now_unix() + 180).to_string(),
                 );
+        }
+        if !body.is_empty() {
+            response = response.set_body_string(body);
         }
         Mock::given(method("GET"))
             .respond_with(response)
@@ -467,6 +470,30 @@ async fn external_rate_limits_back_off_and_persist() {
         }
         assert!(external::Store::load(data.path()).unwrap().retry_at > crate::timeutil::now_unix());
     }
+    // A non-rate-limit 403 (e.g. DMCA takedown) maps to per-repo 422 without global lockout.
+    let mock = MockServer::start().await;
+    no_writes(&mock).await;
+    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(403)
+                .set_body_json(json!({"message": "Repository access blocked"})),
+        )
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let error = external::submit(
+        &server,
+        "https://github.com/community/project/pull/7",
+        dashboard::Mode::Standard,
+        "manual",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.status, 422);
+    assert!(error.retry_after.is_none());
+    assert_eq!(server.external.lock().await.retry_at, 0);
+    assert_eq!(external::Store::load(data.path()).unwrap().retry_at, 0);
 }
 
 fn tracked(number: u64) -> external::Tracked {
