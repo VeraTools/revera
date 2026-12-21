@@ -1025,6 +1025,7 @@ async fn administrator(server: &Server) -> (String, String) {
         csrf: csrf.clone(),
         exp: crate::timeutil::now_unix() + 3600,
         kind: "session".into(),
+        epoch: 0,
     };
     (
         format!(

@@ -78,6 +78,7 @@ async fn fixture() -> (tempfile::TempDir, Arc<Server>, MockServer, String) {
             allowed: true,
             repo_count: Some(1),
             error: None,
+            denied: false,
         });
     Mock::given(method("POST"))
         .and(path("/app/installations/9/access_tokens"))
@@ -327,6 +328,7 @@ async fn call(
         csrf: "csrf-fixture".into(),
         exp: crate::timeutil::now_unix() + 3600,
         kind: "session".into(),
+        epoch: 0,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

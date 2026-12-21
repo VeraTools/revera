@@ -201,6 +201,10 @@ fn registry() -> &'static RwLock<Registry> {
     R.get_or_init(|| RwLock::new(Registry::default()))
 }
 
+fn read_registry() -> std::sync::RwLockReadGuard<'static, Registry> {
+    registry().read().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn write_registry() -> std::sync::RwLockWriteGuard<'static, Registry> {
     registry().write().unwrap_or_else(PoisonError::into_inner)
 }
@@ -264,6 +268,9 @@ pub fn register(value: &str) {
     if v.len() < MIN_SECRET_LEN {
         return;
     }
+    if read_registry().permanent.contains(v) {
+        return;
+    }
     write_registry().register(v);
 }
 
@@ -277,7 +284,19 @@ pub fn register_expiring(value: &str, valid_for: Duration) {
         return;
     }
     let now = Instant::now();
-    write_registry().register_until(v, now + valid_for + EXPIRED_GRACE, now);
+    let until = now + valid_for + EXPIRED_GRACE;
+    {
+        let reg = read_registry();
+        if reg.permanent.contains(v)
+            || reg
+                .expiring
+                .get(v)
+                .is_some_and(|existing| *existing + Duration::from_secs(60) >= until)
+        {
+            return;
+        }
+    }
+    write_registry().register_until(v, until, now);
 }
 
 /// Read an environment variable holding a credential and register it.

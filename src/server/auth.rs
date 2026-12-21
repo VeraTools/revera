@@ -34,6 +34,8 @@ pub struct Session {
     pub csrf: String,
     pub exp: i64,
     pub kind: String,
+    #[serde(default)]
+    pub epoch: u64,
 }
 
 pub fn key(data: &Path) -> anyhow::Result<[u8; 32]> {
@@ -92,9 +94,25 @@ pub fn bootstrap(server: &Server, headers: &HeaderMap) -> bool {
     purpose(server, headers, SETUP, "setup").is_some()
 }
 
+pub fn setup_nonce(server: &Server, headers: &HeaderMap) -> Option<String> {
+    purpose(server, headers, SETUP, "setup")?["nonce"]
+        .as_str()
+        .map(str::to_owned)
+}
+
 pub async fn session(server: &Server, headers: &HeaderMap) -> Option<Session> {
     let session: Session = verify(&server.session_key, cookie(headers, SESSION)?)?;
     if session.kind != "session" || session.exp <= crate::timeutil::now_unix() {
+        return None;
+    }
+    let min_epoch = server
+        .session_epochs
+        .lock()
+        .unwrap()
+        .get(&session.user.login.to_ascii_lowercase())
+        .copied()
+        .unwrap_or(0);
+    if session.epoch < min_epoch {
         return None;
     }
     let dashboard = server.dashboard.lock().await;
@@ -247,11 +265,19 @@ pub async fn callback(
             return StatusCode::FORBIDDEN.into_response();
         }
     };
+    let epoch = server
+        .session_epochs
+        .lock()
+        .unwrap()
+        .get(&user.login.to_ascii_lowercase())
+        .copied()
+        .unwrap_or(0);
     let session = Session {
         user,
         csrf: uuid::Uuid::new_v4().simple().to_string(),
         exp: crate::timeutil::now_unix() + 14 * 86400,
         kind: "session".into(),
+        epoch,
     };
     // A full reconcile can take a while on a large inventory; the browser
     // must never wait on one (proxies time out and the session cookie is
@@ -316,7 +342,15 @@ pub async fn callback(
     response
 }
 
-pub async fn logout() -> Response {
+pub async fn logout(
+    State(server): State<Arc<Server>>,
+    axum::Extension(session): axum::Extension<Session>,
+) -> Response {
+    let key = session.user.login.to_ascii_lowercase();
+    let mut epochs = server.session_epochs.lock().unwrap();
+    let entry = epochs.entry(key).or_insert(0);
+    *entry = (*entry).max(session.epoch).saturating_add(1);
+    drop(epochs);
     let mut response = Json(json!({"ok": true})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,

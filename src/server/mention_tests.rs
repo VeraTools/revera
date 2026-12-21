@@ -1188,7 +1188,7 @@ async fn transient_git_fetch_is_retried_and_review_proceeds() {
         std::fs::read_to_string(data.path().join("attempts"))
             .unwrap()
             .trim(),
-        "3"
+        "2"
     );
     let log = std::fs::read_to_string(data.path().join("jobs").join(&current.id).join("log.txt"))
         .unwrap();
