@@ -1,5 +1,3 @@
-@import 'tailwindcss';
-
 :root {
   font-family:
     ui-sans-serif,
@@ -37,11 +35,61 @@
 :root[data-theme='dark'] {
   color-scheme: dark;
 }
-* {
+*,
+*::before,
+*::after {
   box-sizing: border-box;
+}
+ol,
+ul,
+menu {
+  margin: 0;
+  padding: 0;
+  list-style: none;
 }
 body {
   margin: 0;
+}
+img,
+svg {
+  display: inline-block;
+  vertical-align: middle;
+}
+img {
+  max-width: 100%;
+  height: auto;
+}
+dl,
+dd {
+  margin: 0;
+}
+pre {
+  margin: 0;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+.capitalize {
+  text-transform: capitalize;
+}
+.card {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px 20px;
+  background: var(--surface);
+}
+.dialog-title {
+  margin: 0 0 8px;
+  font-size: 16px;
+  font-weight: 600;
 }
 button,
 input,
@@ -402,6 +450,7 @@ code,
 }
 .health-line {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 10px;
   border: 1px solid var(--border);
@@ -422,7 +471,8 @@ code,
 .health-line .health-details {
   margin-left: auto;
   display: flex;
-  gap: 20px;
+  flex-wrap: wrap;
+  gap: 8px 16px;
   color: var(--muted);
 }
 .metrics {
@@ -630,13 +680,6 @@ a.row-title:hover {
   color: var(--muted);
   font-size: 11px;
   margin-top: 8px;
-}
-.health-line {
-  flex-wrap: wrap;
-}
-.health-line .health-details {
-  flex-wrap: wrap;
-  gap: 8px 16px;
 }
 .selection-cell {
   width: 40px;
@@ -1611,14 +1654,7 @@ textarea {
     grid-template-columns: 1fr;
   }
   .detail-layout {
-    grid-template-columns: 1fr;
     gap: 28px;
-  }
-  .detail-meta {
-    border-left: 0;
-    padding-left: 0;
-    border-top: 1px solid var(--border);
-    padding-top: 24px;
   }
   .detail-meta dl {
     grid-template-columns: repeat(2, 1fr);
@@ -1721,9 +1757,6 @@ textarea {
   }
   .field-grid .full {
     grid-column: auto;
-  }
-  .model-card {
-    padding: 20px;
   }
   .save-bar {
     flex-wrap: wrap;

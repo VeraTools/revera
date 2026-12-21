@@ -14,6 +14,8 @@
         return { lines, hunk, file, path: path || file?.path || 'Patch' };
       }),
   );
+  const totalLines = $derived(blocks.reduce((sum, block) => sum + block.lines.length, 0));
+  const collapseExtra = $derived(blocks.length > 6 || totalLines > 1500);
 </script>
 
 <section class="section" aria-label="Patch diff">
@@ -21,7 +23,10 @@
     <h2>Changes <span class="helper">{files.length} files</span></h2>
     <span class="helper">Unified diff · reviewed SHA</span>
   </div>
-  {#each blocks as block}<details class="diff-file" open>
+  {#each blocks as block, blockIndex (`${blockIndex}:${block.path}`)}<details
+      class="diff-file"
+      open={!collapseExtra || blockIndex === 0}
+    >
       <summary
         ><span class="mono">{block.path}</span>{#if block.file}<span class="file-stats"
             ><span class="muted">{block.file.status}</span>
@@ -29,7 +34,7 @@
             <span class="removed">−{block.file.deletions}</span></span
           >{/if}</summary
       >
-      <pre aria-label={`Diff for ${block.path}`}>{#each block.lines as line, index}<span
+      <pre aria-label={`Diff for ${block.path}`}>{#each block.lines as line, index (index)}<span
             class={{
               add: block.hunk >= 0 && index > block.hunk && line.startsWith('+'),
               remove: block.hunk >= 0 && index > block.hunk && line.startsWith('-'),

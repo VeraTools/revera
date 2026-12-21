@@ -32,7 +32,7 @@
     'unsupported',
   ];
   const filtered = $derived(fixes.filter((f) => !stateFilter || f.state === stateFilter));
-  const liveFix = $derived($live.fix);
+  const liveFix = $derived(live.fix);
   let generation = 0;
   async function load() {
     const current = ++generation;
@@ -55,6 +55,7 @@
   });
   $effect(() => {
     liveFix;
+    live.resync;
     untrack(() => void load());
   });
   function filter(value: string) {
@@ -98,7 +99,7 @@
           ><th>Updated</th></tr
         ></thead
       ><tbody>
-        {#each filtered as fix}<tr
+        {#each filtered as fix (fix.id)}<tr
             ><td
               ><a class="row-title" href={`/fixes/${fix.id}`}>{fix.pr_title}</a>
               <div class="row-meta">
@@ -127,7 +128,8 @@
         ? 'No fix requests in this state.'
         : 'No fix requests yet. Open a complete review with accepted findings and choose “Fix with Revera”, or request a fix with a PR mention or the GitHub Checks action. Generating a preview needs your consent.'}
     </p>
-    <a class="button" href="/reviews">Open reviews</a>
+    {#if stateFilter}<button class="button" onclick={() => filter('')}>Clear filter</button
+      >{:else}<a class="button" href="/reviews">Open reviews</a>{/if}
   </div>{/if}
 
 <style>

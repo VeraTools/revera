@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { page } from '$app/state';
   import { afterNavigate, goto } from '$app/navigation';
   import { Search } from '@lucide/svelte';
@@ -29,6 +29,8 @@
   let loading = $state(true);
   let ready = $state(false);
   let generation = 0;
+  let seenJob = live.job;
+  let seenResync = live.resync;
   const repoOptions = $derived([
     { value: '', label: 'All repositories' },
     ...repos.map((item) => ({ value: item.full_name, label: item.full_name })),
@@ -51,20 +53,44 @@
     search = '';
     q = '';
   }
-  async function load(more = false) {
+  async function load(more = false, limitOverride?: number) {
     const current = ++generation;
     loading = true;
     try {
-      const result = await api.jobs({
-        repo,
-        status,
-        kind,
-        q,
-        ...(more && next ? { before: next } : {}),
-      });
-      if (current !== generation) return;
-      jobs = more ? [...jobs, ...result.jobs] : result.jobs;
-      next = result.next;
+      const target = !more && limitOverride ? limitOverride : 25;
+      if (more || target <= 500) {
+        const result = await api.jobs({
+          repo,
+          status,
+          kind,
+          q,
+          ...(limitOverride ? { limit: String(limitOverride) } : {}),
+          ...(more && next ? { before: next } : {}),
+        });
+        if (current !== generation) return;
+        jobs = more ? [...jobs, ...result.jobs] : result.jobs;
+        next = result.next;
+      } else {
+        const collected: JobSummary[] = [];
+        let cursor: string | undefined;
+        while (collected.length < target) {
+          const batch = Math.min(500, target - collected.length);
+          const result = await api.jobs({
+            repo,
+            status,
+            kind,
+            q,
+            limit: String(batch),
+            ...(cursor ? { before: cursor } : {}),
+          });
+          if (current !== generation) return;
+          collected.push(...result.jobs);
+          cursor = result.next;
+          if (!cursor || !result.jobs.length) break;
+        }
+        jobs = collected;
+        next = cursor;
+      }
       error = '';
     } catch (cause) {
       if (current === generation) error = errorMessage(cause);
@@ -114,8 +140,22 @@
     status;
     kind;
     q;
-    $live.job;
-    if (ready) void load();
+    if (ready) untrack(() => void load());
+  });
+  $effect(() => {
+    const event = live.job;
+    const resync = live.resync;
+    if (!ready) return;
+    if (event === seenJob && resync === seenResync) return;
+    seenJob = event;
+    seenResync = resync;
+    const timer = setTimeout(() => {
+      untrack(() => {
+        const keep = jobs.length > 25 ? jobs.length : undefined;
+        void load(false, keep);
+      });
+    }, 250);
+    return () => clearTimeout(timer);
   });
 </script>
 

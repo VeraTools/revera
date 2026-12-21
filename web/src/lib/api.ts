@@ -7,6 +7,7 @@ import type {
   PullRequest,
   Settings,
   ServerSettings,
+  ServerSettingsUpdate,
   Role,
   TestResult,
   Trigger,
@@ -43,7 +44,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, method = 'GET', body?: unknown): Promise<T> {
-  if (mockMode) {
+  if (import.meta.env.VITE_MOCK === '1') {
     const { mockRequest } = await import('./mock');
     const payload = body === undefined ? undefined : JSON.parse(JSON.stringify(body));
     return mockRequest(path, method, payload) as Promise<T>;
@@ -59,7 +60,13 @@ async function request<T>(path: string, method = 'GET', body?: unknown): Promise
   });
   if (!response.ok) {
     const data = await response.json().catch(() => ({ error: response.statusText }));
-    throw new ApiError(data.error || `Request failed (${response.status})`, response.status);
+    const fallback =
+      response.status === 401
+        ? 'Your session has expired. Sign in again to continue.'
+        : response.status === 403
+          ? 'Request was forbidden. Reload the page and try again.'
+          : `Request failed (${response.status})`;
+    throw new ApiError(data.error || fallback, response.status);
   }
   if (response.status === 204) return undefined as T;
   if (response.headers.get('content-type')?.startsWith('text/'))
@@ -142,7 +149,8 @@ export const api = {
   settings: () => request<Settings>('/api/settings'),
   serverSettings: () => request<ServerSettings>('/api/settings/server'),
   saveConfig: (yaml: string) => request<void>('/api/settings/config', 'PUT', { yaml }),
-  saveServer: (server: ServerSettings) => request<void>('/api/settings/server', 'PUT', server),
+  saveServer: (server: ServerSettingsUpdate) =>
+    request<void>('/api/settings/server', 'PUT', server),
   playbook: () => request<Playbook>('/api/playbook'),
   savePlaybookReviewer: (content: string) =>
     request<Playbook>('/api/playbook/reviewer', 'PUT', { content }),

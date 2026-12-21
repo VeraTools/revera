@@ -11,9 +11,9 @@
     ShieldCheck,
     MessageCircle,
   } from '@lucide/svelte';
-  import { api, errorMessage, mockMode } from '#lib/api';
+  import { api, errorMessage } from '#lib/api';
   import { ConfigDocument, backends } from '#lib/config.svelte';
-  import type { Session, SetupStage, Secret, Role, TestResult } from '#lib/types';
+  import type { Session, SetupStage, Secret, Role, TestResult, Installations } from '#lib/types';
   import Notice from '#lib/components/Notice.svelte';
   import ModelFields from '#lib/components/ModelFields.svelte';
   import SecretDialog from '#lib/components/SecretDialog.svelte';
@@ -33,6 +33,7 @@
   let publicApp = $state('false');
   let publishFixes = $state(false);
   let installUrl = $state('');
+  let accounts = $state<Installations>();
   let error = $state('');
   let busy = $state('');
   let message = $state('');
@@ -44,10 +45,15 @@
   let tests = $state<Partial<Record<Role, TestResult>>>({});
   let testedYaml = $state('');
   let apiRerankerInitialized = false;
+  let inflightLoad: Promise<void> | null = null;
+  let capturedToken = $state('');
   const step = $derived(session ? Math.max(0, stages.indexOf(session.setup.stage)) : 0);
-  const setupToken = $derived(page.url.searchParams.get('token') || '');
+  const setupToken = $derived(capturedToken || page.url.searchParams.get('token') || '');
   const needsSetupLink = $derived(
     session?.setup.stage === 'create_app' && !session.setup.authorized && !setupToken,
+  );
+  const pendingAccounts = $derived(
+    (accounts?.installations || []).filter((item) => item.status === 'awaiting_approval'),
   );
   const retrievalOn = $derived(
     config?.has(['vera']) ? config.get(['vera', 'enabled'], true) : false,
@@ -63,47 +69,92 @@
       (!embeddingRequired || tests.embedding?.ok),
   );
   const testRoles: Role[] = ['investigator', 'validator', 'embedding'];
-  async function load() {
-    try {
-      session = await api.session();
-      error = '';
-      if (session.setup.stage === 'done' && page.url.searchParams.get('stage') !== 'configure') {
-        await goto('/');
-        return;
-      }
-      if (session.setup.stage === 'create_app') {
-        const parts = new URL(session.setup.public_url).hostname.split('.');
-        const host = parts.find((part) => part !== 'revera' && part !== 'www') || 'review';
-        name = `revera-${host}`.slice(0, 34);
-      }
-      if (session.authenticated) {
-        installUrl = (await api.overview()).app.install_url;
-        if (session.setup.stage === 'configure' && !config) {
-          const data = await api.settings();
-          config = new ConfigDocument(data.yaml);
-          secrets = data.secrets;
-          separateValidator = config.has(['models', 'validator']);
-          initializeApiReranker();
+  async function load(background = false) {
+    while (inflightLoad) {
+      if (background) return;
+      await inflightLoad;
+    }
+    const run = (async () => {
+      try {
+        const urlToken = page.url.searchParams.get('token');
+        if (urlToken) {
+          capturedToken = urlToken;
+          if (typeof window !== 'undefined') {
+            const clean = new URL(window.location.href);
+            clean.searchParams.delete('token');
+            window.history.replaceState(window.history.state, '', clean.toString());
+          }
         }
+        session = await api.session();
+        if (!background) error = '';
+        if (session.setup.stage === 'done' && page.url.searchParams.get('stage') !== 'configure') {
+          await goto('/');
+          return;
+        }
+        if (session.setup.stage === 'create_app') {
+          const parts = new URL(session.setup.public_url).hostname.split('.');
+          const host = parts.find((part) => part !== 'revera' && part !== 'www') || 'review';
+          name = `revera-${host}`.slice(0, 34);
+        }
+        if (session.authenticated) {
+          installUrl = (await api.overview()).app.install_url;
+          if (session.setup.stage === 'install') {
+            try {
+              accounts = await api.installations();
+            } catch {
+              /* Keep waiting if GitHub installation listing is temporarily unavailable. */
+            }
+          }
+          if (session.setup.stage === 'configure' && !config) {
+            const data = await api.settings();
+            config = new ConfigDocument(data.yaml);
+            secrets = data.secrets;
+            separateValidator = config.has(['models', 'validator']);
+            initializeApiReranker();
+          }
+        }
+      } catch (cause) {
+        if (!background) error = errorMessage(cause);
       }
-    } catch (cause) {
-      error = errorMessage(cause);
+    })();
+    inflightLoad = run;
+    try {
+      await run;
+    } finally {
+      if (inflightLoad === run) inflightLoad = null;
     }
   }
   onMount(() => {
     void initialize();
     const timer = setInterval(() => {
-      if (session?.setup.stage === 'install') void load();
+      if (session?.setup.stage === 'install' && !inflightLoad) void load(true);
     }, 4000);
     return () => clearInterval(timer);
   });
   async function initialize() {
     const mockStage = page.url.searchParams.get('stage');
-    if (mockMode && mockStage && stages.includes(mockStage as SetupStage)) {
+    if (
+      import.meta.env.VITE_MOCK === '1' &&
+      mockStage &&
+      stages.includes(mockStage as SetupStage)
+    ) {
       const { setMockStage } = await import('#lib/mock');
       setMockStage(mockStage as SetupStage, page.url.searchParams.get('authorized') !== '0');
     }
     await load();
+  }
+  async function approveOwner(login: string) {
+    busy = `approve:${login}`;
+    error = '';
+    try {
+      const result = await api.owner(login, true);
+      await load();
+      if (result.warning) error = result.warning;
+    } catch (cause) {
+      error = errorMessage(cause);
+    } finally {
+      busy = '';
+    }
   }
   async function checkSetup() {
     busy = 'session';
@@ -137,7 +188,7 @@
         publicApp === 'true',
         publishFixes,
       );
-      if (mockMode) {
+      if (import.meta.env.VITE_MOCK === '1') {
         const { setMockStage } = await import('#lib/mock');
         setMockStage('sign_in');
         await load();
@@ -160,12 +211,16 @@
     }
   }
   async function mockContinue(next: SetupStage) {
-    if (!mockMode) return;
+    if (import.meta.env.VITE_MOCK !== '1') return;
     const { setMockStage } = await import('#lib/mock');
     setMockStage(next);
     await load();
   }
   function setKey(key: string) {
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(key)) {
+      error = 'Use a valid environment variable name before setting a key.';
+      return;
+    }
     secretName = key;
     secretOpen = true;
   }
@@ -186,10 +241,24 @@
   }
   function setRetrievalEnabled(enabled: boolean) {
     config!.setRetrievalEnabled(enabled);
+    if (!enabled && apiRerankerInitialized) {
+      const rerankerModel = config!.get(['vera', 'reranker', 'model'], '');
+      if (!String(rerankerModel).trim()) {
+        config!.setRerankerEnabled(false);
+        apiRerankerInitialized = false;
+      }
+    }
     initializeApiReranker();
   }
   function setEmbeddingBackend(value: string) {
     config!.setBackend(value);
+    if (value !== 'api' && apiRerankerInitialized) {
+      const rerankerModel = config!.get(['vera', 'reranker', 'model'], '');
+      if (!String(rerankerModel).trim()) {
+        config!.setRerankerEnabled(false);
+        apiRerankerInitialized = false;
+      }
+    }
     initializeApiReranker();
   }
   async function refreshSecrets() {
@@ -379,12 +448,14 @@
         The dashboard stays administrator-only, regardless of who can install the app. Your code
         stays between your server and the endpoints you configure.
       </p>
-    {:else if step === 1}<section class="setup-panel">
+    {:else if step === 1 || (step >= 2 && !session.authenticated)}<section class="setup-panel">
         <h1>Sign in with GitHub</h1>
         <p>
-          Your app is ready. Sign in to make your account the first administrator of this server.
+          {step === 1
+            ? 'Your app is ready. Sign in to make your account the first administrator of this server.'
+            : 'Sign in with an approved administrator account to continue setup.'}
         </p>
-        {#if mockMode}<button
+        {#if import.meta.env.VITE_MOCK === '1'}<button
             class="button primary setup-submit"
             onclick={() => void mockContinue('install')}
             >Sign in with GitHub<ArrowUpRight size={15} /></button
@@ -401,7 +472,7 @@
           Install your app on a GitHub account or organization. You can select specific repositories
           or allow all current and future repositories.
         </p>
-        {#if mockMode}<button
+        {#if import.meta.env.VITE_MOCK === '1'}<button
             class="button primary setup-submit"
             onclick={() => void mockContinue('configure')}
             >Install on repositories<ArrowUpRight size={15} /></button
@@ -411,6 +482,29 @@
             target="_blank"
             rel="noreferrer">Install on repositories<ArrowUpRight size={15} /></a
           >{/if}
+        {#if pendingAccounts.length}
+          <div class="section" aria-label="Accounts awaiting approval">
+            <h2>Connected accounts awaiting approval</h2>
+            <p class="helper">
+              Installing the app on an account does not approve it automatically. Approve an owner
+              below to continue.
+            </p>
+            {#each pendingAccounts as account (account.account.login)}
+              <div class="account-row">
+                <div>
+                  <strong>{account.account.login}</strong>
+                  <span class="badge">Awaiting approval</span>
+                </div>
+                <button
+                  class="button small primary"
+                  disabled={!!busy}
+                  onclick={() => void approveOwner(account.account.login)}
+                  >{busy === `approve:${account.account.login}` ? 'Approving…' : 'Approve'}</button
+                >
+              </div>
+            {/each}
+          </div>
+        {/if}
         <div class="polling"><Status status="running" label="Waiting for installation" /></div>
         <button class="button small" disabled={!!busy} onclick={checkSetup}
           >Refresh installation status</button
@@ -427,6 +521,11 @@
           The investigator proposes findings. The validator re-checks them in a fresh context before
           anything is posted.
         </p>
+        {#if config.errors.length}
+          <Notice
+            message={`The existing revera.yaml has syntax errors and cannot be edited from this form. Open Settings → Advanced to repair it.\n${config.errors.join('\n')}`}
+          />
+        {/if}
         <ModelFields
           {config}
           role="investigator"

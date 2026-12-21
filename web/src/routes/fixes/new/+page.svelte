@@ -15,14 +15,29 @@
   let busy = $state(false);
   let selectionBusy = $state(false);
   let revision = 0;
+  let loadGeneration = 0;
+  let selectTimer: ReturnType<typeof setTimeout> | undefined;
+  const autoPublishesDraftPr = $derived(
+    !!plan?.auto_publish_draft_pr &&
+      plan.delivery.some((cap) => cap.mode === 'draft_pr' && cap.available),
+  );
   async function load(job: string, ids?: string[]) {
+    const current = ++loadGeneration;
+    revision++;
+    clearTimeout(selectTimer);
+    selectionBusy = false;
+    plan = undefined;
+    existing = null;
+    error = '';
     try {
-      plan = await api.fixPlan(job, ids);
-      selected = plan.findings.map((f) => f.id);
-      existing = plan.existing;
+      const next = await api.fixPlan(job, ids);
+      if (current !== loadGeneration) return;
+      plan = next;
+      selected = next.findings.map((f) => f.id);
+      existing = next.existing;
       error = '';
     } catch (cause) {
-      error = errorMessage(cause);
+      if (current === loadGeneration) error = errorMessage(cause);
     }
   }
   $effect(() => {
@@ -30,29 +45,46 @@
     const ids = page.url.searchParams.get('findings');
     untrack(() => {
       if (job) void load(job, ids ? ids.split(',') : undefined);
-      else error = 'Open Fix with Revera from a complete review.';
+      else {
+        plan = undefined;
+        error = 'Open Fix with Revera from a complete review.';
+      }
     });
+    return () => {
+      clearTimeout(selectTimer);
+      loadGeneration++;
+      revision++;
+    };
   });
-  async function select(id: string, checked: boolean) {
+  function select(id: string, checked: boolean) {
     selected = checked ? [...selected, id] : selected.filter((item) => item !== id);
+    clearTimeout(selectTimer);
     const current = ++revision;
-    selectionBusy = true;
-    try {
-      if (!selected.length || selected.length > maxFindings) {
-        existing = null;
-        error = '';
-        return;
-      }
-      const result = await api.fixPlan(plan!.job.id, [...selected]);
-      if (current === revision) {
-        existing = result.existing;
-        error = '';
-      }
-    } catch (cause) {
-      if (current === revision) error = errorMessage(cause);
-    } finally {
-      if (current === revision) selectionBusy = false;
+    if (!selected.length || selected.length > maxFindings) {
+      existing = null;
+      error = '';
+      selectionBusy = false;
+      return;
     }
+    const targetJob = plan?.job.id;
+    const nextSelected = [...selected];
+    if (!targetJob) return;
+    selectionBusy = true;
+    selectTimer = setTimeout(() => {
+      void (async () => {
+        try {
+          const result = await api.fixPlan(targetJob, nextSelected);
+          if (current === revision) {
+            existing = result.existing;
+            error = '';
+          }
+        } catch (cause) {
+          if (current === revision) error = errorMessage(cause);
+        } finally {
+          if (current === revision) selectionBusy = false;
+        }
+      })();
+    }, 300);
   }
   async function generate() {
     if (!plan || !selected.length) return;
@@ -77,13 +109,23 @@
     <p>Review the scope before any model work begins.</p>
   </div>
 </div>
-{#if error}<Notice message={error} />{/if}
+{#if error}<Notice
+    message={error}
+    retry={page.url.searchParams.get('job')
+      ? () =>
+          void load(
+            page.url.searchParams.get('job')!,
+            page.url.searchParams.get('findings')?.split(','),
+          )
+      : undefined}
+  />{/if}
 {#if plan}<div class="detail-layout">
     <div>
       <div class="notice" role="note">
         Revera prepares a minimal patch in an isolated sandbox, checks it, and asks an independent
-        verifier to inspect the result. Generation does not write to GitHub. Publishing from this
-        flow requires your approval.
+        verifier to inspect the result. {autoPublishesDraftPr
+          ? 'Automatic draft pull request delivery is enabled for this repository. Eligible ready previews may publish as draft PRs without further approval.'
+          : 'Generation does not write to GitHub. Publishing from this flow requires your approval.'}
       </div>
       <div class="section-heading">
         <div>
@@ -101,11 +143,11 @@
         <h2>Findings to fix</h2>
         <span class="helper">{selected.length} selected</span>
       </div>
-      {#each plan.findings as finding}<label class="plan-finding"
+      {#each plan.findings as finding (finding.id)}<label class="plan-finding"
           ><input
             type="checkbox"
             checked={selected.includes(finding.id)}
-            onchange={(event) => void select(finding.id, event.currentTarget.checked)}
+            onchange={(event) => select(finding.id, event.currentTarget.checked)}
           /><span
             ><span class="finding-top"
               ><Status status={finding.severity} /><code>{finding.id}</code></span

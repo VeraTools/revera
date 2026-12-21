@@ -6,7 +6,7 @@
   "imports": {
     "#lib/api": "./src/lib/api.ts",
     "#lib/config.svelte": "./src/lib/config.svelte.ts",
-    "#lib/events": "./src/lib/events.ts",
+    "#lib/events": "./src/lib/events.svelte.ts",
     "#lib/job-labels": "./src/lib/job-labels.ts",
     "#lib/mock": "./src/lib/mock.ts",
     "#lib/markdown": "./src/lib/markdown.ts",
@@ -37,13 +37,11 @@
     "@sveltejs/adapter-static": "4.0.1",
     "@sveltejs/kit": "3.5.3",
     "@sveltejs/vite-plugin-svelte": "7.3.3",
-    "@tailwindcss/vite": "4.3.5",
     "playwright": "1.66.1",
     "prettier": "3.10.3",
     "prettier-plugin-svelte": "4.1.1",
     "svelte": "5.63.0",
     "svelte-check": "4.8.1",
-    "tailwindcss": "4.3.5",
     "typescript": "6.0.3",
     "vite": "8.4.4"
   }

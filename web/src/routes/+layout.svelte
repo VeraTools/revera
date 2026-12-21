@@ -33,6 +33,8 @@
   let error = $state('');
   let appName = $state('Revera');
   let collapsed = $state(false);
+  let loadGeneration = 0;
+  const authenticated = $derived(!!session?.authenticated);
   onMount(() => {
     try {
       collapsed = localStorage.getItem('revera-sidebar') === 'collapsed';
@@ -69,17 +71,21 @@
     return href === '/' ? page.url.pathname === '/' : page.url.pathname.startsWith(href);
   }
   async function load() {
+    const current = ++loadGeneration;
     try {
-      session = await api.session();
+      const next = await api.session();
+      if (current !== loadGeneration) return;
+      session = next;
       error = '';
+      if (next.app_name) appName = next.app_name;
       const settingsRecovery =
-        page.url.pathname === '/settings' &&
-        session.authenticated &&
-        session.setup.stage === 'configure';
-      if (!isSetup && session.setup.stage !== 'done' && !settingsRecovery) await goto('/setup');
-      if (session.authenticated) appName = (await api.overview()).app.name;
+        page.url.pathname === '/settings' && next.authenticated && next.setup.stage === 'configure';
+      if (!isSetup && next.setup.stage !== 'done' && !settingsRecovery) {
+        await goto('/setup');
+        return;
+      }
     } catch (cause) {
-      error = errorMessage(cause);
+      if (current === loadGeneration) error = errorMessage(cause);
     }
   }
   async function logout() {
@@ -96,7 +102,7 @@
     if (type !== 'goto' || !shallow) void load();
   });
   $effect(() => {
-    if (session?.authenticated) return connectEvents();
+    if (authenticated) return connectEvents();
   });
 </script>
 
@@ -150,7 +156,12 @@
             >{/if}</button
         >
         <DropdownMenu.Root>
-          <DropdownMenu.Trigger class="user-menu"
+          <DropdownMenu.Trigger
+            class="user-menu"
+            aria-label={collapsed
+              ? `${session.user?.login ? `${session.user.login}, Administrator` : 'Administrator'} · Account menu`
+              : undefined}
+            title={collapsed ? session.user?.login || 'Administrator' : undefined}
             ><img src={session.user?.avatar_url} alt="" width="30" height="30" /><span
               class="sidebar-label user-copy"
               ><strong>{session.user?.login}</strong><span>Administrator</span></span

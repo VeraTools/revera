@@ -52,6 +52,30 @@
     if (!config.has([...path, 'api_key_env'])) config.set([...path, 'api_key_env'], keyName);
     setKey(keyName);
   }
+  function setNumber(field: string, value: number) {
+    if (Number.isFinite(value)) config.set([...path, field], value);
+  }
+  function originOf(url: string) {
+    try {
+      return new URL(url).origin;
+    } catch {
+      return '';
+    }
+  }
+  function commitBaseUrl(value: string) {
+    const previousKey = keyName;
+    config.set([...path, 'base_url'], value);
+    // Switching the validator to a different endpoint origin must not silently reuse
+    // the investigator's API key against another host.
+    if (role === 'validator' && !retrieval) {
+      const invOrigin = originOf(config.get(['models', 'investigator', 'base_url'], ''));
+      const valOrigin = originOf(value);
+      const invKey = config.get(['models', 'investigator', 'api_key_env'], 'REVERA_MODEL_API_KEY');
+      if (invOrigin && valOrigin && invOrigin !== valOrigin && previousKey === invKey) {
+        config.set([...path, 'api_key_env'], 'REVERA_VALIDATOR_API_KEY');
+      }
+    }
+  }
 </script>
 
 <div class={['field-grid', { 'compact-fields': compact }]}>
@@ -87,7 +111,7 @@
       <input
         id={`${id}-script`}
         value={config.get([...path, 'script'], '')}
-        onchange={(event) => config.set([...path, 'script'], event.currentTarget.value)}
+        oninput={(event) => config.set([...path, 'script'], event.currentTarget.value)}
         placeholder="fixtures/transcript.json"
       />
       <small>A file on the server, for offline testing.</small>
@@ -99,7 +123,8 @@
         id={`${id}-endpoint`}
         type="url"
         value={config.get([...path, 'base_url'], '')}
-        onchange={(event) => config.set([...path, 'base_url'], event.currentTarget.value)}
+        oninput={(event) => config.set([...path, 'base_url'], event.currentTarget.value)}
+        onchange={(event) => commitBaseUrl(event.currentTarget.value)}
         placeholder="https://api.example.com/v1"
       />
       {#if compact || retrieval}<small>Use HTTPS. Local endpoints can use HTTP.</small>{/if}
@@ -111,7 +136,7 @@
       <input
         id={`${id}-name`}
         value={config.get([...path, 'model'], '')}
-        onchange={(event) => config.set([...path, 'model'], event.currentTarget.value)}
+        oninput={(event) => config.set([...path, 'model'], event.currentTarget.value)}
         placeholder="model-name"
         list={`${id}-options`}
       />
@@ -135,8 +160,7 @@
         type="number"
         min="1"
         value={config.get([...path, 'max_output_tokens'], 16000)}
-        onchange={(event) =>
-          config.set([...path, 'max_output_tokens'], event.currentTarget.valueAsNumber)}
+        oninput={(event) => setNumber('max_output_tokens', event.currentTarget.valueAsNumber)}
       />
     </div>
     <div class="field">
@@ -147,8 +171,7 @@
         min="10"
         max="3600"
         value={config.get([...path, 'timeout_secs'], 300)}
-        onchange={(event) =>
-          config.set([...path, 'timeout_secs'], event.currentTarget.valueAsNumber)}
+        oninput={(event) => setNumber('timeout_secs', event.currentTarget.valueAsNumber)}
       />
       <small>Agent and review deadlines still apply.</small>
     </div>
@@ -160,8 +183,7 @@
         min="0"
         step="0.1"
         value={config.get([...path, 'temperature'], 0.2)}
-        onchange={(event) =>
-          config.set([...path, 'temperature'], event.currentTarget.valueAsNumber)}
+        oninput={(event) => setNumber('temperature', event.currentTarget.valueAsNumber)}
       />
     </div>
   {/if}
@@ -177,7 +199,7 @@
           class="mono"
           value={keyName}
           pattern="[A-Za-z_][A-Za-z0-9_]*"
-          onchange={(event) => config.set([...path, 'api_key_env'], event.currentTarget.value)}
+          oninput={(event) => config.set([...path, 'api_key_env'], event.currentTarget.value)}
         />
       {/if}
       <div class="key-status">

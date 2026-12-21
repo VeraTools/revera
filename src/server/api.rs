@@ -226,6 +226,14 @@ async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Json<
     if let Some(session) = session {
         value["user"] = json!(session.user);
         value["csrf"] = json!(session.csrf);
+        if let Some(app) = server.setup.lock().await.app.as_ref() {
+            value["app_name"] = json!(if app.name.is_empty() {
+                &app.slug
+            } else {
+                &app.name
+            });
+            value["app_slug"] = json!(app.slug);
+        }
     }
     output(value)
 }
@@ -798,7 +806,7 @@ pub(super) fn finding_detail(
         .as_ref()
         .filter(|s| s.replacement.len() <= 2000 && s.original.len() <= 40000);
     let prompt = crate::handoff::build(context, std::slice::from_ref(finding), Some(&id));
-    json!({
+    let mut detail = json!({
         "id": id,
         "defect_key": crate::handoff::text(&finding.defect_key, 500),
         "severity": finding.severity,
@@ -820,7 +828,11 @@ pub(super) fn finding_detail(
         "reviewed_base_sha": crate::handoff::text(context.base, 80),
         "html_url": line_link(context.repo, context.head, &finding.file, finding.start_line, end),
         "prompt": prompt,
-    })
+    });
+    if !finding.category.trim().is_empty() {
+        detail["category"] = json!(crate::handoff::text(&finding.category, 64));
+    }
+    detail
 }
 
 fn diagnostic_detail(finding: &Value) -> Value {
@@ -1500,22 +1512,26 @@ async fn review(
 async fn settings(State(server): State<Arc<Server>>) -> ApiResult {
     let yaml = server.config_yaml()?.unwrap_or_default();
     let dashboard = server.dashboard.lock().await;
-    let mut preferences = dashboard.preferences.clone();
+    let preferences = dashboard.preferences.clone();
+    let mut effective_allowed_owners = preferences.allowed_owners.clone();
+    let mut env_allowed_owners = Vec::new();
     for owner in &server.allowed {
         let id = preferences
             .owner_accounts
             .get(&owner.to_ascii_lowercase())
             .copied();
         if preferences.owner_allowed(owner, id, true)
-            && !preferences
-                .allowed_owners
+            && !effective_allowed_owners
                 .iter()
                 .any(|v| v.eq_ignore_ascii_case(owner))
         {
-            preferences.allowed_owners.push(owner.clone());
+            effective_allowed_owners.push(owner.clone());
+            env_allowed_owners.push(owner.clone());
         }
     }
     Ok(output(json!({"yaml": yaml, "server": preferences,
+        "effective_allowed_owners": effective_allowed_owners,
+        "env_allowed_owners": env_allowed_owners,
         "secrets": dashboard.secret_status(&yaml),
         "referenced_env": Dashboard::referenced(&yaml)})))
 }
@@ -1551,37 +1567,87 @@ async fn config(State(server): State<Arc<Server>>, Json(input): Json<Yaml>) -> A
     }
     Ok(output(json!({"ok": true})))
 }
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ServerSettingsInput {
+    admins: Option<Vec<String>>,
+    allowed_owners: Option<Vec<String>>,
+    owner_accounts: std::collections::BTreeMap<String, u64>,
+    revoked_owners: Vec<String>,
+    revoked_owner_ids: std::collections::BTreeSet<u64>,
+    default_trigger: Option<dashboard::Trigger>,
+    default_mode: Option<dashboard::Mode>,
+    default_enabled: Option<bool>,
+    repos: Option<std::collections::BTreeMap<String, dashboard::RepoPreference>>,
+    review_drafts: Option<bool>,
+    index_on_push: Option<bool>,
+    skip_authors: Option<Vec<String>>,
+    external: Option<super::external::Policy>,
+    fixes: Option<super::fixes::Policy>,
+}
 async fn server_settings(
     State(server): State<Arc<Server>>,
-    Json(mut input): Json<Preferences>,
+    Json(mut payload): Json<ServerSettingsInput>,
 ) -> ApiResult {
-    input.external.validate().map_err(invalid)?;
-    input.fixes.validate().map_err(invalid)?;
-    if input.admins.is_empty() {
-        return Err(Error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "at least one administrator login is required".into(),
-        ));
+    if let Some(external) = &payload.external {
+        external.validate().map_err(invalid)?;
     }
-    if input.admins.iter().any(|name| name.trim().is_empty()) {
+    if let Some(fixes) = &payload.fixes {
+        fixes.validate().map_err(invalid)?;
+    }
+    if payload
+        .admins
+        .as_ref()
+        .is_some_and(|admins| admins.iter().any(|name| name.trim().is_empty()))
+    {
         return Err(Error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "administrator logins must not be blank".into(),
         ));
     }
-    for (name, settings) in &mut input.repos {
-        let value = json!({"id": 1, "full_name": name});
-        Repo::parse(&value, 1).map_err(invalid)?;
-        settings.notes = normalize_notes(settings.notes.take())?;
+    if let Some(repos) = &mut payload.repos {
+        for (name, settings) in repos {
+            let value = json!({"id": 1, "full_name": name});
+            Repo::parse(&value, 1).map_err(invalid)?;
+            settings.notes = normalize_notes(settings.notes.take())?;
+        }
     }
     let _guard = server.reconcile_lock.lock().await;
     let mut dashboard = server.dashboard.lock().await;
-    // Older dashboard clients do not know identity/revocation fields. A normal
-    // settings save must not erase them and implicitly re-authorize an owner.
+    // Older dashboard clients do not know identity/revocation fields, and newer
+    // clients send only Review/Access fields so concurrent external, fix, and
+    // per-repository settings cannot be silently clobbered on save.
     let previous = dashboard.preferences.clone();
-    input.owner_accounts = previous.owner_accounts.clone();
-    input.revoked_owners = previous.revoked_owners.clone();
-    input.revoked_owner_ids = previous.revoked_owner_ids.clone();
+    let default_trigger = payload.default_trigger.unwrap_or_else(|| {
+        if payload.default_enabled == Some(false) {
+            dashboard::Trigger::Off
+        } else if payload.default_enabled == Some(true) {
+            dashboard::Trigger::Mention
+        } else {
+            previous.default_trigger
+        }
+    });
+    let mut input = Preferences {
+        admins: payload.admins.unwrap_or_else(|| previous.admins.clone()),
+        allowed_owners: payload
+            .allowed_owners
+            .unwrap_or_else(|| previous.allowed_owners.clone()),
+        owner_accounts: previous.owner_accounts.clone(),
+        revoked_owners: previous.revoked_owners.clone(),
+        revoked_owner_ids: previous.revoked_owner_ids.clone(),
+        default_trigger,
+        default_mode: payload.default_mode.unwrap_or(previous.default_mode),
+        repos: payload.repos.unwrap_or_else(|| previous.repos.clone()),
+        review_drafts: payload.review_drafts.unwrap_or(previous.review_drafts),
+        index_on_push: payload.index_on_push.unwrap_or(previous.index_on_push),
+        skip_authors: payload
+            .skip_authors
+            .unwrap_or_else(|| previous.skip_authors.clone()),
+        external: payload
+            .external
+            .unwrap_or_else(|| previous.external.clone()),
+        fixes: payload.fixes.unwrap_or_else(|| previous.fixes.clone()),
+    };
     let removed: Vec<_> = previous
         .allowed_owners
         .iter()

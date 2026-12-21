@@ -1,44 +1,45 @@
-// Skill front matter uses single-line values. Keep the markdown body untouched.
+import { isMap, isScalar, parseDocument } from 'yaml';
+
+// Skill front matter uses YAML key/value metadata. Keep the markdown body untouched.
 const frontMatter = /^---[^\S\r\n]*\r?\n([\s\S]*?)\r?\n---[^\S\r\n]*(?:\r?\n|$)/;
 export const playbookBytes = (text: string) => new TextEncoder().encode(text).length;
 
 export function skillMetadata(content: string) {
   const match = frontMatter.exec(content);
   if (!match) throw new Error('Bad front matter: start the skill with --- and close it with ---.');
-  const fields: Record<string, string> = {};
-  for (const line of match[1].split(/\r?\n/)) {
-    if (!line.trim() || line.trimStart().startsWith('#')) continue;
-    const field = /^(name|description|enabled):\s*(.*?)\s*$/.exec(line);
-    if (!field || Object.hasOwn(fields, field[1]))
-      throw new Error('Bad front matter: use name, description and optional enabled once each.');
-    let value = field[2];
-    if (value.startsWith('"')) {
-      try {
-        value = JSON.parse(value);
-      } catch {
-        throw new Error('Bad front matter: invalid quoted value.');
-      }
-    } else if (value.startsWith("'")) {
-      if (!value.endsWith("'")) throw new Error('Bad front matter: invalid quoted value.');
-      value = value.slice(1, -1).replaceAll("''", "'");
-    }
-    fields[field[1]] = value;
+  const doc = parseDocument(match[1], { uniqueKeys: true, schema: 'failsafe' });
+  if (doc.errors.length || !isMap(doc.contents)) {
+    throw new Error('Bad front matter: use name, description and optional enabled once each.');
   }
-  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(fields.name || ''))
+  const fields: Record<string, string> = {};
+  let enabledPlain = true;
+  for (const pair of doc.contents.items) {
+    if (!isScalar(pair.key) || !isScalar(pair.value)) {
+      throw new Error('Bad front matter: use name, description and optional enabled once each.');
+    }
+    const key = String(pair.key.value ?? '');
+    if (!['name', 'description', 'enabled'].includes(key) || Object.hasOwn(fields, key)) {
+      throw new Error('Bad front matter: use name, description and optional enabled once each.');
+    }
+    if (key === 'enabled') enabledPlain = pair.value.type === 'PLAIN';
+    fields[key] = String(pair.value.value ?? '');
+  }
+  const name = fields.name ?? '';
+  if (!/^[a-z0-9][a-z0-9-]{0,39}$/.test(name))
     throw new Error(
       'Invalid name: use 1–40 lowercase letters, digits or hyphens; start with a letter or digit.',
     );
-  if (
-    !fields.description?.trim() ||
-    /[\r\n]/.test(fields.description) ||
-    [...fields.description].length > 300
-  )
+  const description = fields.description ?? '';
+  if (!description.trim() || /[\r\n]/.test(description) || [...description].length > 300)
     throw new Error('Bad front matter: description must be one line, 1–300 characters.');
-  if (fields.enabled !== undefined && !['true', 'false'].includes(fields.enabled))
+  if (
+    fields.enabled !== undefined &&
+    (!enabledPlain || (fields.enabled !== 'true' && fields.enabled !== 'false'))
+  )
     throw new Error('Bad front matter: enabled must be true or false.');
   return {
-    name: fields.name,
-    description: fields.description,
+    name,
+    description,
     enabled: fields.enabled !== 'false',
     body: content.slice(match[0].length),
   };
@@ -48,9 +49,11 @@ export function setSkillEnabled(content: string, enabled: boolean) {
   skillMetadata(content);
   return content.replace(frontMatter, (header, fields: string) => {
     const newline = header.includes('\r\n') ? '\r\n' : '\n';
-    const lines = fields.split(/\r?\n/).filter((line) => !/^enabled:/.test(line));
-    if (!enabled) lines.push('enabled: false');
-    return `---${newline}${lines.join(newline)}${newline}---${header.endsWith('\n') ? newline : ''}`;
+    const doc = parseDocument(fields, { uniqueKeys: true, schema: 'failsafe' });
+    doc.delete('enabled');
+    if (!enabled) doc.set('enabled', 'false');
+    const serialized = String(doc).trimEnd().replace(/\r?\n/g, newline);
+    return `---${newline}${serialized}${newline}---${header.endsWith('\n') ? newline : ''}`;
   });
 }
 

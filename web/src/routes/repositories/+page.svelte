@@ -197,17 +197,23 @@
     { value: '', label: `Default (${modes.find((item) => item.value === defaultMode)?.label})` },
     ...modes,
   ]);
+  let loadGeneration = 0;
+  let pullGeneration = 0;
+  let selectedRepo = $state<Repository>();
+  let queuedReviewId = $state('');
   async function load() {
+    const current = ++loadGeneration;
     try {
       const [items, defaults] = await Promise.all([api.repos(), api.serverSettings()]);
+      if (current !== loadGeneration) return;
       repos = items;
       defaultTrigger = defaults.default_trigger;
       defaultMode = defaults.default_mode;
       notice.state.error = '';
     } catch (cause) {
-      notice.failure(errorMessage(cause));
+      if (current === loadGeneration) notice.failure(errorMessage(cause));
     } finally {
-      loading = false;
+      if (current === loadGeneration) loading = false;
     }
   }
   onMount(() => {
@@ -217,7 +223,7 @@
     );
   });
   $effect(() => {
-    $live.repos;
+    live.repos;
     if (ready) {
       void load();
     }
@@ -296,6 +302,8 @@
     }
   }
   async function choosePull(repo: Repository) {
+    const current = ++pullGeneration;
+    selectedRepo = repo;
     selected = repo.full_name;
     selectedMode = repo.mode;
     reviewMode = '';
@@ -304,18 +312,24 @@
     dialog = true;
     pullsLoading = true;
     try {
-      pulls = await api.pulls(repo.full_name);
+      const result = await api.pulls(repo.full_name);
+      if (current !== pullGeneration || !dialog || selected !== repo.full_name) return;
+      pulls = result;
     } catch (cause) {
-      pullError = errorMessage(cause);
+      if (current === pullGeneration && selected === repo.full_name) {
+        pullError = errorMessage(cause);
+      }
     } finally {
-      pullsLoading = false;
+      if (current === pullGeneration) pullsLoading = false;
     }
   }
   async function review(number: number) {
-    busy = selected;
+    const targetRepo = selected;
+    busy = targetRepo;
     try {
-      await api.review(selected, number, reviewMode || null);
-      notice.success(`Review queued for ${selected} #${number}.`);
+      const result = await api.review(targetRepo, number, reviewMode || null);
+      queuedReviewId = result.id;
+      notice.success(`Review queued for ${targetRepo} #${number}.`);
       dialog = false;
     } catch (cause) {
       pullError = errorMessage(cause);
@@ -438,7 +452,12 @@
 {#if notice.state.error}<Notice
     message={notice.state.error}
     retry={load}
-  />{/if}{#if notice.state.message}<Notice message={notice.state.message} kind="success" />{/if}
+  />{/if}{#if notice.state.message}<Notice
+    message={notice.state.message}
+    kind="success"
+  />{/if}{#if queuedReviewId}<p role="status" class="helper" style="margin-bottom: 12px">
+    <a class="text-link" href={`/reviews/${queuedReviewId}`}>Open queued review</a>
+  </p>{/if}
 {#if filtered.length}<div class="table-scroll">
     <table class="repos-table" style="min-width: 940px">
       <thead
@@ -589,7 +608,9 @@
           triggerFilter = '';
           activityFilter = '';
         }}>Clear filters</button
-      >{:else if installUrl}<a class="button" href={installUrl}>Install on repositories</a>{/if}
+      >{:else if installUrl}<a class="button" href={installUrl} target="_blank" rel="noreferrer"
+        >Install on repositories</a
+      >{/if}
   </div>{/if}
 
 {#if selection.length}<div class="save-bar bulk-bar" aria-label="Bulk repository actions">
@@ -633,9 +654,12 @@
         bind:value={reviewMode}
         defaultMode={selectedMode}
       />
-      {#if pullError}<Notice message={pullError} />{/if}{#if pullsLoading}<p class="loading">
+      {#if pullError}<Notice
+          message={pullError}
+          retry={selectedRepo ? () => void choosePull(selectedRepo!) : undefined}
+        />{/if}{#if pullsLoading}<p class="loading">
           Loading pull requests…
-        </p>{:else}{#each pulls as pull}<button
+        </p>{:else}{#each pulls as pull (pull.number)}<button
             class="pull-option"
             disabled={busy === selected}
             onclick={() => void review(pull.number)}

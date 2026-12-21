@@ -8,6 +8,8 @@ export interface Session {
   authenticated: boolean;
   user?: { login: string; avatar_url: string };
   csrf?: string;
+  app_name?: string;
+  app_slug?: string;
   setup: { stage: SetupStage; public_url: string; authorized: boolean };
 }
 export interface JobSummary {
@@ -165,7 +167,7 @@ export interface Overview {
   health: {
     github: { ok: boolean; error?: string };
     models: { role: string; model: string; ok?: boolean; checked_at?: string; error?: string }[];
-    vera: { enabled: boolean; version: string };
+    vera: { enabled: boolean; version: string | null };
   };
   queue: { running: JobSummary[]; queued: JobSummary[] };
   last_24h: OverviewWindow;
@@ -361,9 +363,22 @@ export interface Secret {
   source: 'dashboard' | 'environment' | 'missing';
   environment: boolean;
 }
+export type ServerSettingsUpdate = Pick<
+  ServerSettings,
+  | 'admins'
+  | 'allowed_owners'
+  | 'default_trigger'
+  | 'default_mode'
+  | 'review_drafts'
+  | 'index_on_push'
+  | 'skip_authors'
+>;
+
 export interface Settings {
   yaml: string;
   server: ServerSettings;
+  effective_allowed_owners?: string[];
+  env_allowed_owners?: string[];
   secrets: Secret[];
   referenced_env: string[];
 }
@@ -568,6 +583,7 @@ export interface FixPlan {
   execution_enabled: boolean;
   consent_required: boolean;
   confirm_required: boolean;
+  auto_publish_draft_pr?: boolean;
   sandbox: SandboxStatus;
   limits: FixLimits;
   estimate: { max_model_requests: number; max_seconds: number; attempts: number };

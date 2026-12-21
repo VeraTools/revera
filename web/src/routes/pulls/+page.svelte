@@ -27,6 +27,10 @@
   let drafts = $state(true),
     bots = $state(true);
   let generation = 0;
+  let seenJob = live.job;
+  let seenFix = live.fix;
+  let seenRepos = live.repos;
+  let seenResync = live.resync;
   const groups = [
     { value: '', label: 'All' },
     { value: 'needs_review', label: 'Needs review' },
@@ -131,8 +135,15 @@
     void load();
   });
   $effect(() => {
-    const { job, fix, repos } = $live;
-    if (!job && !fix && !repos) return;
+    const job = live.job;
+    const fix = live.fix;
+    const repos = live.repos;
+    const resync = live.resync;
+    if (job === seenJob && fix === seenFix && repos === seenRepos && resync === seenResync) return;
+    seenJob = job;
+    seenFix = fix;
+    seenRepos = repos;
+    seenResync = resync;
     const timer = setTimeout(() => untrack(() => void load()), 500);
     return () => clearTimeout(timer);
   });

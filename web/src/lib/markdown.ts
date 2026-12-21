@@ -107,7 +107,8 @@ export function renderGithub(md: string): string {
   let group: string[] = [],
     kind = '',
     fence: string[] | null = null,
-    details = 0;
+    details = 0,
+    ignoredDetails = 0;
   let comment = false;
   function stripComments(line: string): string {
     const token = /`[^`\n]+`|<!--/g;
@@ -160,24 +161,33 @@ export function renderGithub(md: string): string {
     }
     const opening = line.match(/^\s*<details(?:\s+open)?>\s*(?:<summary>(.*?)<\/summary>)?\s*$/i);
     const summary = line.match(/^\s*<summary>(.*?)<\/summary>\s*$/i);
-    if (opening || (summary && details)) {
-      flush();
-      kind = '';
-      if (opening) {
+    if (opening) {
+      if (details < 8 && ignoredDetails === 0) {
+        flush();
+        kind = '';
         blocks.push('<details>');
         details++;
+        if (opening[1] !== undefined)
+          blocks.push(`<summary>${escape(opening[1].replace(/<[^>]*>/g, ''))}</summary>`);
+        continue;
       }
-      const label = opening?.[1] ?? summary?.[1];
-      if (label !== undefined)
-        blocks.push(`<summary>${escape(label.replace(/<[^>]*>/g, ''))}</summary>`);
-      continue;
-    }
-    if (/^\s*<\/details>\s*$/i.test(line) && details) {
+      ignoredDetails++;
+    } else if (summary && details && ignoredDetails === 0) {
       flush();
       kind = '';
-      blocks.push('</details>');
-      details--;
+      blocks.push(`<summary>${escape(summary[1].replace(/<[^>]*>/g, ''))}</summary>`);
       continue;
+    }
+    if (/^\s*<\/details>\s*$/i.test(line)) {
+      if (ignoredDetails > 0) {
+        ignoredDetails--;
+      } else if (details) {
+        flush();
+        kind = '';
+        blocks.push('</details>');
+        details--;
+        continue;
+      }
     }
     const heading = line.match(/^#{1,6}\s+(.+)$/);
     if (!line.trim() || heading || /^\s*(?:-{3,}|\*{3,}|_{3,})\s*$/.test(line)) {

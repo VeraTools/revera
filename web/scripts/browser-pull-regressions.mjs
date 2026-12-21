@@ -131,25 +131,25 @@ export async function checkPullRegressions({ open, output }) {
         window.pullLoads++;
         return { ...(await original(...args)), ...window.pullOverride };
       };
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, job: { repo_id: 1, pr: 254 } }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.job = { repo_id: 1, pr: 254 };
     });
     await settle(page);
     await page.evaluate(async () => {
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, job: { repo_id: 2, pr: 999 } }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.job = { repo_id: 2, pr: 999 };
     });
     await page.waitForFunction(() => window.pullLoads === 1);
     await page.evaluate(async () => {
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, job: { repo_id: 2, pr: 998 } }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.job = { repo_id: 2, pr: 998 };
     });
     await page.waitForTimeout(650); // An unrelated event must not schedule another refresh.
     assert.equal(await page.evaluate(() => window.pullLoads), 1);
     await page.evaluate(async () => {
-      const { live } = await window.importDashboard('/src/lib/events.ts');
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
       window.pullOverride = { trigger: 'off' };
-      live.update((s) => ({ ...s, repos: s.repos + 1 }));
+      live.repos += 1;
     });
     await page.waitForFunction(() => window.pullLoads === 2);
     await page.getByRole('button', { name: 'Actions for northstar/api #254' }).click();
@@ -165,8 +165,8 @@ export async function checkPullRegressions({ open, output }) {
       await page.evaluate(
         async ({ state, merged }) => {
           window.pullOverride = { state, merged };
-          const { live } = await window.importDashboard('/src/lib/events.ts');
-          live.update((s) => ({ ...s, repos: s.repos + 1 }));
+          const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+          live.repos += 1;
         },
         { state, merged },
       );
@@ -194,8 +194,8 @@ export async function checkPullRegressions({ open, output }) {
           state: 'reviewing',
           active_job: 'active-review-254',
         };
-        const { live } = await window.importDashboard('/src/lib/events.ts');
-        live.update((s) => ({ ...s, repos: s.repos + 1 }));
+        const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+        live.repos += 1;
       });
       const cancel = page.getByRole('button', { name: 'Cancel', exact: true });
       await cancel.waitFor();
@@ -222,8 +222,8 @@ export async function checkPullRegressions({ open, output }) {
         threads: pull.threads.slice(0, 1),
         truncated: { labels: true, comments: false, reviews: false, threads: false },
       };
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, repos: s.repos + 1 }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.repos += 1;
     });
     await page
       .getByText('1 comment · 1 review · 1 thread (0 unresolved)', { exact: true })
@@ -234,14 +234,14 @@ export async function checkPullRegressions({ open, output }) {
     );
     await page.evaluate(async () => {
       window.pullOverride.truncated.comments = true;
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, repos: s.repos + 1 }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.repos += 1;
     });
     await page.getByText('Some conversation items are not shown.', { exact: false }).waitFor();
     await page.evaluate(async () => {
       window.pullLoads = 0;
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, job: { repo_id: 1, pr: 254 } }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.job = { repo_id: 1, pr: 254 };
     });
     await settle(page);
     await page.locator('.pull-breadcrumb a').click();
@@ -277,14 +277,11 @@ export async function checkPullRegressions({ open, output }) {
     await page.locator('[data-pull="northstar/api#254"] .row-title').click();
     await page.waitForFunction(() => typeof window.releasePull === 'function');
     await page.evaluate(async (event) => {
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({
-        ...s,
-        [event]:
-          event === 'job'
-            ? { repo_id: 1, pr: 254 }
-            : { repo_source: 'installed', repo: 'northstar/api', pr: 254 },
-      }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live[event] =
+        event === 'job'
+          ? { repo_id: 1, pr: 254 }
+          : { repo_source: 'installed', repo: 'northstar/api', pr: 254 };
     }, event);
     await settle(page);
     assert.equal(await page.evaluate(() => window.pullLoads), 1);

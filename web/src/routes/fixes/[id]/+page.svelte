@@ -17,8 +17,11 @@
   let note = $state('');
   let once = $state(false);
   let executionEnabled = $state(false);
+  let autoPublishDraftPr = $state(false);
   let generation = 0;
-  const liveFix = $derived($live.fix);
+  const liveFix = $derived(live.fix);
+  let seenLiveFix = live.fix;
+  let seenResync = live.resync;
   const running = $derived(
     !!detail &&
       ['queued', 'generating', 'validating', 'publishing', 'verifying'].includes(detail.fix.state),
@@ -42,6 +45,7 @@
     if (detail?.fix.id !== id) {
       detail = undefined;
       executionEnabled = false;
+      autoPublishDraftPr = false;
       delivery = 'patch';
       once = false;
       note = '';
@@ -55,7 +59,13 @@
       if (result.actions.confirm) {
         const settings = await api.fixSettings();
         if (current !== generation) return;
-        executionEnabled = settings.repos[result.fix.repo]?.execution ?? settings.fixes.execution;
+        const repoOverride = settings.repos[result.fix.repo];
+        executionEnabled = repoOverride?.execution ?? settings.fixes.execution;
+        const effectiveDelivery = repoOverride?.delivery ?? settings.fixes.delivery;
+        autoPublishDraftPr =
+          !settings.fixes.require_approval &&
+          effectiveDelivery === 'draft_pr' &&
+          result.delivery.some((cap) => cap.mode === 'draft_pr' && cap.available);
       }
       error = '';
     } catch (cause) {
@@ -67,7 +77,13 @@
     if (id) untrack(() => void load(id));
   });
   $effect(() => {
-    if (liveFix?.id === page.params.id) untrack(() => void load(page.params.id!));
+    const event = liveFix;
+    const resync = live.resync;
+    if ((event?.id === page.params.id && event !== seenLiveFix) || resync !== seenResync) {
+      seenLiveFix = event;
+      seenResync = resync;
+      if (page.params.id) untrack(() => void load(page.params.id!));
+    }
   });
   async function action(which: FixAction) {
     if (!detail) return;
@@ -126,8 +142,12 @@
     try {
       const text = await api.fixArtifact(detail.fix.id, which);
       if (copy) {
-        await navigator.clipboard.writeText(text);
-        message = 'Agent instructions copied.';
+        try {
+          await navigator.clipboard.writeText(text);
+          message = 'Agent instructions copied.';
+        } catch {
+          error = 'Could not copy instructions. Download the instructions instead.';
+        }
       } else {
         const url = URL.createObjectURL(
           new Blob([text], { type: which === 'patch.diff' ? 'text/x-diff' : 'text/markdown' }),
@@ -139,9 +159,7 @@
         setTimeout(() => URL.revokeObjectURL(url), 1000);
       }
     } catch (cause) {
-      error = copy
-        ? 'Could not copy instructions. Download the instructions instead.'
-        : errorMessage(cause);
+      error = errorMessage(cause);
     } finally {
       busy = '';
     }
@@ -172,8 +190,8 @@
   </div>
   {#if running}<div class="notice" role="status">
       <span>{fix.progress || 'Waiting for the next stage…'}</span><span
-        class={['live-label', { offline: !$live.connected }]}
-        >{$live.connected ? 'Live' : 'Reconnecting'}</span
+        class={['live-label', { offline: !live.connected }]}
+        >{live.connected ? 'Live' : 'Reconnecting'}</span
       >
     </div>{/if}
   {#if fix.reason}<div class="notice" role="note">{fix.reason}</div>{/if}
@@ -184,7 +202,7 @@
         <h2>Findings <span class="helper">{fix.findings.length}</span></h2>
         <span class="helper">Fixer claims and independent verdicts</span>
       </div>
-      {#each fix.findings as finding}
+      {#each fix.findings as finding (finding.id)}
         {const generated = $derived(fix.generation?.per_finding.find((f) => f.id === finding.id))}
         {const verified = $derived(fix.verification?.per_finding.find((f) => f.id === finding.id))}
         <article class="finding">
@@ -337,14 +355,18 @@
         <p class="helper">No cost estimate available for these routes.</p>{/if}
       {#if detail.actions.confirm}<section class="section">
           <h3>Confirm generation</h3>
-          <p class="helper">This starts sandboxed model work, not a GitHub write.</p>
-          {#if !fix.consent && !executionEnabled}<label class="once-consent"
+          <p class="helper">
+            {autoPublishDraftPr
+              ? 'Automatic draft pull request delivery is enabled for this repository: a ready preview will publish as a draft PR without further approval.'
+              : 'This starts sandboxed model work, not a GitHub write.'}
+          </p>
+          {#if !executionEnabled}<label class="once-consent"
               ><input type="checkbox" bind:checked={once} /> Allow generation for this run only</label
             >{/if}<button
             class="button primary"
-            disabled={!!busy || (!fix.consent && !executionEnabled && !once)}
+            disabled={!!busy || (!executionEnabled && !once)}
             onclick={() => action('confirm')}>Confirm preview</button
-          >{#if !fix.consent && !executionEnabled && !once}<p class="helper">
+          >{#if !executionEnabled && !once}<p class="helper">
               Grant one-time consent, or <a class="text-link" href="/settings?tab=fixes"
                 >enable execution in Settings</a
               >.
@@ -387,7 +409,7 @@
             onclick={() => action('discard')}>Discard preview</button
           >{/if}
       </div>
-      {#if ['ready', 'validation_failed', 'failed', 'cancelled'].includes(fix.state)}<details
+      {#if ['ready', 'validation_failed', 'failed', 'unsupported', 'cancelled'].includes(fix.state)}<details
           class="data-disclosure"
         >
           <summary>Regenerate preview</summary>

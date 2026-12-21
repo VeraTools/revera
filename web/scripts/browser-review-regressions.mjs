@@ -61,16 +61,16 @@ export async function checkReviewRegressions({ open, choose, edit }) {
     await page.locator('tbody tr').last().waitFor();
     await page.evaluate(async () => {
       const { api } = await window.importDashboard('/src/lib/api.ts');
-      const { live } = await window.importDashboard('/src/lib/events.ts');
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
       window.listFixture = (await api.fixes()).fixes[0];
       window.listReplies = [];
       api.fixes = () => new Promise((resolve) => window.listReplies.push(resolve));
-      live.update((s) => ({ ...s, fix: { ...window.listFixture, updated_at: 'first' } }));
+      live.fix = { ...window.listFixture, updated_at: 'first' };
     });
     await page.waitForFunction(() => window.listReplies.length === 1);
     await page.evaluate(async () => {
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, fix: { ...window.listFixture, updated_at: 'second' } }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.fix = { ...window.listFixture, updated_at: 'second' };
     });
     await page.waitForFunction(() => window.listReplies.length === 2);
     await page.evaluate(() =>
@@ -90,7 +90,7 @@ export async function checkReviewRegressions({ open, choose, edit }) {
     await page.getByRole('region', { name: 'Patch diff', exact: true }).waitFor();
     await page.evaluate(async () => {
       const { api } = await window.importDashboard('/src/lib/api.ts');
-      const { live } = await window.importDashboard('/src/lib/events.ts');
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
       const original = api.fix;
       window.fixLoads = 0;
       api.fix = (...args) => {
@@ -98,12 +98,13 @@ export async function checkReviewRegressions({ open, choose, edit }) {
         return original(...args);
       };
       const fix = (await original('fix-ready')).fix;
-      live.update((s) => ({ ...s, fix }));
+      live.fix = fix;
     });
     await page.waitForFunction(() => window.fixLoads === 1);
     await page.evaluate(async () => {
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, repos: s.repos + 1, connected: !s.connected }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.repos += 1;
+      live.connected = !live.connected;
     });
     await settle(page);
     assert.equal(
@@ -113,14 +114,14 @@ export async function checkReviewRegressions({ open, choose, edit }) {
     );
     await page.evaluate(async () => {
       const { api } = await window.importDashboard('/src/lib/api.ts');
-      const { live } = await window.importDashboard('/src/lib/events.ts');
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
       const original = api.fix;
       api.fix = async (...args) => {
         const result = await original(...args);
         result.patch = 'diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n--- comment\n+++i;\n';
         return result;
       };
-      live.update((s) => ({ ...s, fix: { ...s.fix } }));
+      live.fix = { ...live.fix };
     });
     await page.locator('.diff-file .add').filter({ hasText: '+++i;' }).waitFor();
     assert.equal(
@@ -192,20 +193,20 @@ export async function checkReviewRegressions({ open, choose, edit }) {
     await page.getByRole('region', { name: 'Review fix requests' }).waitFor();
     await page.evaluate(async () => {
       const { api } = await window.importDashboard('/src/lib/api.ts');
-      const { live } = await window.importDashboard('/src/lib/events.ts');
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
       const original = api.fixes;
       window.reviewFixLoads = 0;
       api.fixes = (...args) => {
         window.reviewFixLoads++;
         return original(...args);
       };
-      live.update((s) => ({ ...s, fix: { id: 'unrelated', review_job: 'another-review' } }));
+      live.fix = { id: 'unrelated', review_job: 'another-review' };
     });
     await settle(page);
     assert.equal(await page.evaluate(() => window.reviewFixLoads), 0);
     await page.evaluate(async () => {
-      const { live } = await window.importDashboard('/src/lib/events.ts');
-      live.update((s) => ({ ...s, fix: { id: 'related', review_job: 'review-105' } }));
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.fix = { id: 'related', review_job: 'review-105' };
     });
     await page.waitForFunction(() => window.reviewFixLoads === 1);
     await context.close();
@@ -215,7 +216,7 @@ export async function checkReviewRegressions({ open, choose, edit }) {
     await page.getByRole('region', { name: 'Connected accounts' }).waitFor();
     const result = await page.evaluate(async () => {
       const { api } = await window.importDashboard('/src/lib/api.ts');
-      const { live } = await window.importDashboard('/src/lib/events.ts');
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
       const original = api.installations;
       window.accountLoads = 0;
       api.installations = () => {
@@ -223,7 +224,7 @@ export async function checkReviewRegressions({ open, choose, edit }) {
         return original();
       };
       for (const login of ['paused-org', 'offline-org']) await api.owner(login, true);
-      live.update((s) => ({ ...s, repos: s.repos + 1 }));
+      live.repos += 1;
       return original();
     });
     await settle(page);
