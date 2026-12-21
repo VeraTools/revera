@@ -24,11 +24,18 @@ struct Candidate {
 }
 
 #[derive(Clone)]
+enum RepoConfig {
+    Absent,
+    Oversized,
+    Yaml(String),
+}
+
+#[derive(Clone)]
 struct Snapshot {
     response: Value,
     candidates: BTreeMap<String, Candidate>,
-    /// Optional base-commit `revera.yaml` fetched from the default branch tree.
-    repo_config_yaml: Option<String>,
+    /// Base-commit `revera.yaml` status from the default branch tree.
+    repo_config: RepoConfig,
 }
 
 #[derive(Default)]
@@ -142,6 +149,7 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
     let mut guidance_files = BTreeMap::new();
     let mut skill_files = BTreeMap::new();
     let mut repo_config_blob: Option<Candidate> = None;
+    let mut repo_config_oversized = false;
     for entry in tree["tree"].as_array().context("tree entries missing")? {
         if entry["type"] != "blob" || !matches!(entry["mode"].as_str(), Some("100644" | "100755")) {
             continue;
@@ -156,8 +164,14 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
             sha: sha.into(),
             bytes: entry["size"].as_u64().unwrap_or(0),
         };
-        if path == "revera.yaml" && candidate.bytes <= 1024 * 1024 {
-            repo_config_blob = Some(candidate.clone());
+        if path == "revera.yaml" {
+            if candidate.bytes > 1024 * 1024 {
+                repo_config_oversized = true;
+                repo_config_blob = None;
+            } else {
+                repo_config_oversized = false;
+                repo_config_blob = Some(candidate.clone());
+            }
         }
         if guidance::guidance_kind(path).is_some() {
             guidance_files.insert(path.to_owned(), candidate.clone());
@@ -207,15 +221,12 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
         .buffer_unordered(6)
         .collect()
         .await;
-    let repo_config_yaml = match repo_config_blob {
-        Some(cfg_blob) => match blob(server, repo, token, &cfg_blob.sha, 1024 * 1024).await {
-            Ok(text) => Some(text),
-            Err(_) => {
-                any_blob_error.store(true, std::sync::atomic::Ordering::Relaxed);
-                None
-            }
-        },
-        None => None,
+    let repo_config = if repo_config_oversized {
+        RepoConfig::Oversized
+    } else if let Some(cfg_blob) = repo_config_blob {
+        RepoConfig::Yaml(blob(server, repo, token, &cfg_blob.sha, 1024 * 1024).await?)
+    } else {
+        RepoConfig::Absent
     };
     let (skills, omitted) = guidance::select_skills(parsed);
     let omitted = omitted + unfetched;
@@ -234,7 +245,7 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
     let snapshot = Snapshot {
         response,
         candidates,
-        repo_config_yaml,
+        repo_config,
     };
     if !any_blob_error.load(std::sync::atomic::Ordering::Relaxed) {
         let mut cache = server.guidance_cache.lock().await;
@@ -259,15 +270,12 @@ async fn preview(
     let mut value = snap.response;
     value["full_name"] = json!(repo.full_name);
     value["default_branch"] = json!(repo.default_branch);
-    let global = match snap.repo_config_yaml.as_deref() {
-        Some(repo_yaml) => server
-            .dashboard
-            .lock()
-            .await
-            .parse(repo_yaml)
-            .map(|c| c.review)
-            .unwrap_or_else(|_| crate::config::ReviewConfig::default()),
-        None => match server.config_yaml()? {
+    let global = match &snap.repo_config {
+        RepoConfig::Yaml(repo_yaml) => server.dashboard.lock().await.parse(repo_yaml)?.review,
+        RepoConfig::Oversized => {
+            return Err(anyhow::anyhow!("revera.yaml exceeds 1 MiB limit").into());
+        }
+        RepoConfig::Absent => match server.config_yaml()? {
             Some(yaml) => server.dashboard.lock().await.parse(&yaml)?.review,
             None => crate::config::ReviewConfig::default(),
         },

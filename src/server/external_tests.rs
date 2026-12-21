@@ -492,6 +492,7 @@ async fn external_rate_limits_back_off_and_persist() {
     .unwrap_err();
     assert_eq!(error.status, 422);
     assert!(error.retry_after.is_none());
+    assert_eq!(server.external.lock().await.retry_at, 0);
     assert_eq!(external::Store::load(data.path()).unwrap().retry_at, 0);
 }
 

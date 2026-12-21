@@ -280,35 +280,6 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
         )
         .await;
     }
-    if !server.queue.lock().await.admits(
-        (
-            request.repo.id,
-            request.number,
-            super::events::Source::Installed,
-        ),
-        &admission,
-    ) {
-        confused(server, &request.repo, request.comment, &token).await;
-        return Ok(());
-    }
-    if let Err(error) = server
-        .api
-        .request(
-            reqwest::Method::POST,
-            &format!(
-                "/repos/{}/issues/comments/{}/reactions",
-                request.repo.full_name, request.comment
-            ),
-            &token,
-            Some(json!({"content": "eyes"})),
-        )
-        .await
-    {
-        tracing::warn!(
-            "acknowledgement reaction: {}",
-            crate::redact::diagnostic(&format!("{error:#}"))
-        );
-    }
     let Command::Review(override_mode) = request.command else {
         unreachable!()
     };
@@ -327,6 +298,25 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
     job.comment = Some(comment_id);
     if !server.enqueue_inner(job, Some(&admission)).await {
         confused(server, &repo_for_reaction, comment_id, &token).await;
+        return Ok(());
+    }
+    if let Err(error) = server
+        .api
+        .request(
+            reqwest::Method::POST,
+            &format!(
+                "/repos/{}/issues/comments/{comment_id}/reactions",
+                repo_for_reaction.full_name
+            ),
+            &token,
+            Some(json!({"content": "eyes"})),
+        )
+        .await
+    {
+        tracing::warn!(
+            "acknowledgement reaction: {}",
+            crate::redact::diagnostic(&format!("{error:#}"))
+        );
     }
     Ok(())
 }

@@ -1055,6 +1055,7 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
         .clone()
         .context("app not configured")?;
     let (dir, log, mut execution) = prepare_job(server, job)?;
+    let _playbook_cleanup = PlaybookSnapshotGuard(dir.join("playbook"));
     server.transition(job, "running", None).await?;
     let work = bounded_execute(server, job, &app, &mut execution, log);
     let (exit, cancelled) = tokio::select! {
@@ -1118,12 +1119,19 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
     if event.exists() {
         std::fs::remove_file(event)?;
     }
-    let playbook_snapshot = dir.join("playbook");
-    if std::fs::symlink_metadata(&playbook_snapshot).is_ok_and(|meta| meta.file_type().is_dir()) {
-        let _ = std::fs::remove_dir_all(&playbook_snapshot);
-    }
+    drop(_playbook_cleanup);
     server.prune_jobs().await?;
     Ok(())
+}
+
+struct PlaybookSnapshotGuard(PathBuf);
+
+impl Drop for PlaybookSnapshotGuard {
+    fn drop(&mut self) {
+        if std::fs::symlink_metadata(&self.0).is_ok_and(|meta| meta.file_type().is_dir()) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 }
 
 fn review_url(server: &Server, job: &Job) -> String {

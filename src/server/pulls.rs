@@ -80,6 +80,11 @@ struct RepoPulls {
     refreshed_at: String,
 }
 
+enum PullChange {
+    Open(Box<PullSummary>),
+    Closed { updated_at: String },
+}
+
 #[derive(Default)]
 pub(super) struct Cache {
     repos: BTreeMap<u64, RepoPulls>,
@@ -87,7 +92,7 @@ pub(super) struct Cache {
     details: BTreeMap<(u64, u64), (Instant, Value)>,
     generations: BTreeMap<u64, u64>,
     // Webhook observations made while a listing is in flight, including closes.
-    changes: BTreeMap<(u64, u64), (u64, Option<PullSummary>)>,
+    changes: BTreeMap<(u64, u64), (u64, PullChange)>,
 }
 
 impl Cache {
@@ -146,20 +151,20 @@ impl Cache {
                 }
             }
         }
-        for ((id, number), (at, pull)) in &self.changes {
+        for ((id, number), (at, change)) in &self.changes {
             if *id == repo.id && *at > generation {
-                match pull {
-                    Some(pull) => {
+                match change {
+                    PullChange::Open(pull) => {
                         if pulls
                             .get(number)
                             // GitHub timestamps have second precision: on a tie the
                             // change observed during the listing wins.
                             .is_none_or(|listed| pull.updated_at >= listed.updated_at)
                         {
-                            pulls.insert(*number, pull.clone());
+                            pulls.insert(*number, (**pull).clone());
                         }
                     }
-                    None => {
+                    PullChange::Closed { .. } => {
                         pulls.remove(number);
                     }
                 }
@@ -217,20 +222,38 @@ impl Cache {
             {
                 return;
             }
-            if let Some((_, Some(changed))) = self.changes.get(&(repo.id, pull.number))
-                && !changed.updated_at.is_empty()
+            if let Some((_, change)) = self.changes.get(&(repo.id, pull.number))
                 && !pull.updated_at.is_empty()
-                && pull.updated_at < changed.updated_at
             {
-                return;
+                let stale = match change {
+                    PullChange::Open(changed) => {
+                        !changed.updated_at.is_empty() && pull.updated_at < changed.updated_at
+                    }
+                    PullChange::Closed { updated_at } => {
+                        !updated_at.is_empty()
+                            && if action == "reopened" {
+                                pull.updated_at < *updated_at
+                            } else {
+                                pull.updated_at <= *updated_at
+                            }
+                    }
+                };
+                if stale {
+                    return;
+                }
             }
         }
         self.details.remove(&(repo.id, pull.number));
         let generation = self.invalidate(repo.id);
-        self.changes.insert(
-            (repo.id, pull.number),
-            (generation, open.then(|| pull.clone())),
-        );
+        let change = if open {
+            PullChange::Open(Box::new(pull.clone()))
+        } else {
+            PullChange::Closed {
+                updated_at: pull.updated_at.clone(),
+            }
+        };
+        self.changes
+            .insert((repo.id, pull.number), (generation, change));
         // an unlisted repository waits for its first full listing; one
         // upserted PR would otherwise pass for the whole open set
         let Some(cached) = self.repos.get_mut(&repo.id) else {

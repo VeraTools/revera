@@ -497,6 +497,12 @@ impl Dashboard {
                     job.set_state("cancelled", Some("server restarted".into()));
                     persist_job(data, &job)?;
                 }
+                let playbook_snapshot = entry.path().join("playbook");
+                if std::fs::symlink_metadata(&playbook_snapshot)
+                    .is_ok_and(|meta| meta.file_type().is_dir())
+                {
+                    let _ = std::fs::remove_dir_all(&playbook_snapshot);
+                }
                 jobs.insert(job.id.clone(), job);
             }
         }

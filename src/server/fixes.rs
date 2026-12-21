@@ -385,7 +385,15 @@ impl Store {
             .values()
             .filter(|entry| {
                 entry.context.repo.source() == Source::External
-                    && (entry.record.active() || self.running.contains_key(&entry.record.id))
+                    && (matches!(
+                        entry.record.state.as_str(),
+                        "awaiting_confirmation"
+                            | "queued"
+                            | "generating"
+                            | "validating"
+                            | "publishing"
+                            | "verifying"
+                    ) || self.running.contains_key(&entry.record.id))
             })
             .map(|entry| (entry.context.repo.id, entry.record.pr))
             .collect()

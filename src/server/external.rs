@@ -845,7 +845,11 @@ async fn poll_one(
                 })
                 .max_by(|a, b| a.queued_at.cmp(&b.queued_at).then(a.id.cmp(&b.id)))
                 .is_some_and(|j| {
-                    j.status == "cancelled" && j.reason.as_deref() == Some("server restarted")
+                    j.status == "cancelled"
+                        && matches!(
+                            j.reason.as_deref(),
+                            Some("server restarted" | "server shutting down")
+                        )
                 })
         };
     let request_etag = if needs_restart_retry {
@@ -928,14 +932,12 @@ async fn cleanup_checkout(server: &Server, repo_id: u64, number: u64) -> Result<
     let root = crate::fsutil::ensure_dir(&server.settings.data_dir, FsPath::new("external"))?;
     let mut garbage = Vec::new();
     {
+        // Hold both queue and fixes locks across staging so neither a review
+        // nor an external fix can be admitted while the checkout is detached.
         let queue = server.queue.lock().await;
+        let fixes = server.fixes.lock().await;
         let busy_review = queue.contains((repo_id, number, Source::External));
-        let busy_fix = server
-            .fixes
-            .lock()
-            .await
-            .active_external_targets()
-            .contains(&(repo_id, number));
+        let busy_fix = fixes.active_external_targets().contains(&(repo_id, number));
         if !busy_review && !busy_fix {
             let dir = root
                 .join(repo_id.to_string())
@@ -944,6 +946,8 @@ async fn cleanup_checkout(server: &Server, repo_id: u64, number: u64) -> Result<
                 stage_removal(&root, &dir, &mut garbage)?;
             }
         }
+        drop(fixes);
+        drop(queue);
     }
     if !garbage.is_empty() {
         tokio::task::spawn_blocking(move || -> Result<()> {
@@ -959,9 +963,52 @@ async fn cleanup_checkout(server: &Server, repo_id: u64, number: u64) -> Result<
 
 async fn prune(server: &Server, policy: &Policy) -> Result<()> {
     let root = crate::fsutil::ensure_dir(&server.settings.data_dir, FsPath::new("external"))?;
-    // Stage removals under the queue lock so a selected checkout cannot become active.
-    // Slow recursive deletion happens after releasing all server locks.
+    let cutoff =
+        crate::timeutil::now_utc() - crate::timeutil::Duration::days(policy.retention_days as i64);
+    let recent: BTreeMap<_, _> = {
+        let dashboard = server.dashboard.lock().await;
+        dashboard
+            .jobs
+            .values()
+            .filter(|job| job.source == Source::External)
+            .filter_map(|job| {
+                Some((
+                    (job.repo_id?, job.pr?),
+                    crate::timeutil::parse_rfc3339(&job.queued_at)?,
+                ))
+            })
+            .fold(BTreeMap::new(), |mut acc, (id, at)| {
+                acc.entry(id)
+                    .and_modify(|old| *old = at.max(*old))
+                    .or_insert(at);
+                acc
+            })
+    };
+    let mut repo_recent = BTreeMap::new();
+    for ((id, _), at) in &recent {
+        repo_recent
+            .entry(*id)
+            .and_modify(|old| *old = (*at).max(*old))
+            .or_insert(*at);
+    }
+    // Stage removals under both queue and fixes locks so a selected checkout
+    // cannot become active for a review or fix mid-detach. Slow recursive
+    // deletion happens after releasing all server locks.
     let queue = server.queue.lock().await;
+    let (tracking, stopped) = {
+        let external = server.external.lock().await;
+        let mut tracking = BTreeSet::new();
+        let mut stopped = BTreeSet::new();
+        for item in external.tracked.values() {
+            if item.status == "tracking" {
+                tracking.insert((item.repo_id, item.number));
+            } else if item.status == "stopped" {
+                stopped.insert((item.repo_id, item.number));
+            }
+        }
+        (tracking, stopped)
+    };
+    let fixes = server.fixes.lock().await;
     let mut keep: BTreeSet<_> = queue
         .pending
         .values()
@@ -970,44 +1017,8 @@ async fn prune(server: &Server, policy: &Policy) -> Result<()> {
         .map(|job| (job.repo.id, job.key().1))
         .collect();
     // Protect workspaces belonging to active external fix jobs.
-    keep.extend(server.fixes.lock().await.active_external_targets());
-    keep.extend(
-        server
-            .external
-            .lock()
-            .await
-            .tracked
-            .values()
-            .filter(|item| item.status == "tracking")
-            .map(|item| (item.repo_id, item.number)),
-    );
-    let cutoff =
-        crate::timeutil::now_utc() - crate::timeutil::Duration::days(policy.retention_days as i64);
-    let dashboard = server.dashboard.lock().await;
-    let recent: BTreeMap<_, _> = dashboard
-        .jobs
-        .values()
-        .filter(|job| job.source == Source::External)
-        .filter_map(|job| {
-            Some((
-                (job.repo_id?, job.pr?),
-                crate::timeutil::parse_rfc3339(&job.queued_at)?,
-            ))
-        })
-        .fold(BTreeMap::new(), |mut acc, (id, at)| {
-            acc.entry(id)
-                .and_modify(|old| *old = at.max(*old))
-                .or_insert(at);
-            acc
-        });
-    drop(dashboard);
-    let mut repo_recent = BTreeMap::new();
-    for ((id, _), at) in &recent {
-        repo_recent
-            .entry(*id)
-            .and_modify(|old| *old = (*at).max(*old))
-            .or_insert(*at);
-    }
+    keep.extend(fixes.active_external_targets());
+    keep.extend(tracking);
     let mut dirs = Vec::new();
     let mut garbage = Vec::new();
     for entry in std::fs::read_dir(&root)? {
@@ -1062,11 +1073,14 @@ async fn prune(server: &Server, policy: &Policy) -> Result<()> {
     workspaces.sort_by_key(|entry| std::cmp::Reverse(entry.2));
     for (index, (target, dir, at)) in workspaces.into_iter().enumerate() {
         if !keep.contains(&target)
-            && (index >= policy.max_checkouts || at.is_none_or(|at| at < cutoff))
+            && (stopped.contains(&target)
+                || index >= policy.max_checkouts
+                || at.is_none_or(|at| at < cutoff))
         {
             stage_removal(&root, &dir, &mut garbage)?;
         }
     }
+    drop(fixes);
     drop(queue);
     tokio::task::spawn_blocking(move || -> Result<()> {
         for dir in garbage {
