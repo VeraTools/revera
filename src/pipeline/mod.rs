@@ -22,10 +22,7 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> anyhow::Result<(RunReport
 }
 
 use crate::config::{ModelRoute, Protocol};
-use crate::provider::anthropic::AnthropicClient;
-use crate::provider::gemini::GeminiClient;
-use crate::provider::openai_chat::OpenAiChatClient;
-use crate::provider::openai_responses::OpenAiResponsesClient;
+use crate::provider::http::{HttpTransport, build_client};
 use crate::provider::scripted::ScriptedClient;
 use crate::provider::{LedgerHandle, ModelClient, ProviderError};
 use std::sync::Arc;
@@ -84,51 +81,19 @@ fn make_single_client(
     retries: u32,
     terminal_tool: &str,
 ) -> Result<Arc<dyn ModelClient>, ProviderError> {
-    match route.protocol {
-        Protocol::OpenaiChat => Ok(Arc::new(OpenAiChatClient::new_with_cache_key(
-            route.clone(),
-            ledger,
-            max_requests,
-            retries,
+    if route.protocol == Protocol::Scripted {
+        let p = route.script.clone().ok_or_else(|| {
+            ProviderError::Other(format!("role {role}: scripted route needs script path"))
+        })?;
+        return Ok(Arc::new(ScriptedClient::new(
+            &p,
             role,
-            cache_key,
-        )?)),
-        Protocol::OpenaiResponses => Ok(Arc::new(
-            OpenAiResponsesClient::new_responses_with_cache_key(
-                route.clone(),
-                ledger,
-                max_requests,
-                retries,
-                role,
-                cache_key,
-            )?,
-        )),
-        Protocol::Anthropic => Ok(Arc::new(AnthropicClient::new_anthropic(
-            route.clone(),
             ledger,
-            max_requests,
-            retries,
-            role,
-        )?)),
-        Protocol::Gemini => Ok(Arc::new(GeminiClient::new_gemini(
-            route.clone(),
-            ledger,
-            max_requests,
-            retries,
-            role,
-        )?)),
-        Protocol::Scripted => {
-            let p = route.script.clone().ok_or_else(|| {
-                ProviderError::Other(format!("role {role}: scripted route needs script path"))
-            })?;
-            Ok(Arc::new(ScriptedClient::new(
-                &p,
-                role,
-                ledger,
-                terminal_tool,
-            )?))
-        }
+            terminal_tool,
+        )?));
     }
+    let transport = HttpTransport::new(ledger, max_requests, retries, role, route.timeout_secs)?;
+    build_client(route.clone(), None, cache_key, transport)
 }
 
 /// Deterministic, credential-free cache identity for one review strategy and lane.

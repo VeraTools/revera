@@ -282,9 +282,13 @@ pub fn register_expiring(value: &str, valid_for: Duration) {
 
 /// Read an environment variable holding a credential and register it.
 pub fn secret_env(name: &str) -> Option<String> {
-    let v = std::env::var(name).ok().filter(|v| !v.trim().is_empty())?;
-    register(&v);
-    Some(v)
+    let v = std::env::var(name).ok()?;
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    register(trimmed);
+    Some(trimmed.to_string())
 }
 
 /// Mask registered secrets and recognizable credential material.
