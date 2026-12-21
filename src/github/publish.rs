@@ -681,14 +681,14 @@ fn chars(s: &str) -> usize {
 }
 
 fn suffix_with(fix_block: Option<&str>, meta: &str, blob: &str) -> String {
-    let mut suffix = String::new();
+    // generated_part stops at the server-owned block, so keep the review
+    // watermark ahead of it even when the server has appended a fix status.
+    let mut suffix = format!("\n{meta}");
     if let Some(block) = fix_block {
         suffix.push('\n');
         suffix.push_str(block);
         suffix.push('\n');
     }
-    suffix.push('\n');
-    suffix.push_str(meta);
     suffix.push_str(blob);
     suffix
 }
@@ -945,6 +945,17 @@ async fn reconcile_review(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn fix_status_preserves_reopening_watermark() {
+        let block = "<!-- revera:fix-status -->\nFix: ready\n<!-- /revera:fix-status -->";
+        let meta = "<!-- revera-review-watermark:100 -->\n";
+        let blob = super::encode_state(&Default::default());
+        let body = super::suffix_with(Some(block), meta, &blob);
+        assert_eq!(super::fix_status_block(&body), Some(block));
+        assert_eq!(super::review_watermark(&body), Some(100));
+        assert!(super::decode_state(&body).is_some());
+    }
+
     #[test]
     fn only_the_trailing_marker_identifies_a_comment() {
         let body = "text\n````suggestion\n<!-- revera-id:000000000000 -->\n````\n\n<!-- revera-id:0123456789ab -->";
