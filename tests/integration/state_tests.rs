@@ -179,7 +179,7 @@ fn state_save_redacts_registered_secrets() {
     st.save(dir.path()).unwrap();
     let on_disk = std::fs::read_to_string(dir.path().join(".revera/state.json")).unwrap();
     assert!(!on_disk.contains(secret), "{on_disk}");
-    assert!(!on_disk.contains("revera-state-sec"), "{on_disk}");
+    assert!(!on_disk.contains("revera-st"), "{on_disk}");
     assert!(on_disk.contains("[REDACTED]"), "{on_disk}");
     let reloaded = ReviewState::load(dir.path()).unwrap().unwrap();
     assert_eq!(

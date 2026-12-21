@@ -24,9 +24,13 @@ names and configuration labels below identify the routes used for those runs.
   ripgrep checkout (~50k LOC, 11 crates) where the defect is only visible
   through untouched callers in other crates; truth lives in
   `eval/large/truth/`, outside the repositories.
-- **Scoring.** `eval/score.py` matches accepted findings against a
-  hand-written truth file per corpus (file + defect key, or keywords for
-  looser cases). In the strategy and model evaluations, a person also read
+- **Scoring.** Since v0.15.0, `eval/score.py` requires the same file, a line
+  range overlapping the truth window expanded by three lines, and a title
+  or claim matching at least one keyword if the truth specifies keywords.
+  Each additional valid defect can excuse one finding. Deduplicated findings
+  are excluded. Runs with validation disabled score candidates only. The
+  historical tables below used earlier rules; re-score saved reports before
+  comparing them with new results. In the strategy and model evaluations, a person also read
   every accepted finding once; borderline cases are called out below. There
   is no independent second adjudicator. The web-search table reports automated
   truth matches only.

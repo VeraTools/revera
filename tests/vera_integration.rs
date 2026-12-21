@@ -2,6 +2,8 @@
 //! Skipped (with a note) when no `vera` executable is available; set
 //! `REVERA_TEST_VERA` to an executable path to force a specific binary.
 
+#[path = "integration/common.rs"]
+mod common;
 use revera::config::{Config, VeraBackend};
 use revera::vera::{RerankSettings, RerankState, VeraClient};
 use serde_json::{Value, json};

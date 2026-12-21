@@ -215,12 +215,25 @@ fn truncation_preserves_output_and_within_class_order_and_agrees_on_omissions() 
         "Cargo.toml",
         "Cargo.lock",
     ];
-    let text: String = paths.iter().map(|path| added_file(path, path)).collect();
+    let text: String = paths
+        .iter()
+        .map(|path| added_file(path, &format!("{path}{}", "x".repeat(1024))))
+        .collect();
     let d = parse_unified(&text);
     let budget = d.file_excerpt("src/z.rs").len();
     let rendered = d.render_truncated(budget);
-    assert!(rendered.contains("+src/z.rs\n"));
-    assert!(!rendered.contains("+src/a.rs\n"));
+    assert!(rendered.contains("+src/z.rsx"));
+    assert!(!rendered.contains("+src/a.rsx"));
+    assert_eq!(rendered.len(), budget);
+    assert_eq!(
+        d.omitted_files(budget),
+        [paths[0], paths[2], paths[3], paths[4], paths[5]]
+    );
+    assert!(d.render_truncated(0).is_empty());
+    // Leave room for all notices without fitting a second file.
+    let budget = budget + 850;
+    let rendered = d.render_truncated(budget);
+    assert!(rendered.len() <= budget);
     let sections: Vec<_> = rendered.split("diff --git ").skip(1).collect();
     let rendered_paths: Vec<_> = sections
         .iter()
@@ -240,7 +253,7 @@ fn truncation_preserves_output_and_within_class_order_and_agrees_on_omissions() 
         .sum();
     let rendered = d.render_truncated(budget);
     for path in &paths[1..=4] {
-        assert!(rendered.contains(&format!("+{path}\n")), "{path}");
+        assert!(rendered.contains(&format!("+{path}x")), "{path}");
     }
     assert_eq!(d.omitted_files(budget), ["docs/a.md", "Cargo.lock"]);
     assert_eq!(d.render_truncated(usize::MAX), d.render());
@@ -299,4 +312,65 @@ fn wide_diff_truncation_stays_bounded() {
     let ctx = wd.diff_context_bounded("wide.txt", 140, 2000).unwrap();
     assert!(ctx.contains("line-140-"), "{ctx}");
     assert!(ctx.len() <= 2000, "ctx len {} exceeded 2000", ctx.len());
+}
+
+#[test]
+fn diff_context_bounded_caps_markers_prefix_and_wide_target_line() {
+    let mut raw = String::from(
+        "diff --git a/wide.txt b/wide.txt\n--- /dev/null\n+++ b/wide.txt\n@@ -0,0 +1,150 @@\n",
+    );
+    for i in 1..=150 {
+        raw.push_str(&format!("+line-{i:03}-{}\n", "é".repeat(2000)));
+    }
+    let d = parse_unified(&raw);
+    for cap in [0, 10, 60, 200, 1000, 4100, 9000] {
+        let ctx = d.diff_context_bounded("wide.txt", 140, cap).unwrap();
+        assert!(ctx.len() <= cap, "cap {cap}: len {}", ctx.len());
+        if cap >= 200 {
+            assert!(ctx.starts_with("@@ -0,0 +1,150 @@ wide.txt\n"), "{ctx}");
+            assert!(ctx.contains("->140 line-140-"), "{ctx}");
+            assert!(ctx.contains("...[10 later hunk lines omitted]\n"), "{ctx}");
+        }
+        // Caps too small for the whole requested line keep the header, both
+        // markers and a shortened requested line rather than dropping it.
+        if (200..=4100).contains(&cap) {
+            assert!(
+                ctx.contains("...[139 earlier hunk lines omitted]\n"),
+                "{ctx}"
+            );
+            assert!(ctx.contains("é…\n"), "{ctx}");
+        }
+    }
+    let full = d.diff_context_bounded("wide.txt", 140, 9000).unwrap();
+    assert!(full.contains(&format!("line-140-{}\n", "é".repeat(2000))));
+
+    // Requests just outside the hunk carry a prefix that is counted too.
+    let mut near =
+        String::from("diff --git a/n.txt b/n.txt\n--- a/n.txt\n+++ b/n.txt\n@@ -10,2 +10,2 @@\n");
+    near.push_str(&format!(
+        " ctx-{}\n-old\n+new-{}\n",
+        "c".repeat(500),
+        "n".repeat(500)
+    ));
+    let d = parse_unified(&near);
+    let unbounded = d.diff_context("n.txt", 20).unwrap();
+    assert!(unbounded.starts_with("Requested line n.txt:20 is outside the diff"));
+    for cap in [0, 50, 150, 400, 800] {
+        let ctx = d.diff_context_bounded("n.txt", 20, cap).unwrap();
+        assert!(ctx.len() <= cap, "cap {cap}: len {}", ctx.len());
+    }
+    let ctx = d.diff_context_bounded("n.txt", 20, 400).unwrap();
+    assert!(ctx.starts_with("Requested line n.txt:20"), "{ctx}");
+    assert!(ctx.contains("->11 new-n") && ctx.contains("n…\n"), "{ctx}");
+    let ctx = d.diff_context_bounded("n.txt", 20, 800).unwrap();
+    assert!(ctx.contains("...[1 earlier hunk lines omitted]\n"), "{ctx}");
+    assert!(
+        ctx.contains(&format!("->11 new-{}\n", "n".repeat(500))),
+        "{ctx}"
+    );
+    assert_eq!(
+        d.diff_context_bounded("n.txt", 20, unbounded.len())
+            .unwrap(),
+        unbounded
+    );
 }

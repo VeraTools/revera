@@ -2698,6 +2698,221 @@ async fn job_api_omits_absent_optional_fields_and_state_blob() {
     task.abort();
 }
 
+#[tokio::test]
+async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_nothing() {
+    let mock = MockServer::start().await;
+    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let (admin, admin_csrf) = administrator(&server).await;
+    server
+        .dashboard
+        .lock()
+        .await
+        .preferences
+        .admins
+        .push("second".into());
+    let second_csrf = "second-csrf".to_string();
+    let second = format!(
+        "{}={}",
+        auth::SESSION,
+        auth::sign(
+            &server.session_key,
+            &auth::Session {
+                user: auth::User {
+                    login: "Second".into(),
+                    avatar_url: String::new(),
+                },
+                csrf: second_csrf.clone(),
+                exp: crate::timeutil::now_unix() + 3600,
+                kind: "session".into(),
+                epoch: 0,
+            },
+        )
+    );
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::new();
+    let logout = |cookie: String, csrf: String| {
+        let request = client
+            .post(format!("{url}/api/logout"))
+            .header("Cookie", cookie)
+            .header("X-Revera-CSRF", csrf);
+        async move { request.send().await.unwrap().status() }
+    };
+    let (first, other) = tokio::join!(
+        logout(admin.clone(), admin_csrf.clone()),
+        logout(second.clone(), second_csrf.clone())
+    );
+    assert_eq!(first, 200);
+    assert_eq!(other, 200);
+    let persisted = auth::load_session_epochs(data.path()).unwrap();
+    assert_eq!(persisted["admin"].epoch, 1);
+    assert_eq!(persisted["second"].epoch, 1);
+    assert_eq!(auth::min_session_epoch(&server, "admin"), 1);
+    assert_eq!(auth::min_session_epoch(&server, "second"), 1);
+
+    // A write that cannot complete must leave the live revocation map as it was.
+    let (fresh, fresh_csrf) = {
+        let session = auth::Session {
+            user: auth::User {
+                login: "admin".into(),
+                avatar_url: String::new(),
+            },
+            csrf: "fresh-csrf".into(),
+            exp: crate::timeutil::now_unix() + 3600,
+            kind: "session".into(),
+            epoch: 1,
+        };
+        (
+            format!(
+                "{}={}",
+                auth::SESSION,
+                auth::sign(&server.session_key, &session)
+            ),
+            session.csrf,
+        )
+    };
+    std::fs::remove_file(data.path().join("session-epochs.json")).unwrap();
+    std::fs::create_dir(data.path().join("session-epochs.json")).unwrap();
+    assert_eq!(logout(fresh, fresh_csrf).await, 500);
+    assert_eq!(auth::min_session_epoch(&server, "admin"), 1);
+    task.abort();
+}
+
+#[tokio::test]
+async fn reconcile_keeps_known_repository_with_malformed_listing_only_for_its_owner() {
+    let mock = MockServer::start().await;
+    let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    {
+        let mut dashboard = server.dashboard.lock().await;
+        guidance_repo(&mut dashboard);
+        dashboard.repos.insert(
+            "outside/repo".into(),
+            dashboard::RepoInfo {
+                repo: events::Repo::parse(
+                    &json!({"id": 3, "full_name": "outside/repo", "default_branch": "main"}),
+                    9,
+                )
+                .unwrap(),
+                private: false,
+                html_url: "https://github.com/outside/repo".into(),
+                has_override: false,
+                open_prs: Some(2),
+            },
+        );
+    }
+    Mock::given(method("GET"))
+        .and(path("/app/installations"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!([{"id": 9, "account": {"login": "owner"}}])),
+        )
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"token": "t"})))
+        .mount(&mock)
+        .await;
+    // Both known IDs are still listed, but neither payload parses.
+    Mock::given(method("GET"))
+        .and(path("/installation/repositories"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(
+            json!({"repositories": [{"id": 1, "full_name": 5}, {"id": 3}, {"id": 4}]}),
+        ))
+        .mount(&mock)
+        .await;
+    reconcile::once(&server).await.unwrap();
+    let dashboard = server.dashboard.lock().await;
+    let names: Vec<_> = dashboard.repos.keys().cloned().collect();
+    assert_eq!(names, ["owner/repo"]);
+    assert_eq!(dashboard.repos["owner/repo"].repo.id, 1);
+}
+
+#[tokio::test]
+async fn guidance_file_reads_survive_a_failed_repository_config_blob() {
+    let mock = MockServer::start().await;
+    let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let (cookie, _) = administrator(&server).await;
+    guidance_repo(&mut *server.dashboard.lock().await);
+    let (agent_sha, config_sha) = ("b".repeat(40), "c".repeat(40));
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"token": "t"})))
+        .mount(&mock)
+        .await;
+    // Three tree reads: a failed config read keeps the snapshot out of the cache.
+    Mock::given(method("GET"))
+        .and(path("/repos/owner/repo/git/trees/main"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"sha": "a".repeat(40), "tree": [
+            {"path": "AGENTS.md", "type": "blob", "mode": "100644", "sha": agent_sha, "size": 5},
+            {"path": "revera.yaml", "type": "blob", "mode": "100644", "sha": config_sha, "size": 5}
+        ]})))
+        .expect(3)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/git/blobs/{config_sha}")))
+        .respond_with(ResponseTemplate::new(500))
+        .expect(3)
+        .mount(&mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/repos/owner/repo/git/blobs/{agent_sha}")))
+        .respond_with(ResponseTemplate::new(200).set_body_string("rules"))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::new();
+    let target = format!("{url}/api/repos/owner/repo/guidance");
+    for _ in 0..2 {
+        let response = client
+            .get(&target)
+            .header("Cookie", &cookie)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 502);
+        let body: Value = response.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("HTTP 500"));
+    }
+    let response = client
+        .get(format!("{target}/file?path=AGENTS.md"))
+        .header("Cookie", &cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.text().await.unwrap(), "rules");
+    task.abort();
+}
+
+#[tokio::test]
+async fn queued_token_requests_share_a_failed_mint_without_caching_it() {
+    let mock = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(404).set_delay(std::time::Duration::from_millis(300)))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    let api = app::Api::new(mock.uri()).unwrap();
+    let app = test_app();
+    let mint = || api.installation_token(&app, 9, Some(1), app::Permissions::ReadPulls);
+    let (first, second, third) = tokio::join!(mint(), mint(), mint());
+    for result in [first, second, third] {
+        let error = result.unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<app::ApiStatus>()
+                .map(|status| status.0),
+            Some(reqwest::StatusCode::NOT_FOUND)
+        );
+        assert!(error.downcast_ref::<app::ApiStatus>().unwrap().denied());
+    }
+    // A request that starts after the failure mints again.
+    assert!(mint().await.is_err());
+}
+
 #[path = "regressions.rs"]
 mod regressions;
 

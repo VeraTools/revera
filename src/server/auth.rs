@@ -360,7 +360,11 @@ pub async fn callback(
     };
     let mut response = Redirect::to(&redirect).into_response();
     for (name, value, seconds) in [
-        (SESSION, sign(&server.session_key, &session), 14 * 86400),
+        (
+            SESSION,
+            sign(&server.session_key, &session),
+            SESSION_TTL_SECS.unsigned_abs(),
+        ),
         (STATE, String::new(), 0),
         (SETUP, String::new(), 0),
     ] {
@@ -377,31 +381,42 @@ pub async fn logout(
     axum::Extension(session): axum::Extension<Session>,
 ) -> Response {
     let key = session.user.login.to_ascii_lowercase();
-    let now = crate::timeutil::now_unix();
-    let persist = {
-        let mut epochs = server
+    // Writers are serialized so the snapshot below cannot lose a concurrent
+    // logout; readers keep the epoch lock free while the file is written and
+    // see the new epoch once it is durable. The blocking task keeps
+    // serialization, persistence and publication together even if the client
+    // disconnects mid-write.
+    let persist = tokio::task::spawn_blocking(move || {
+        let _writer = server.session_epochs_write.blocking_lock();
+        let now = crate::timeutil::now_unix();
+        let mut next = server
             .session_epochs
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let previous = epochs.clone();
-        epochs.retain(|_, entry| entry.until > now);
-        let current = epochs.get(&key).copied();
-        let next = SessionEpoch {
-            epoch: current
-                .map_or(0, |e| e.epoch)
-                .max(session.epoch)
-                .saturating_add(1),
-            until: current
-                .map_or(0, |e| e.until)
-                .max(now.saturating_add(SESSION_TTL_SECS)),
-        };
-        epochs.insert(key, next);
-        let result = save_session_epochs(&server.settings.data_dir, &epochs);
-        if result.is_err() {
-            *epochs = previous;
-        }
-        result
-    };
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        next.retain(|_, entry| entry.until > now);
+        let current = next.get(&key).copied();
+        next.insert(
+            key,
+            SessionEpoch {
+                epoch: current
+                    .map_or(0, |e| e.epoch)
+                    .max(session.epoch)
+                    .saturating_add(1),
+                until: current
+                    .map_or(0, |e| e.until)
+                    .max(now.saturating_add(SESSION_TTL_SECS)),
+            },
+        );
+        save_session_epochs(&server.settings.data_dir, &next)?;
+        *server
+            .session_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = next;
+        Ok::<_, anyhow::Error>(())
+    })
+    .await
+    .unwrap_or_else(|error| Err(anyhow::anyhow!("persist task failed: {error}")));
     if let Err(error) = persist {
         tracing::warn!(
             "logout revocation persist failed: {}",

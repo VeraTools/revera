@@ -426,6 +426,8 @@ count. Their line numbers may have moved; the fixer and verifier check them
 against the latest reviewed head. Use a finding's displayed ID, or a unique hexadecimal prefix
 of at least six characters, to select one. `fix status` reports the latest
 request; `fix cancel` stops it before publication, not an already published change.
+Both keep working when fix offers, execution or the repository's review trigger
+are turned off, so existing requests can still be inspected and stopped.
 Repeating `fix` when a preview is ready or published replies with its status
 and dashboard link instead of creating another request.
 
@@ -435,7 +437,10 @@ writers. Association labels such as MEMBER are not authorization. If **Allow
 PR authors to request previews** is enabled, an otherwise unauthorized PR
 author can request a private, patch-only preview, never publication. Dashboard
 requests and all confirmation, preview access and approval require a Revera
-administrator; a repository role does not grant dashboard access.
+administrator; a repository role does not grant dashboard access. If GitHub
+cannot answer the role lookup, the command is not treated as a denial: Revera
+asks you to try again, and a redelivered Checks action is processed again.
+Overlapping deliveries of the same Checks action run once.
 
 In the dashboard, select findings and click **Generate preview** (or
 **Generate preview (this run only)**). A mention or Checks request normally
@@ -461,7 +466,7 @@ cannot publish code and follow-up reviews never start another automatic fix.
    executable files, files over 1 MiB and more than three deleted files. File and
    patch-size limits also apply. CI/workflow changes are blocked by default;
    warnings such as conflict markers remain visible for human review.
-4. If configured, an administrator-approved test command runs on a separate,
+4. If configured, the current administrator-approved test command runs on a separate,
    disposable copy, without network or credentials. A fresh-context, read-only
    verifier then checks each selected finding against the patched code and
    reports resolved, unresolved or uncertain findings and new problems.
@@ -472,7 +477,9 @@ test command is recorded as not configured, **not** as a test pass. Ready does
 not mean every finding is fixed. Failed validation can retry with feedback
 within the attempt and request budgets. Open **Fixes** to inspect the diff,
 per-finding verdicts, tests, usage and audit log; regenerate with optional
-guidance while attempts remain, or discard the preview.
+guidance while attempts remain, or discard the preview. Publication requires
+the recorded test command to match the current setting; after changing it,
+regenerate to rerun the preview with the new command.
 
 ### Delivery and follow-up
 
@@ -491,10 +498,12 @@ as **Allow workflow changes** in Revera. Update permissions through
 [Change an existing GitHub App](#change-an-existing-github-app).
 
 Choose an available destination and click **Approve & publish**. The server
-rechecks the open PR and exact head, owner/installation access, live permission
-grants, current delivery and patch policy, tests and independent verification.
-It checks again before changing a branch. Revera never force-pushes or
-overwrites an existing fix branch. GitHub branch protection and API errors
+rechecks the open PR, exact head and reviewed base branch, owner/installation
+access, live permission grants, current delivery and patch policy, tests and
+independent verification. It checks again before changing a branch. If the
+reviewed base branch is unknown, or GitHub does not report the live one,
+publication is refused. Revera never force-pushes or overwrites an existing fix
+branch. GitHub branch protection and API errors
 can still prevent delivery; after an interrupted or failed publication,
 check GitHub before retrying.
 
@@ -542,8 +551,8 @@ tighter of admitted and current limits; raising them does not expand an
 existing request. The newest 200 fix records are
 retained, with queued/running generation, publication and follow-up work
 protected. Older ready previews and pending confirmations can be pruned;
-there is no age-based retention setting. Records, patches and redacted logs
-live under `<data_dir>/fixes/<id>/`; temporary workspaces are removed after
+there is no age-based retention setting. Records, including their redacted
+audit log, and patches live under `<data_dir>/fixes/<id>/`; temporary workspaces are removed after
 generation and on restart. Rate-limit records live in `fix-admissions.json`.
 Back up and protect these files with the rest of the data directory.
 
@@ -822,7 +831,7 @@ selects keyed REST. Store keys in the dashboard or server environment, never YAM
 /data/fix-attempts.json       hourly fix command attempt records
 /data/fix-checks.json         recent fix Checks action dedupe records
 /data/fix-denials.json        fix authorization denial records
-/data/fixes/<id>/             fix/controller records, patch.diff, patch.json and log.txt
+/data/fixes/<id>/             fix.json (with audit log), controller.json, patch.diff, patch.json
 /data/jobs/<id>/meta.json     status, timestamps, findings and token counts
 /data/jobs/<id>/report.json   redacted CLI report, when available
 /data/jobs/<id>/log.txt       redacted child output

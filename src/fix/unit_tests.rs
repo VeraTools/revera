@@ -1057,6 +1057,29 @@ async fn configured_fixer_fallback_reuses_provider_chain_and_ledger() {
     assert_eq!(result.ledger.by_route[0].role, "fixer");
 }
 
+#[test]
+fn materialized_child_preserves_only_selected_header_secrets() {
+    let t = temp();
+    let secret = "opaque-interpolated-value-78327";
+    let cfg = Config::parse_with_env(r#"
+models:
+  investigator: {protocol: openai-chat, model: a, api_key_env: REVERA_TEST_KEY, base_url: 'https://example.org', extra_headers: {X-Route: '${ROUTE_VALUE}', Accept: 'application/json'}}
+  validator: {protocol: openai-chat, model: b, api_key_env: REVERA_TEST_KEY, base_url: 'https://example.org', extra_headers: {X-Other: '${OTHER_VALUE}'}}
+"#, "test", &|name| Some(if name == "ROUTE_VALUE" {secret} else {"unrelated-credential-78327"}.to_owned())).unwrap();
+    let route = &cfg.models.investigator;
+    let selected = cfg.selected_header_secrets(route);
+    assert_eq!(selected, [secret]);
+    let file = t.path().join("config.json");
+    std::fs::write(
+        &file,
+        json!({"models":{"investigator":route_json(route)},"_secret_headers":selected}).to_string(),
+    )
+    .unwrap();
+    let child = Config::load_literal(&file).unwrap();
+    child.register_extra_header_secrets();
+    assert_eq!(crate::redact::text(secret), "[REDACTED]");
+}
+
 #[tokio::test]
 async fn child_redacts_selected_route_header_credentials() {
     let t = temp();

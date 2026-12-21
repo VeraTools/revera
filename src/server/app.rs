@@ -130,7 +130,41 @@ pub fn manifest(public_url: &str, name: &str, public: bool, publish_fixes: bool)
 type JwtCache = StdMutex<HashMap<(u64, [u8; 32]), (Arc<EncodingKey>, String, Instant)>>;
 type TokenCacheKey = (u64, u64, Option<u64>, u8);
 type TokenCache = StdMutex<HashMap<TokenCacheKey, (String, Instant)>>;
-type TokenInflight = StdMutex<HashMap<TokenCacheKey, Weak<tokio::sync::Mutex<()>>>>;
+type TokenInflight = StdMutex<HashMap<TokenCacheKey, Weak<TokenFlight>>>;
+
+/// One installation-token mint at a time per cache key. Callers that queued
+/// behind a failed attempt share its outcome instead of re-posting one by one;
+/// a caller arriving after the attempt finished mints again, so failures are
+/// never cached.
+#[derive(Default)]
+struct TokenFlight {
+    /// Bumped (under `failure`) when an attempt finishes.
+    attempts: std::sync::atomic::AtomicU64,
+    failure: tokio::sync::Mutex<Option<MintFailure>>,
+}
+
+/// A mint error waiters can rebuild: `ApiStatus` keeps its type for callers
+/// that downcast it; anything else keeps its rendered message.
+enum MintFailure {
+    Status(reqwest::StatusCode, bool),
+    Other(String),
+}
+
+impl MintFailure {
+    fn capture(error: &anyhow::Error) -> Self {
+        match error.downcast_ref::<ApiStatus>() {
+            Some(status) if error.chain().count() == 1 => Self::Status(status.0, status.1),
+            _ => Self::Other(format!("{error:#}")),
+        }
+    }
+
+    fn error(&self) -> anyhow::Error {
+        match self {
+            Self::Status(status, limited) => ApiStatus(*status, *limited).into(),
+            Self::Other(message) => anyhow::anyhow!("{message}"),
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct Api {
@@ -428,18 +462,42 @@ impl Api {
                 inflight.retain(|_, lock| lock.strong_count() > 0);
             }
             match inflight.get(&cache_key).and_then(Weak::upgrade) {
-                Some(lock) => lock,
+                Some(flight) => flight,
                 None => {
-                    let lock = Arc::new(tokio::sync::Mutex::new(()));
-                    inflight.insert(cache_key, Arc::downgrade(&lock));
-                    lock
+                    let flight = Arc::new(TokenFlight::default());
+                    inflight.insert(cache_key, Arc::downgrade(&flight));
+                    flight
                 }
             }
         };
-        let _guard = flight.lock().await;
+        let joined = flight.attempts.load(std::sync::atomic::Ordering::Acquire);
+        let mut failure = flight.failure.lock().await;
         if let Some(token) = self.cached_token(&cache_key) {
             return Ok(token);
         }
+        if flight.attempts.load(std::sync::atomic::Ordering::Acquire) != joined
+            && let Some(failure) = failure.as_ref()
+        {
+            return Err(failure.error());
+        }
+        let result = self
+            .mint_installation_token(app, installation, repo, permissions, cache_key)
+            .await;
+        *failure = result.as_ref().err().map(MintFailure::capture);
+        flight
+            .attempts
+            .fetch_add(1, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    async fn mint_installation_token(
+        &self,
+        app: &App,
+        installation: u64,
+        repo: Option<u64>,
+        permissions: Permissions,
+        cache_key: TokenCacheKey,
+    ) -> Result<String> {
         let permissions_body = match permissions {
             Permissions::Comments => {
                 // Replies and reactions on PR conversations need Pull requests

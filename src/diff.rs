@@ -98,8 +98,10 @@ impl DiffSet {
         self.diff_context_bounded(path, line, usize::MAX)
     }
 
-    /// Exact diff context bounded to `max_bytes`, keeping the requested `line`
-    /// centered in the rendered window so outer tool truncation cannot drop it.
+    /// Exact diff context bounded to `max_bytes` (including header, notices and
+    /// omission markers), keeping the requested `line` centered in the rendered
+    /// window so outer tool truncation cannot drop it. An overlong requested
+    /// line is shortened rather than dropped when the header and markers fit.
     pub fn diff_context_bounded(
         &self,
         path: &str,
@@ -131,10 +133,11 @@ impl DiffSet {
                     Self::head_range(h)
                 );
                 let inner_cap = cap.map(|b| b.saturating_sub(prefix.len()));
-                return Ok(format!(
+                let rendered = format!(
                     "{prefix}{}",
                     Self::render_hunk_around(f, h, Some(line), inner_cap)
-                ));
+                );
+                return Ok(truncate_string(rendered, max_bytes));
             }
         }
         let ranges = f
@@ -149,8 +152,11 @@ impl DiffSet {
             ranges.join(", ")
         };
         let more = if f.hunks.len() > 20 { ", …" } else { "" };
-        Err(format!(
-            "no hunk within 40 lines of {path}:{line}; head-side hunk ranges: {ranges}{more}"
+        Err(truncate_string(
+            format!(
+                "no hunk within 40 lines of {path}:{line}; head-side hunk ranges: {ranges}{more}"
+            ),
+            max_bytes,
         ))
     }
 
@@ -179,6 +185,49 @@ impl DiffSet {
         format!("{} {:>12} {}\n", pfx, nums, l.text)
     }
 
+    /// Byte length of `format_hunk_line(l)` without allocating it.
+    fn hunk_line_len(l: &DiffLine) -> usize {
+        fn digits(n: u32) -> usize {
+            n.checked_ilog10().map_or(1, |d| d as usize + 1)
+        }
+        let nums = match l.kind {
+            DiffLineKind::Add => 6 + digits(l.new_no.unwrap_or(0)),
+            DiffLineKind::Del => digits(l.old_no.unwrap_or(0)) + 6,
+            DiffLineKind::Ctx => digits(l.old_no.unwrap_or(0)) + 1 + digits(l.new_no.unwrap_or(0)),
+        };
+        // "{pfx} {nums:>12} {text}\n"
+        3 + nums.max(12) + l.text.len() + 1
+    }
+
+    /// `format_hunk_line(l)` shortened to at most `max_len` bytes by cutting
+    /// the text and marking the cut, or `None` when even the line prefix
+    /// cannot fit.
+    fn format_hunk_line_within(l: &DiffLine, max_len: usize) -> Option<String> {
+        const CUT: &str = "…";
+        let full = Self::hunk_line_len(l);
+        if full <= max_len {
+            return Some(Self::format_hunk_line(l));
+        }
+        let overhead = full - l.text.len() + CUT.len();
+        let room = max_len.checked_sub(overhead)?;
+        let text = truncate_str(&l.text, room);
+        let mut line = Self::format_hunk_line(&DiffLine {
+            kind: l.kind,
+            old_no: l.old_no,
+            new_no: l.new_no,
+            text: String::new(),
+        });
+        line.pop();
+        line.push_str(text);
+        line.push_str(CUT);
+        line.push('\n');
+        Some(line)
+    }
+
+    fn omitted_marker(count: usize, side: &str) -> String {
+        format!("...[{count} {side} hunk lines omitted]\n")
+    }
+
     fn render_hunk_around(
         f: &FileDiff,
         h: &Hunk,
@@ -187,20 +236,21 @@ impl DiffSet {
     ) -> String {
         const MAX_HUNK_LINES: usize = 200;
         const WINDOW_HALF: usize = 80;
-        const MARKER_RESERVE: usize = 100;
         let header = format!(
             "@@ -{},{} +{},{} @@ {}\n",
             h.old_start, h.old_len, h.new_start, h.new_len, f.new_path
         );
-        let formatted: Vec<String> = h.lines.iter().map(Self::format_hunk_line).collect();
-        let total_bytes: usize = header.len() + formatted.iter().map(String::len).sum::<usize>();
+        let total_bytes = h.lines.iter().fold(header.len(), |acc, l| {
+            acc.saturating_add(Self::hunk_line_len(l))
+        });
         let needs_window =
             h.lines.len() > MAX_HUNK_LINES || max_bytes.is_some_and(|cap| total_bytes > cap);
+        let mut center = None;
         let (start, end) = if needs_window
             && let Some(line) = target
             && !h.lines.is_empty()
         {
-            let center = h
+            let c = h
                 .lines
                 .iter()
                 .position(|l| l.new_no == Some(line))
@@ -211,16 +261,21 @@ impl DiffSet {
                         .min_by_key(|(_, l)| l.new_no.map_or(u32::MAX, |n| n.abs_diff(line)))
                         .map_or(0, |(i, _)| i)
                 });
-            let min_start = center.saturating_sub(WINDOW_HALF);
-            let max_end = (center + WINDOW_HALF + 1).min(h.lines.len());
+            center = Some(c);
+            let min_start = c.saturating_sub(WINDOW_HALF);
+            let max_end = (c + WINDOW_HALF + 1).min(h.lines.len());
             if let Some(cap) = max_bytes {
-                let mut start = center;
-                let mut end = center + 1;
-                let mut used = header.len() + MARKER_RESERVE + formatted[center].len();
+                // Reserve the widest possible omission markers so the final
+                // window plus markers stays within `cap`.
+                let reserve = Self::omitted_marker(h.lines.len(), "earlier").len()
+                    + Self::omitted_marker(h.lines.len(), "later").len();
+                let mut start = c;
+                let mut end = c + 1;
+                let mut used = header.len() + reserve + Self::hunk_line_len(&h.lines[c]);
                 loop {
                     let mut grew = false;
                     if start > min_start {
-                        let cost = formatted[start - 1].len();
+                        let cost = Self::hunk_line_len(&h.lines[start - 1]);
                         if used.saturating_add(cost) <= cap {
                             start -= 1;
                             used += cost;
@@ -228,7 +283,7 @@ impl DiffSet {
                         }
                     }
                     if end < max_end {
-                        let cost = formatted[end].len();
+                        let cost = Self::hunk_line_len(&h.lines[end]);
                         if used.saturating_add(cost) <= cap {
                             end += 1;
                             used += cost;
@@ -246,19 +301,41 @@ impl DiffSet {
         } else {
             (0, h.lines.len())
         };
-        let before = start;
-        let after = h.lines.len() - end;
+        let before = (start > 0).then(|| Self::omitted_marker(start, "earlier"));
+        let after =
+            (end < h.lines.len()).then(|| Self::omitted_marker(h.lines.len() - end, "later"));
         let mut s = header;
-        if before > 0 {
-            s.push_str(&format!("...[{before} earlier hunk lines omitted]\n"));
+        if let Some(m) = &before {
+            s.push_str(m);
         }
-        for line_str in &formatted[start..end] {
-            s.push_str(line_str);
+        let fixed = s.len() + after.as_ref().map_or(0, String::len);
+        match (max_bytes, center) {
+            // The requested line alone overflows: shorten its text rather than
+            // dropping it, keeping the header and omission markers intact.
+            (Some(cap), Some(c))
+                if end - start == 1
+                    && fixed.saturating_add(Self::hunk_line_len(&h.lines[c])) > cap =>
+            {
+                if let Some(line) = cap
+                    .checked_sub(fixed)
+                    .and_then(|room| Self::format_hunk_line_within(&h.lines[c], room))
+                {
+                    s.push_str(&line);
+                }
+            }
+            _ => {
+                for l in &h.lines[start..end] {
+                    s.push_str(&Self::format_hunk_line(l));
+                }
+            }
         }
-        if after > 0 {
-            s.push_str(&format!("...[{after} later hunk lines omitted]\n"));
+        if let Some(m) = &after {
+            s.push_str(m);
         }
-        s
+        match max_bytes {
+            Some(cap) => truncate_string(s, cap),
+            None => s,
+        }
     }
 
     pub fn render(&self) -> String {
@@ -351,13 +428,12 @@ impl DiffSet {
         for (f, keep) in self.files.iter().zip(selected) {
             if keep {
                 s.push_str(&Self::render_file(f));
-            } else if omitted_total <= Self::SMALL_OMIT_LIMIT {
-                s.push_str(&Self::omitted_note(f));
             } else {
                 let note = Self::omitted_note(f);
                 if extra_omitted == 0
                     && note.len() <= notice_budget
-                    && notice_budget - note.len() >= Self::TRAILER_RESERVE
+                    && (omitted_total <= Self::SMALL_OMIT_LIMIT
+                        || notice_budget - note.len() >= Self::TRAILER_RESERVE)
                 {
                     s.push_str(&note);
                     notice_budget -= note.len();
@@ -370,7 +446,7 @@ impl DiffSet {
             let trailer = format!(
                 "...[{extra_omitted} more file(s) omitted: exceeds max_diff_bytes; use diff_context or read_file]\n"
             );
-            if trailer.len() <= notice_budget || max_bytes < Self::TRAILER_RESERVE {
+            if trailer.len() <= notice_budget {
                 s.push_str(&trailer);
             }
         }
@@ -880,6 +956,24 @@ pub fn parse_unified(text: &str) -> DiffSet {
         set.files.push(f);
     }
     set
+}
+
+/// Longest prefix of `s` that is at most `max` bytes and ends on a char boundary.
+fn truncate_str(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut i = max;
+    while !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    &s[..i]
+}
+
+fn truncate_string(mut s: String, max: usize) -> String {
+    let keep = truncate_str(&s, max).len();
+    s.truncate(keep);
+    s
 }
 
 #[cfg(test)]

@@ -239,26 +239,22 @@
     apiRerankerInitialized = true;
     if (!config.has(['vera', 'reranker'])) config.setRerankerEnabled(true, true);
   }
+  // Drop only the untouched automatic draft so it can be offered again. A missing
+  // block is an explicit opt-out and must keep the initialized flag set.
+  function dropBlankApiReranker() {
+    if (!apiRerankerInitialized || !config!.has(['vera', 'reranker'])) return;
+    if (String(config!.get(['vera', 'reranker', 'model'], '')).trim()) return;
+    config!.setRerankerEnabled(false);
+    apiRerankerInitialized = false;
+  }
   function setRetrievalEnabled(enabled: boolean) {
     config!.setRetrievalEnabled(enabled);
-    if (!enabled && apiRerankerInitialized) {
-      const rerankerModel = config!.get(['vera', 'reranker', 'model'], '');
-      if (!String(rerankerModel).trim()) {
-        config!.setRerankerEnabled(false);
-        apiRerankerInitialized = false;
-      }
-    }
+    if (!enabled) dropBlankApiReranker();
     initializeApiReranker();
   }
   function setEmbeddingBackend(value: string) {
     config!.setBackend(value);
-    if (value !== 'api' && apiRerankerInitialized) {
-      const rerankerModel = config!.get(['vera', 'reranker', 'model'], '');
-      if (!String(rerankerModel).trim()) {
-        config!.setRerankerEnabled(false);
-        apiRerankerInitialized = false;
-      }
-    }
+    if (value !== 'api') dropBlankApiReranker();
     initializeApiReranker();
   }
   async function refreshSecrets() {

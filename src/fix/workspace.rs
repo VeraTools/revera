@@ -9,91 +9,24 @@ use std::process::Stdio;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 
-/// Pure-safe-Rust RFC 3174 SHA-1 for in-process Git blob hashing (zero subprocesses).
-fn sha1_git_blob(bytes: &[u8]) -> String {
-    let header = format!("blob {}\0", bytes.len());
-    let total_bits = ((header.len() + bytes.len()) as u64).wrapping_mul(8);
-    let mut h = [
-        0x67452301u32,
-        0xEFCDAB89u32,
-        0x98BADCFEu32,
-        0x10325476u32,
-        0xC3D2E1F0u32,
-    ];
-    let mut block = [0u8; 64];
-    let mut block_len = 0usize;
-    let mut compress = |b: &[u8; 64]| {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([b[4 * i], b[4 * i + 1], b[4 * i + 2], b[4 * i + 3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let [mut a, mut b0, mut c, mut d, mut e] = h;
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b0 & c) | ((!b0) & d), 0x5A827999u32),
-                20..=39 => (b0 ^ c ^ d, 0x6ED9EBA1u32),
-                40..=59 => ((b0 & c) | (b0 & d) | (c & d), 0x8F1BBCDCu32),
-                _ => (b0 ^ c ^ d, 0xCA62C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b0.rotate_left(30);
-            b0 = a;
-            a = temp;
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b0);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-    };
-    for chunk in [header.as_bytes(), bytes] {
-        let mut offset = 0;
-        while offset < chunk.len() {
-            let take = (64 - block_len).min(chunk.len() - offset);
-            block[block_len..block_len + take].copy_from_slice(&chunk[offset..offset + take]);
-            block_len += take;
-            offset += take;
-            if block_len == 64 {
-                compress(&block);
-                block_len = 0;
-            }
-        }
-    }
-    block[block_len] = 0x80;
-    block_len += 1;
-    if block_len > 56 {
-        block[block_len..64].fill(0);
-        compress(&block);
-        block_len = 0;
-    }
-    block[block_len..56].fill(0);
-    block[56..64].copy_from_slice(&total_bits.to_be_bytes());
-    compress(&block);
-    let mut out = [0u8; 20];
-    for (i, word) in h.iter().enumerate() {
-        out[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
-    }
-    hex::encode(out)
-}
-
+// Git's object format determines the digest. Hash the same blob framing as
+// `git hash-object --stdin` without spawning a process for each file.
 fn git_blob_oid(bytes: &[u8], sha256: bool) -> String {
+    let header = format!("blob {}\0", bytes.len());
     if sha256 {
-        let mut hasher = sha2::Sha256::new();
-        hasher.update(format!("blob {}\0", bytes.len()).as_bytes());
-        hasher.update(bytes);
-        hex::encode(hasher.finalize())
+        hex::encode(
+            sha2::Sha256::new()
+                .chain_update(header)
+                .chain_update(bytes)
+                .finalize(),
+        )
     } else {
-        sha1_git_blob(bytes)
+        hex::encode(
+            sha1::Sha1::new()
+                .chain_update(header)
+                .chain_update(bytes)
+                .finalize(),
+        )
     }
 }
 

@@ -18,4 +18,3 @@ mod provider_wiremock;
 mod scripted_tests;
 mod security_tests;
 mod state_tests;
-mod vera_integration;

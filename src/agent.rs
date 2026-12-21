@@ -72,7 +72,7 @@ async fn run_tool_calls_bounded(
     limit: Duration,
 ) -> (Vec<(String, String, String)>, bool) {
     let deadline = tokio::time::Instant::now() + limit;
-    let results = futures::future::join_all(calls.iter().map(|c| {
+    let results = futures_util::future::join_all(calls.iter().map(|c| {
         let name = c.name.clone();
         let args = c.arguments.clone();
         let id = c.id.clone();

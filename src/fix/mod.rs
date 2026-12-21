@@ -600,7 +600,12 @@ pub async fn run_in_sandbox_with_env(
     cfg.register_extra_header_secrets();
     let mut input = serde_json::to_value(request).map_err(|e| Error::Invalid(e.to_string()))?;
     crate::redact::json(&mut input);
-    let isolated = json!({"models":{"investigator":route_json(route)},"vera":{"enabled":false},"budget":{"retries":cfg.budget.retries.min(3)}});
+    let isolated = json!({
+        "models": {"investigator": route_json(route)},
+        "_secret_headers": cfg.selected_header_secrets(route),
+        "vera": {"enabled":false},
+        "budget": {"retries":cfg.budget.retries.min(3)}
+    });
     let config_guard = SecretConfig(io_dir_canon.join("config.json"));
     crate::fsutil::write_secret_atomic(
         &io_dir_canon,

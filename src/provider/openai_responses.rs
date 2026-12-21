@@ -13,6 +13,9 @@ pub struct OpenAiResponsesAdapter {
     api_key: String,
     base: String,
     cache_key: Option<String>,
+    // A later turn replays the same transcript. Suppress only the rejected
+    // item on this client, without changing other clients' capabilities.
+    dangling_id: std::sync::Mutex<Option<String>>,
 }
 
 pub type OpenAiResponsesClient = HttpClient<OpenAiResponsesAdapter>;
@@ -32,6 +35,7 @@ impl OpenAiResponsesAdapter {
             api_key,
             base,
             cache_key: None,
+            dangling_id: Default::default(),
         }
     }
 
@@ -173,12 +177,16 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         tools: &[ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<HttpRequestSpec, ProviderError> {
-        let (instructions, input, sent_provider_state) = to_input(
+        let (instructions, mut input, sent_provider_state) = to_input(
             messages,
             attempt.drop_provider_state || attempt.drop_reasoning_items,
             attempt.drop_reasoning,
         );
         attempt.sent_provider_state = sent_provider_state;
+        if sent_provider_state && let Some(id) = self.dangling_id.lock().unwrap().as_deref() {
+            input.retain(|item| item["type"] != "reasoning" || item["id"] != id);
+            attempt.sent_provider_state = input.iter().any(|item| item["type"] == "reasoning");
+        }
         let mut body = json!({
             "model": self.route.model,
             "input": input,
@@ -265,6 +273,13 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
                 && lower.contains("without its required following item")
             {
                 attempt.drop_reasoning_items = true;
+                if let Some((_, rest)) = body.split_once("Item '")
+                    && let Some((id, _)) = rest.split_once('\'')
+                    && id.starts_with("rs_")
+                    && id.len() <= 256
+                {
+                    *self.dangling_id.lock().unwrap() = Some(id.to_owned());
+                }
                 return Parse::RetrySameSlot(
                     "400: retrying without dangling prior reasoning items".into(),
                 );

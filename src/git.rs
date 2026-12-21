@@ -485,7 +485,34 @@ pub async fn grep_at<F>(
     path_glob: Option<&str>,
     exclude: &[String],
     limit: usize,
+    allow_path: F,
+) -> Result<(Vec<String>, bool)>
+where
+    F: FnMut(&str) -> bool,
+{
+    grep_at_within(
+        repo,
+        rev,
+        pattern,
+        path_glob,
+        exclude,
+        limit,
+        allow_path,
+        GIT_TIMEOUT,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn grep_at_within<F>(
+    repo: &Path,
+    rev: Option<&str>,
+    pattern: &str,
+    path_glob: Option<&str>,
+    exclude: &[String],
+    limit: usize,
     mut allow_path: F,
+    timeout: Duration,
 ) -> Result<(Vec<String>, bool)>
 where
     F: FnMut(&str) -> bool,
@@ -518,15 +545,6 @@ where
     let stdout = child.stdout.take().context("git grep stdout")?;
     let mut stderr = child.stderr.take().context("git grep stderr")?;
     let mut reader = tokio::io::BufReader::new(stdout);
-    const MAX_GREP_FIELD_BYTES: usize = 8 * 1024;
-    const MAX_GREP_TEXT_BYTES: usize = 4 * 1024;
-    const MAX_GREP_TOTAL_BYTES: usize = 256 * 1024;
-    let mut kept = Vec::new();
-    let mut kept_bytes = 0usize;
-    let mut more = false;
-    let mut path_buf = Vec::new();
-    let mut lineno_buf = Vec::new();
-    let mut text_buf = Vec::new();
     let rev_prefix = rev.map(|r| format!("{r}:"));
     let read_err = tokio::spawn(async move {
         let mut err = Vec::new();
@@ -544,49 +562,58 @@ where
         }
         err
     });
-    // With `-z -n`, git grep emits `<rev>:<path>\0<lineno>\0<text>\n` (or `<path>\0<lineno>\0<text>\n`).
-    // Parse NUL-delimited path and line number first so newline-bearing filenames stay intact,
-    // and bound every buffered field and total retained bytes.
-    loop {
-        let (path_eof, _) =
-            read_until_bounded(&mut reader, b'\0', &mut path_buf, MAX_GREP_FIELD_BYTES).await?;
-        if path_eof && path_buf.is_empty() {
-            break;
+    let work = async {
+        const MAX_GREP_TOTAL_BYTES: usize = 256 * 1024;
+        let mut kept = Vec::new();
+        let mut kept_bytes = 0usize;
+        let mut more = false;
+        let mut bufs = GrepBufs::default();
+        while let Some(record) = read_grep_record(&mut reader, &mut bufs).await? {
+            let path = match &rev_prefix {
+                Some(pfx) => record
+                    .path
+                    .strip_prefix(pfx.as_str())
+                    .unwrap_or(&record.path),
+                None => &record.path,
+            };
+            if !allow_path(path) {
+                continue;
+            }
+            let entry = if record.text_truncated {
+                format!("{path}:{}:{}…", record.lineno, record.text)
+            } else {
+                format!("{path}:{}:{}", record.lineno, record.text)
+            };
+            if kept.len() >= limit
+                || (!kept.is_empty()
+                    && kept_bytes.saturating_add(entry.len()) > MAX_GREP_TOTAL_BYTES)
+            {
+                more = true;
+                let _ = child.kill().await;
+                break;
+            }
+            kept_bytes = kept_bytes.saturating_add(entry.len() + 1);
+            kept.push(entry);
         }
-        let (line_eof, _) =
-            read_until_bounded(&mut reader, b'\0', &mut lineno_buf, MAX_GREP_FIELD_BYTES).await?;
-        if line_eof && lineno_buf.is_empty() {
-            break;
-        }
-        let (_, text_truncated) =
-            read_until_bounded(&mut reader, b'\n', &mut text_buf, MAX_GREP_TEXT_BYTES).await?;
-        let raw_path = String::from_utf8_lossy(&path_buf);
-        let lineno = String::from_utf8_lossy(&lineno_buf);
-        let text = String::from_utf8_lossy(&text_buf);
-        let text = text.trim_end_matches('\r');
-        let path = match &rev_prefix {
-            Some(pfx) => raw_path.strip_prefix(pfx.as_str()).unwrap_or(&raw_path),
-            None => &raw_path,
-        };
-        if !allow_path(path) {
-            continue;
-        }
-        let entry = if text_truncated {
-            format!("{path}:{lineno}:{text}…")
-        } else {
-            format!("{path}:{lineno}:{text}")
-        };
-        if kept.len() >= limit
-            || (!kept.is_empty() && kept_bytes.saturating_add(entry.len()) > MAX_GREP_TOTAL_BYTES)
-        {
-            more = true;
+        let status = child.wait().await?;
+        Ok::<_, anyhow::Error>((kept, more, status))
+    };
+    let outcome = tokio::time::timeout(timeout, work).await;
+    let (kept, more, status) = match outcome {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => {
             let _ = child.kill().await;
-            break;
+            let _ = child.wait().await;
+            read_err.abort();
+            return Err(e.context("git grep: reading output"));
         }
-        kept_bytes = kept_bytes.saturating_add(entry.len() + 1);
-        kept.push(entry);
-    }
-    let status = child.wait().await?;
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            read_err.abort();
+            bail!("git grep timed out after {}s", timeout.as_secs());
+        }
+    };
     let err = read_err.await.unwrap_or_default();
     if more {
         return Ok((kept, true));
@@ -595,6 +622,63 @@ where
         Some(0) | Some(1) => Ok((kept, false)),
         _ => bail!("git grep failed: {}", String::from_utf8_lossy(&err).trim()),
     }
+}
+
+#[derive(Default)]
+struct GrepBufs {
+    path: Vec<u8>,
+    lineno: Vec<u8>,
+    text: Vec<u8>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GrepRecord {
+    path: String,
+    lineno: u64,
+    text: String,
+    text_truncated: bool,
+}
+
+/// One `git grep -z -n` record: `<path>\0<lineno>\0<text>\n` (the path may
+/// carry a `<rev>:` prefix). Only the matched text may be truncated; an
+/// oversized or incomplete path or line number is an error so path policy
+/// never sees a fabricated identifier. Returns `None` at a clean EOF.
+async fn read_grep_record<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    bufs: &mut GrepBufs,
+) -> Result<Option<GrepRecord>> {
+    const MAX_GREP_FIELD_BYTES: usize = 8 * 1024;
+    const MAX_GREP_TEXT_BYTES: usize = 4 * 1024;
+    let (path_eof, path_truncated) =
+        read_until_bounded(reader, b'\0', &mut bufs.path, MAX_GREP_FIELD_BYTES).await?;
+    if path_eof && bufs.path.is_empty() {
+        return Ok(None);
+    }
+    if path_eof {
+        bail!("git grep output ended inside a path");
+    }
+    if path_truncated {
+        bail!("git grep path exceeds {MAX_GREP_FIELD_BYTES} bytes");
+    }
+    let (line_eof, line_truncated) =
+        read_until_bounded(reader, b'\0', &mut bufs.lineno, MAX_GREP_FIELD_BYTES).await?;
+    if line_eof || line_truncated {
+        bail!("git grep output has an incomplete line number");
+    }
+    let lineno = std::str::from_utf8(&bufs.lineno)
+        .ok()
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u64>().ok())
+        .context("git grep output has a malformed line number")?;
+    let (_, text_truncated) =
+        read_until_bounded(reader, b'\n', &mut bufs.text, MAX_GREP_TEXT_BYTES).await?;
+    let text = String::from_utf8_lossy(&bufs.text);
+    Ok(Some(GrepRecord {
+        path: String::from_utf8_lossy(&bufs.path).into_owned(),
+        lineno,
+        text: text.trim_end_matches('\r').to_string(),
+        text_truncated,
+    }))
 }
 
 /// Read bytes up to (and excluding) `delim`, storing at most `cap` bytes in `out`
@@ -763,5 +847,69 @@ mod tests {
         .unwrap();
         assert!(!more);
         assert_eq!(hits, vec![format!("{nl_name}:1:needle_value")]);
+    }
+
+    #[tokio::test]
+    async fn grep_records_reject_incomplete_identifiers() {
+        async fn parse(bytes: &[u8]) -> Result<Vec<GrepRecord>> {
+            let mut reader = bytes;
+            let mut bufs = GrepBufs::default();
+            let mut out = Vec::new();
+            while let Some(r) = read_grep_record(&mut reader, &mut bufs).await? {
+                out.push(r);
+            }
+            Ok(out)
+        }
+        let long_text = "t".repeat(5000);
+        let ok = parse(format!("a\nb.rs\x007\x00{long_text}\r\n").as_bytes())
+            .await
+            .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!((ok[0].path.as_str(), ok[0].lineno), ("a\nb.rs", 7));
+        assert!(ok[0].text_truncated);
+        assert_eq!(ok[0].text.len(), 4096);
+
+        // A path beyond the field cap must not be shortened into a different
+        // (possibly policy-allowed) path.
+        let long_path = format!("{}/.env", "d".repeat(9000));
+        let err = parse(format!("{long_path}\x001\x00secret\n").as_bytes())
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("path exceeds"), "{err}");
+        let long_lineno = "1".repeat(9000);
+        assert!(
+            parse(format!("a.rs\x00{long_lineno}\x00x\n").as_bytes())
+                .await
+                .is_err()
+        );
+        for bad in [
+            &b"a.rs"[..],
+            b"a.rs\x0012",
+            b"a.rs\x00\x00x\n",
+            b"a.rs\x001a\x00x\n",
+        ] {
+            assert!(parse(bad).await.is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn grep_at_enforces_timeout() {
+        let repo = tempfile::tempdir().unwrap();
+        run_git(repo.path(), &["init", "-q"]);
+        std::fs::write(repo.path().join("a.rs"), "needle\n").unwrap();
+        run_git(repo.path(), &["add", "--", "a.rs"]);
+        let err = grep_at_within(
+            repo.path(),
+            None,
+            "needle",
+            None,
+            &[],
+            10,
+            |_| true,
+            Duration::ZERO,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 }

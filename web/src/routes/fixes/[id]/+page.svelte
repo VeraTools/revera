@@ -264,14 +264,34 @@
         />{:else if !running && !detail.actions.confirm}<p class="helper section">
           No patch was produced.
         </p>{/if}
-      {#if fix.delivery}<section class="section">
+      {#if fix.delivery}
+        <!-- The server saves a planned branch and commit, without a URL, before GitHub confirms the write. -->
+        {const published = $derived(!!fix.delivery.url)}
+        <section class="section">
           <div class="section-heading">
-            <h2>Published change</h2>
-            <a class="button small" href={fix.delivery.url} target="_blank" rel="noreferrer"
-              >Open {fix.delivery.mode === 'draft_pr' ? 'draft pull request' : 'published commit'} ↗</a
-            >
+            <h2>
+              {published
+                ? 'Published change'
+                : fix.state === 'publishing'
+                  ? 'Publication in progress'
+                  : 'Publication incomplete'}
+            </h2>
+            {#if published}<a
+                class="button small"
+                href={fix.delivery.url}
+                target="_blank"
+                rel="noreferrer"
+                >Open {fix.delivery.mode === 'draft_pr' ? 'draft pull request' : 'published commit'} ↗</a
+              >{/if}
           </div>
-          <p class="helper mono">{fix.delivery.branch} · {fix.delivery.commit.slice(0, 12)}</p>
+          {#if fix.delivery.branch || fix.delivery.commit}<p class="helper mono">
+              {[fix.delivery.branch, fix.delivery.commit.slice(0, 12)].filter(Boolean).join(' · ')}
+            </p>{/if}
+          {#if !published && !fix.delivery.error}<p class="helper">
+              {fix.state === 'publishing'
+                ? 'Planned destination. GitHub has not confirmed the write yet.'
+                : 'GitHub did not confirm this write. Check the branch on GitHub before retrying.'}
+            </p>{/if}
           {#if fix.delivery.error}<Notice message={fix.delivery.error} />{/if}
         </section>{/if}
       {#if fix.verify_review}<section class="section">
@@ -388,7 +408,9 @@
             : publishReason}
         </p>{/if}
       <div class="actions section">
-        {#if detail.patch}<button
+        {#if detail.fix.patch?.redacted}
+          <p class="helper">This preview hides credentials. Download the instructions instead.</p>
+        {:else if detail.patch}<button
             class="button"
             disabled={!!busy}
             onclick={() => artifact('patch.diff')}>Download patch</button

@@ -137,7 +137,14 @@ fn read_bounded_regular(path: &Path, max_bytes: u64) -> std::io::Result<String> 
             format!("file exceeds {max_bytes} byte limit"),
         ));
     }
-    let file = std::fs::File::open(path)?;
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK);
+    }
+    let file = options.open(path)?;
     let fstat = file.metadata()?;
     if !fstat.file_type().is_file() {
         return Err(std::io::Error::new(

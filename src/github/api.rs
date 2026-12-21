@@ -263,6 +263,12 @@ impl GitHubApi {
             };
             let transient_403 = status == 403 && wait.is_some();
             let err = GitHubHttpError { status, body: text };
+            // GitHub requires at least a minute for a secondary limit without
+            // a retry hint. A shorter retry budget must return the error.
+            let wait = wait.or_else(|| {
+                (matches!(status, 403 | 429) && err.is_transient())
+                    .then_some(Duration::from_secs(60))
+            });
             return Err(err.into_anyhow_with_wait(wait, transient_403));
         }
         let text = read_body_bounded(resp).await?;

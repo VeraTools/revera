@@ -133,7 +133,14 @@ export async function checkReviewRegressions({ open, choose, edit }) {
       const { api } = await window.importDashboard('/src/lib/api.ts');
       const settings = await api.fixSettings();
       await api.saveFixSettings({ ...settings.fixes, allow_same_branch: true });
-      return (await api.fixAction('fix-ready', 'approve', { delivery: 'same_branch' })).fix;
+      const { fix } = await api.fix('fix-ready');
+      return (
+        await api.fixAction('fix-ready', 'approve', {
+          delivery: 'same_branch',
+          attempt: fix.attempt,
+          patch_sha256: fix.patch.sha256,
+        })
+      ).fix;
     });
     assert.equal(delivered.delivery.branch, 'feature/search');
     assert.equal(delivered.delivery.pr, delivered.pr);
@@ -237,6 +244,59 @@ export async function checkReviewRegressions({ open, choose, edit }) {
       result.installations.find((a) => a.account.login === 'offline-org').status,
       'not_installed',
     );
+    await context.close();
+  }
+  {
+    // A live refresh during Load more must not discard the requested page.
+    const { context, page } = await open('/reviews');
+    await page.locator('tbody tr').last().waitFor();
+    await page.waitForFunction(async () => {
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      return live.connected;
+    });
+    await page.evaluate(async () => {
+      const { api } = await window.importDashboard('/src/lib/api.ts');
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      const [template] = (await api.jobs()).jobs;
+      const history = Array.from({ length: 60 }, (_, i) => ({
+        ...template,
+        id: `history-${String(i).padStart(2, '0')}`,
+        title: `History ${i}`,
+      }));
+      window.appendGate = [];
+      window.jobLoads = 0;
+      api.jobs = async (filters = {}) => {
+        window.jobLoads++;
+        if (filters.before) await new Promise((resolve) => window.appendGate.push(resolve));
+        const start = filters.before ? history.findIndex((j) => j.id === filters.before) + 1 : 0;
+        const limit = Number(filters.limit || 25);
+        return {
+          jobs: history.slice(start, start + limit),
+          next: history.length > start + limit ? history[start + limit - 1].id : undefined,
+        };
+      };
+      live.job = { ...template, updated: 'first' };
+    });
+    await page.locator('.result-count').getByText('25 jobs', { exact: true }).waitFor();
+    await page.getByRole('button', { name: 'Load more', exact: true }).click();
+    await page.waitForFunction(() => window.appendGate.length === 1);
+    const loadsBefore = await page.evaluate(async () => {
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      live.job = { ...live.job, updated: 'second' };
+      return window.jobLoads;
+    });
+    // Let the 250 ms live-refresh timer fire while the page request is pending.
+    await page.waitForTimeout(400);
+    assert.equal(
+      await page.evaluate(() => window.jobLoads),
+      loadsBefore,
+      'The live refresh waits for the pending page',
+    );
+    await page.evaluate(() => window.appendGate[0]());
+    await page.locator('.result-count').getByText('50 jobs', { exact: true }).waitFor();
+    await page.waitForFunction((n) => window.jobLoads === n + 1, loadsBefore);
+    await settle(page);
+    assert.equal(await page.locator('.result-count').innerText(), '50 jobs');
     await context.close();
   }
   {

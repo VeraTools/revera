@@ -75,22 +75,6 @@ pub fn from_route_api_key(route: &ModelRoute) -> Result<String, ProviderError> {
     crate::redact::secret_env(&env_name).ok_or(ProviderError::MissingKey(env_name))
 }
 
-/// True for header names likely to carry authentication credentials.
-fn is_secret_header_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    [
-        "auth",
-        "key",
-        "secret",
-        "token",
-        "cookie",
-        "password",
-        "credential",
-    ]
-    .iter()
-    .any(|needle| lower.contains(needle))
-}
-
 /// Headers shared by all four HTTP adapters: the route's extra_headers plus
 /// its `session_header` carrying the per-run id. Values of credential-bearing
 /// `extra_headers` are registered for redaction without redacting public
@@ -100,7 +84,7 @@ pub fn route_headers(route: &ModelRoute) -> Vec<(String, String)> {
         .extra_headers
         .iter()
         .map(|(k, v)| {
-            if is_secret_header_name(k) {
+            if crate::config::is_sensitive_header_name(k) {
                 crate::redact::register(v);
             }
             (k.clone(), v.clone())
@@ -122,9 +106,14 @@ pub fn route_compat_key(protocol: &str, base: &str, route: &ModelRoute) -> Strin
     let mut h = Sha256::new();
     h.update(protocol.as_bytes());
     h.update([0]);
-    h.update(base.as_bytes());
+    h.update(normalize_base_url(base, None).as_bytes());
     h.update([0]);
-    h.update(route.model.as_bytes());
+    let model = if protocol == "gemini" {
+        route.model.strip_prefix("models/").unwrap_or(&route.model)
+    } else {
+        &route.model
+    };
+    h.update(model.as_bytes());
     let mut headers: Vec<(&String, &String)> = route.extra_headers.iter().collect();
     headers.sort_by(|a, b| a.0.cmp(b.0));
     for (k, v) in headers {

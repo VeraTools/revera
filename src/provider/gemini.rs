@@ -422,9 +422,15 @@ impl ProtocolAdapter for GeminiAdapter {
         let has_text = text_parts.iter().any(|t| !t.trim().is_empty());
         if calls.is_empty() && !has_text {
             let mut sanitized = parsed.clone();
-            if let Some(candidates) = sanitized["candidates"].as_array_mut() {
+            if let Some(candidates) = sanitized
+                .get_mut("candidates")
+                .and_then(Value::as_array_mut)
+            {
                 for cand in candidates {
-                    if let Some(parts) = cand["content"]["parts"].as_array_mut() {
+                    if let Some(parts) = cand
+                        .pointer_mut("/content/parts")
+                        .and_then(Value::as_array_mut)
+                    {
                         parts.retain(|p| p["thought"].as_bool() != Some(true));
                     }
                 }

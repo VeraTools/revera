@@ -1044,7 +1044,8 @@ pub fn is_sensitive_header_name(name: &str) -> bool {
     matches!(
         lower.as_str(),
         "authorization" | "proxy-authorization" | "cookie" | "set-cookie"
-    ) || lower.contains("key")
+    ) || lower.contains("cookie")
+        || lower.contains("key")
         || lower.contains("token")
         || lower.contains("secret")
         || lower.contains("auth")
@@ -1203,10 +1204,18 @@ impl Config {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("cannot read config {}", path.display()))?;
         let label = path.display().to_string();
-        let raw: serde_json::Value =
+        let mut raw: serde_json::Value =
             serde_saphyr::from_str(&text).with_context(|| format!("invalid config {label}"))?;
+        // Only the controller's materialized file has this metadata. Normal
+        // repository YAML cannot supply redaction rules through this field.
+        let secret_headers = raw
+            .as_object_mut()
+            .and_then(|o| o.remove("_secret_headers"));
         let mut cfg: Config =
             serde_json::from_value(raw).with_context(|| format!("invalid config {label}"))?;
+        if let Some(values) = secret_headers {
+            cfg.interpolated_extra_header_values = serde_json::from_value(values)?;
+        }
         cfg.expand_and_validate()?;
         Ok(cfg)
     }
@@ -1378,6 +1387,14 @@ impl Config {
             names.insert(self.web_search.api_key_env.clone());
         }
         names.into_iter().collect()
+    }
+
+    pub(crate) fn selected_header_secrets<'a>(&self, route: &'a ModelRoute) -> Vec<&'a String> {
+        route
+            .routes()
+            .flat_map(|r| r.extra_headers.values())
+            .filter(|v| self.interpolated_extra_header_values.contains(v))
+            .collect()
     }
 
     /// Register credential-bearing custom header values with the redactor

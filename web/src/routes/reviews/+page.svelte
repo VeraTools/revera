@@ -53,8 +53,20 @@
     search = '';
     q = '';
   }
+  // A live refresh that fires during Load more waits for the page, then keeps it.
+  let appending = false;
+  let refreshPending = false;
+  function refresh() {
+    if (appending) {
+      refreshPending = true;
+      return;
+    }
+    void load(false, jobs.length > 25 ? jobs.length : undefined);
+  }
   async function load(more = false, limitOverride?: number) {
     const current = ++generation;
+    appending = more;
+    if (!more) refreshPending = false;
     loading = true;
     try {
       const target = !more && limitOverride ? limitOverride : 25;
@@ -95,7 +107,14 @@
     } catch (cause) {
       if (current === generation) error = errorMessage(cause);
     } finally {
-      if (current === generation) loading = false;
+      if (current === generation) {
+        loading = false;
+        appending = false;
+        if (refreshPending) {
+          refreshPending = false;
+          refresh();
+        }
+      }
     }
   }
   onMount(() => {
@@ -149,12 +168,7 @@
     if (event === seenJob && resync === seenResync) return;
     seenJob = event;
     seenResync = resync;
-    const timer = setTimeout(() => {
-      untrack(() => {
-        const keep = jobs.length > 25 ? jobs.length : undefined;
-        void load(false, keep);
-      });
-    }, 250);
+    const timer = setTimeout(() => untrack(refresh), 250);
     return () => clearTimeout(timer);
   });
 </script>

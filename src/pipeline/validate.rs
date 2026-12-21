@@ -7,7 +7,7 @@ use crate::prompts;
 use crate::provider::{LedgerHandle, ToolSpec};
 use crate::timing::Recorder;
 use crate::tools::{ToolBox, terminal_submit_verdict_spec};
-use futures::stream::StreamExt;
+use futures_util::stream::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -257,7 +257,7 @@ pub async fn validate_candidates(
                 }
             });
     let mut stream =
-        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+        futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut clean = true;
     let mut reason: Option<String> = None;
     let mut pending_suggestions: Vec<(usize, crate::findings::Suggestion)> = Vec::new();

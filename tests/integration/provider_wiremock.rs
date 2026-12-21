@@ -4345,7 +4345,7 @@ async fn dangling_reasoning_item_recovery_stays_local_to_failing_transcript() {
         .expect(1)
         .mount(&server)
         .await;
-    // Retry without dangling reasoning items succeeds; subsequent fresh client also succeeds.
+    // The retry, extended transcript and a fresh client all succeed.
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "output": [
@@ -4354,7 +4354,7 @@ async fn dangling_reasoning_item_recovery_stays_local_to_failing_transcript() {
             ],
             "usage": {"input_tokens": 5, "output_tokens": 5}
         })))
-        .expect(2)
+        .expect(3)
         .mount(&server)
         .await;
 
@@ -4378,12 +4378,26 @@ async fn dangling_reasoning_item_recovery_stays_local_to_failing_transcript() {
         provider_state: Some(json!([{"type":"reasoning","id":"rs_bad","encrypted_content":"OLD"}])),
     };
     c1.complete(
-        &[ChatMessage::user("hi"), bad_turn, ChatMessage::user("next")],
+        &[
+            ChatMessage::user("hi"),
+            bad_turn.clone(),
+            ChatMessage::user("next"),
+        ],
         &[],
     )
     .await
     .unwrap();
 
+    c1.complete(
+        &[
+            ChatMessage::user("hi"),
+            bad_turn,
+            ChatMessage::user("continue"),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
     // A fresh client sharing the same ledger must still request encrypted reasoning and replay items.
     let c2 = HttpClient {
         adapter: OpenAiResponsesAdapter::from_route(rt).unwrap(),
@@ -4409,8 +4423,9 @@ async fn dangling_reasoning_item_recovery_stays_local_to_failing_transcript() {
     .unwrap();
 
     let reqs = server.received_requests().await.unwrap();
-    assert_eq!(reqs.len(), 3);
-    let fresh_body: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+    assert_eq!(reqs.len(), 4);
+    assert!(!String::from_utf8_lossy(&reqs[2].body).contains("rs_bad"));
+    let fresh_body: serde_json::Value = serde_json::from_slice(&reqs[3].body).unwrap();
     assert_eq!(
         fresh_body["include"],
         json!(["reasoning.encrypted_content"]),
@@ -4447,6 +4462,27 @@ async fn public_routing_extra_headers_do_not_redact_model_in_request_body() {
     assert_eq!(body["model"], "gpt-4o-mini-routing");
     assert_eq!(body["messages"][0]["content"], "use gpt-4o-mini-routing");
     server.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_non_object_responses_are_errors() {
+    for body in [json!([]), json!({"candidates":[false]})] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(body))
+            .mount(&server)
+            .await;
+        let c = HttpClient {
+            adapter: GeminiAdapter::from_route(route_for(
+                &server.uri(),
+                Protocol::Gemini,
+                "gemini-2.5-pro",
+            ))
+            .unwrap(),
+            transport: HttpTransport::new(LedgerHandle::new(), 5, 0, "test", 300).unwrap(),
+        };
+        assert!(c.complete(&[ChatMessage::user("hi")], &[]).await.is_err());
+    }
 }
 
 #[tokio::test]

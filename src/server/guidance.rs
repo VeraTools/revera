@@ -28,6 +28,9 @@ enum RepoConfig {
     Absent,
     Oversized,
     Yaml(String),
+    /// The blob read failed; only the preview needs the config, so file
+    /// lookups still use the snapshot, which is never cached.
+    Failed(String),
 }
 
 #[derive(Clone)]
@@ -200,6 +203,21 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
     ordered.truncate(guidance::MAX_SKILL_READS);
     let skill_files: BTreeMap<_, _> = ordered.into_iter().collect();
     let any_blob_error = std::sync::atomic::AtomicBool::new(false);
+    // Read the config before the skill blobs, so a preview that cannot use it
+    // has not spent the skill requests first.
+    let repo_config = if repo_config_oversized {
+        RepoConfig::Oversized
+    } else if let Some(cfg_blob) = repo_config_blob {
+        match blob(server, repo, token, &cfg_blob.sha, 1024 * 1024).await {
+            Ok(yaml) => RepoConfig::Yaml(yaml),
+            Err(error) => {
+                any_blob_error.store(true, std::sync::atomic::Ordering::Relaxed);
+                RepoConfig::Failed(crate::redact::diagnostic(&format!("{error:#}")))
+            }
+        }
+    } else {
+        RepoConfig::Absent
+    };
     let blob_error_flag = &any_blob_error;
     // like the loader, an oversized or unreadable skill keeps its
     // directory-name entry, but failed blob reads must not poison the cache
@@ -221,13 +239,6 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
         .buffer_unordered(6)
         .collect()
         .await;
-    let repo_config = if repo_config_oversized {
-        RepoConfig::Oversized
-    } else if let Some(cfg_blob) = repo_config_blob {
-        RepoConfig::Yaml(blob(server, repo, token, &cfg_blob.sha, 1024 * 1024).await?)
-    } else {
-        RepoConfig::Absent
-    };
     let (skills, omitted) = guidance::select_skills(parsed);
     let omitted = omitted + unfetched;
     let skills: Vec<_> = skills.iter().map(|skill| {
@@ -274,6 +285,9 @@ async fn preview(
         RepoConfig::Yaml(repo_yaml) => server.dashboard.lock().await.parse(repo_yaml)?.review,
         RepoConfig::Oversized => {
             return Err(anyhow::anyhow!("revera.yaml exceeds 1 MiB limit").into());
+        }
+        RepoConfig::Failed(error) => {
+            return Err(Error(StatusCode::BAD_GATEWAY, error.clone()));
         }
         RepoConfig::Absent => match server.config_yaml()? {
             Some(yaml) => server.dashboard.lock().await.parse(&yaml)?.review,

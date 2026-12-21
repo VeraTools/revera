@@ -12,9 +12,16 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usize {
+    // A failed recheck stays tracked, but it cannot win over a fresh verdict.
+    let confirmed: HashSet<_> = prep
+        .rechecks
+        .iter()
+        .filter(|f| f.validation_status == Some(crate::findings::ValidationStatus::Accepted))
+        .map(Finding::id)
+        .collect();
     let carried: Vec<_> = crate::report::carried_findings(&prep.state, findings)
         .into_iter()
-        .filter(|c| c.severity >= cfg.review.min_severity)
+        .filter(|c| c.severity >= cfg.review.min_severity && confirmed.contains(&c.id))
         .collect();
     let items = items(findings, &carried);
     let new_count = items.iter().filter(|v| v["posted"] != true).count();

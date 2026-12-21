@@ -116,6 +116,36 @@ fn plan_terminal_check(args: &serde_json::Value) -> Result<(), String> {
     Ok(())
 }
 
+// Only delegated plans and worker reports can be parsed item by item. Keep
+// their first submission if the repair request never returns another one.
+async fn run_delegated_lane(
+    client: &dyn crate::provider::ModelClient,
+    system: &str,
+    user: &str,
+    tools: &dyn crate::agent::AgentTools,
+    terminal: &crate::provider::ToolSpec,
+    budget: &crate::agent::AgentBudget,
+    check: crate::agent::TerminalCheck<'_>,
+) -> Result<crate::agent::AgentRun, crate::provider::ProviderError> {
+    let original = std::sync::OnceLock::new();
+    let mut run = run_agent_checked(client, system, user, tools, terminal, budget, &|args| {
+        check(args).inspect_err(|_| {
+            original.get_or_init(|| args.clone());
+        })
+    })
+    .await?;
+    if run.final_call.is_none()
+        && let Some(arguments) = original.into_inner()
+    {
+        run.final_call = Some(crate::provider::ToolCall {
+            id: String::new(),
+            name: terminal.name.clone(),
+            arguments,
+        });
+    }
+    Ok(run)
+}
+
 fn worker_terminal_check(args: &serde_json::Value) -> Result<(), String> {
     if let Some(cf) = args.get("candidate_findings")
         && !cf.is_null()
@@ -203,7 +233,7 @@ async fn delegated_candidates(
     let plan_tools = prep.toolbox.without_web();
     let run = match tokio::time::timeout_at(
         investigation_deadline.into(),
-        run_agent_checked(
+        run_delegated_lane(
             lead.as_ref(),
             &system,
             &user,
@@ -233,49 +263,46 @@ async fn delegated_candidates(
     };
     prep.timing
         .record("plan", "lead", plan_start, prep.wall, plan_outcome);
-    let mut questions: Vec<PlanQuestion> = match run.stopped {
-        crate::agent::StopReason::Terminal => {
-            if let Some(c) = run.final_call.as_ref() {
-                if let Some(a) = c.arguments["questions"].as_array() {
-                    let mut parsed = Vec::with_capacity(a.len());
-                    let mut seen_ids = std::collections::HashSet::new();
-                    let mut dropped = 0usize;
-                    for (i, q) in a.iter().enumerate() {
-                        match serde_json::from_value::<PlanQuestion>(q.clone()) {
-                            Ok(mut pq) if !pq.question.trim().is_empty() => {
-                                let base = plan_question_id(&pq.id, i);
-                                let mut qid = base.clone();
-                                let mut suffix = 2usize;
-                                while !seen_ids.insert(qid.clone()) {
-                                    qid = format!("{base}-{suffix}");
-                                    suffix += 1;
-                                }
-                                pq.id = qid;
-                                parsed.push(pq);
+    if run.stopped != crate::agent::StopReason::Terminal {
+        prep.partial_reasons
+            .push(format!("lead planner stopped early: {:?}", run.stopped));
+    }
+    let mut questions: Vec<PlanQuestion> = {
+        if let Some(c) = run.final_call.as_ref() {
+            if let Some(a) = c.arguments["questions"].as_array() {
+                let mut parsed = Vec::with_capacity(a.len());
+                let mut seen_ids = std::collections::HashSet::new();
+                let mut dropped = 0usize;
+                for (i, q) in a.iter().enumerate() {
+                    match serde_json::from_value::<PlanQuestion>(q.clone()) {
+                        Ok(mut pq) if !pq.question.trim().is_empty() => {
+                            let base = plan_question_id(&pq.id, i);
+                            let mut qid = base.clone();
+                            let mut suffix = 2usize;
+                            while !seen_ids.insert(qid.clone()) {
+                                qid = format!("{base}-{suffix}");
+                                suffix += 1;
                             }
-                            _ => dropped += 1,
+                            pq.id = qid;
+                            parsed.push(pq);
                         }
+                        _ => dropped += 1,
                     }
-                    if dropped > 0 {
-                        prep.partial_reasons.push(format!(
-                            "lead planner dropped {dropped} malformed question(s)"
-                        ));
-                    }
-                    parsed
-                } else {
-                    prep.partial_reasons
-                        .push("lead planner submission had no `questions` array".into());
-                    vec![]
                 }
+                if dropped > 0 {
+                    prep.partial_reasons.push(format!(
+                        "lead planner dropped {dropped} malformed question(s)"
+                    ));
+                }
+                parsed
             } else {
                 prep.partial_reasons
-                    .push("lead planner ended without a submission".into());
+                    .push("lead planner submission had no `questions` array".into());
                 vec![]
             }
-        }
-        other => {
+        } else {
             prep.partial_reasons
-                .push(format!("lead planner stopped early: {other:?}"));
+                .push("lead planner ended without a submission".into());
             vec![]
         }
     };
@@ -359,7 +386,7 @@ async fn delegated_candidates(
             );
             let run = tokio::time::timeout_at(
                 investigation_deadline.into(),
-                run_agent_checked(
+                run_delegated_lane(
                     client.as_ref(),
                     &worker_system,
                     &qtext,
@@ -374,7 +401,7 @@ async fn delegated_candidates(
         }
     });
     let mut stream =
-        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+        futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut skipped = 0usize;
     let mut completed_reports: Vec<(usize, WorkerReport, Vec<String>)> = Vec::new();
     while let Some((i, qid, worker_model, run, lane_start)) = stream.next().await {
@@ -783,6 +810,48 @@ vera: {}
             reason,
             "worker 2 (worker-model) did not complete: worker stopped without submitting"
         );
+    }
+
+    #[tokio::test]
+    async fn failed_plan_repair_keeps_parseable_questions_and_reports_failure() {
+        let data = tempfile::tempdir().unwrap();
+        let path = data.path().join("plan.json");
+        let args = serde_json::json!({"questions": [{"question":"Which caller changed?"}, null]});
+        let script = serde_json::json!({"roles":{"lead":[[
+            {"tool_calls":[{"name":"submit_plan","arguments":args}]},
+            {"expect_tool_result_contains":"force a provider error"}
+        ]]}});
+        std::fs::write(&path, script.to_string()).unwrap();
+        let terminal = terminal_submit_plan_spec();
+        let client = crate::provider::scripted::ScriptedClient::new(
+            &path,
+            "lead",
+            LedgerHandle::new(),
+            &terminal.name,
+        )
+        .unwrap();
+        let tools = ToolBox::new(
+            data.path().into(),
+            Arc::new(DiffSet::default()),
+            Arc::new(VeraClient::disabled(data.path())),
+            1000,
+        );
+        let run = run_delegated_lane(
+            &client,
+            "system",
+            "user",
+            &tools,
+            &terminal,
+            &crate::agent::AgentBudget {
+                max_tool_calls: 6,
+                max_seconds: 60,
+            },
+            &plan_terminal_check,
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.stopped, crate::agent::StopReason::ProviderError);
+        assert_eq!(run.final_call.unwrap().arguments, args);
     }
 
     #[tokio::test]

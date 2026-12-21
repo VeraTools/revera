@@ -1474,7 +1474,8 @@ fn fit_summary_comment_stays_within_github_limit_with_many_verbose_open_findings
         "",
         None,
         &st.public_projection(false),
-    );
+    )
+    .unwrap();
     assert!(
         body.chars().count() <= 65_000,
         "comment exceeded 65,000 chars: {}",
@@ -1579,7 +1580,8 @@ fn fit_summary_comment_preserves_resolved_tombstone_and_enforces_hard_cap() {
         "",
         None,
         &st.public_projection(false),
-    );
+    )
+    .unwrap();
     assert!(
         body.chars().count() <= 65_000,
         "len={}",
@@ -1609,13 +1611,23 @@ fn fit_summary_comment_preserves_resolved_tombstone_and_enforces_hard_cap() {
         "",
         Some(&fix_block),
         &big.public_projection(false),
-    );
+    )
+    .unwrap();
     assert!(
         bounded.chars().count() <= 65_000,
         "len={}",
         bounded.chars().count()
     );
-    assert!(decode_state(&bounded).is_some());
+    let decoded = decode_state(&bounded).expect("state blob must remain decodable");
+    assert_eq!(
+        decoded.findings.len(),
+        200,
+        "no open finding may be evicted"
+    );
+    for (kept, orig) in decoded.findings.iter().zip(&big.findings) {
+        assert_eq!(kept.id, orig.id);
+        assert_eq!(kept.defect_key, orig.defect_key);
+    }
 }
 
 #[tokio::test]
@@ -1748,4 +1760,351 @@ async fn list_comments_follows_relative_next_link_and_rejects_redirect_writes() 
         .downcast_ref::<revera::github::api::GitHubHttpError>()
         .expect("GitHubHttpError");
     assert_eq!(http.status, 307);
+}
+
+/// Deterministic lowercase hex that gzip cannot shrink much.
+fn noise(seed: &mut u64, n: usize) -> String {
+    (0..n)
+        .map(|_| {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            char::from_digit((*seed % 16) as u32, 16).unwrap()
+        })
+        .collect()
+}
+
+fn noisy_state(path_len: usize) -> ReviewState {
+    let mut seed = 0x9e37_79b9_7f4a_7c15;
+    let mut st = ReviewState::default();
+    for i in 0..200 {
+        let mut f = finding(&format!("src/{}.rs", noise(&mut seed, path_len)));
+        f.defect_key = format!("defect_{i}");
+        st.upsert(&f, FindingState::Open);
+    }
+    st
+}
+
+async fn mount_issue_comments(server: &MockServer, comments: serde_json::Value) {
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        .mount(server)
+        .await;
+}
+
+async fn mount_summary_writes(server: &MockServer, id: u64) {
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/issues/42/comments"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": id})))
+        .mount(server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path(format!("/repos/acme/widgets/issues/comments/{id}")))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": id})))
+        .mount(server)
+        .await;
+}
+
+async fn last_summary_body(server: &MockServer) -> String {
+    let req = server
+        .received_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|r| r.method == "PATCH")
+        .expect("summary patch");
+    let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+    v["body"].as_str().unwrap().to_string()
+}
+
+fn owned(id: u64, body: &str) -> serde_json::Value {
+    json!({"id": id, "body": body, "user": {"login": "github-actions[bot]", "type": "Bot"}})
+}
+
+#[test]
+fn oversized_state_keeps_every_open_identity_via_gzip() {
+    let st = noisy_state(200);
+    let body = revera::github::publish::fit_summary_comment(
+        "<!-- revera-summary -->",
+        "## Revera review\n",
+        "",
+        None,
+        &st.public_projection(false),
+    )
+    .unwrap();
+    assert!(body.chars().count() <= 65_000);
+    let decoded = decode_state(&body).expect("compressed state must decode");
+    assert_eq!(decoded.findings.len(), st.findings.len());
+    for (kept, orig) in decoded.findings.iter().zip(&st.findings) {
+        assert_eq!(kept.id, orig.id);
+        assert_eq!(kept.defect_key, orig.defect_key);
+        assert_eq!(kept.to_finding().id(), orig.id, "recheck identity survives");
+    }
+}
+
+#[test]
+fn unfittable_state_is_an_error_not_a_silent_eviction() {
+    let st = noisy_state(600);
+    assert!(
+        revera::github::publish::fit_summary_comment(
+            "<!-- revera-summary -->",
+            "## Revera review\n",
+            "",
+            None,
+            &st.public_projection(false),
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn unfittable_state_fails_before_overwriting_summary() {
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    let prior = format!(
+        "<!-- revera-summary -->\n## Revera review\n{}",
+        encode_state(&ReviewState::default())
+    );
+    mount_issue_comments(&server, json!([owned(555, &prior)])).await;
+    Mock::given(method("PATCH"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 555})))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let api = fast_api(&server);
+    let mut rep = report(vec![]);
+    let mut st = noisy_state(600);
+    let err = run_publish(&api, &mut rep, &mut st).await.unwrap_err();
+    assert!(format!("{err:#}").contains("does not fit"), "{err:#}");
+}
+
+#[test]
+fn truncation_never_leaves_a_fence_or_details_open() {
+    let summary = format!(
+        "## Revera review\n\n- entry\n\n<details><summary>Fix with your coding agent</summary>\n\n```text\n{}```\n\n</details>\n",
+        "instruction line\n".repeat(5_000)
+    );
+    let body = revera::github::publish::fit_summary_comment(
+        "<!-- revera-summary -->",
+        &summary,
+        "",
+        None,
+        &ReviewState::default(),
+    )
+    .unwrap();
+    assert!(body.chars().count() <= 65_000);
+    assert!(body.contains("- entry\n"));
+    assert!(!body.contains("```text"), "cut inside the handoff fence");
+    assert!(
+        !body.contains("<details>"),
+        "cut inside the handoff details"
+    );
+    assert!(body.contains("_[summary truncated"));
+    assert!(decode_state(&body).is_some());
+}
+
+#[tokio::test]
+async fn summary_only_finding_cut_from_comment_stays_unposted() {
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    mount_issue_comments(&server, json!([])).await;
+    mount_summary_writes(&server, 555).await;
+    let api = fast_api(&server);
+    let shown = finding("src/shown.rs");
+    let cut = finding("src/cut.rs");
+    let mut rep = report_with_findings(vec![], vec![shown.clone(), cut.clone()]);
+    rep.plan.summary_markdown = format!(
+        "## Revera review\n\n- {}\n{}- {}\n",
+        revera::report::summary_entry(&shown),
+        "filler prose line\n".repeat(4_000),
+        revera::report::summary_entry(&cut)
+    );
+    let mut st = ReviewState::default();
+    st.upsert(&shown, FindingState::Open);
+    st.upsert(&cut, FindingState::Open);
+    run_publish(&api, &mut rep, &mut st).await.unwrap();
+    assert!(st.has_posted(&shown.id()));
+    assert!(!st.has_posted(&cut.id()), "a cut finding is not delivered");
+    let body = last_summary_body(&server).await;
+    assert!(body.chars().count() <= 65_000);
+    assert!(!decode_state(&body).unwrap().has_posted(&cut.id()));
+}
+
+#[tokio::test]
+async fn oversized_rejected_block_does_not_starve_later_details() {
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    mount_no_review_comments(&server).await;
+    mount_issue_comments(&server, json!([])).await;
+    mount_summary_writes(&server, 555).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/pulls/42/reviews"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("line is not part of the diff"))
+        .mount(&server)
+        .await;
+    let mut big = finding("src/a.rs");
+    big.defect_key = "a".into();
+    let mut small = finding("src/b.rs");
+    small.defect_key = "b".into();
+    let inline = vec![
+        InlineComment {
+            file: big.file.clone(),
+            line: 3,
+            end_line: None,
+            body: format!("{}\n<!-- revera-id:{} -->", "x".repeat(66_000), big.id()),
+        },
+        InlineComment {
+            file: small.file.clone(),
+            line: 3,
+            end_line: None,
+            body: revera::report::finding_body(&small),
+        },
+    ];
+    let mut rep = report_with_findings(inline, vec![big.clone(), small.clone()]);
+    let mut st = ReviewState::default();
+    st.upsert(&big, FindingState::Open);
+    st.upsert(&small, FindingState::Open);
+    let api = fast_api(&server);
+    run_publish(&api, &mut rep, &mut st).await.unwrap();
+    let body = last_summary_body(&server).await;
+    assert!(body.chars().count() <= 65_000);
+    assert!(body.contains("#### `src/b.rs:3`"), "later block kept");
+    assert!(st.has_posted(&small.id()));
+    assert!(!st.has_posted(&big.id()), "omitted detail is not delivered");
+}
+
+#[tokio::test]
+async fn rejected_inline_details_survive_the_next_summary_update() {
+    let first = MockServer::start().await;
+    mount_head(&first).await;
+    mount_no_review_comments(&first).await;
+    mount_issue_comments(&first, json!([])).await;
+    mount_summary_writes(&first, 555).await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/pulls/42/reviews"))
+        .respond_with(ResponseTemplate::new(422).set_body_string("line is not part of the diff"))
+        .mount(&first)
+        .await;
+    let mut f = finding("src/x.rs");
+    f.claim = "distinctive claim detail".into();
+    let mut rep = inline_report(&f);
+    let mut st = ReviewState::default();
+    st.upsert(&f, FindingState::Open);
+    run_publish(&fast_api(&first), &mut rep, &mut st)
+        .await
+        .unwrap();
+    let published = last_summary_body(&first).await;
+    assert!(published.contains("distinctive claim detail"));
+    assert!(st.has_posted(&f.id()));
+
+    // next update: the finding is still open but no longer in this run's plan
+    let second = MockServer::start().await;
+    mount_head(&second).await;
+    mount_issue_comments(&second, json!([owned(555, &published)])).await;
+    mount_summary_writes(&second, 555).await;
+    let mut rep2 = report(vec![]);
+    run_publish(&fast_api(&second), &mut rep2, &mut st)
+        .await
+        .unwrap();
+    let updated = last_summary_body(&second).await;
+    assert!(updated.contains("#### `src/x.rs:3`"), "{updated}");
+    assert!(updated.contains("distinctive claim detail"), "{updated}");
+}
+
+/// Publish the summary of a run that resolved `f` (posted earlier as review
+/// comment 100 on the current head), returning that summary body.
+async fn summary_after_resolution(f: &Finding, body: &str) -> (ReviewState, String) {
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    mount_issue_comments(&server, json!([])).await;
+    mount_summary_writes(&server, 555).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!([{
+            "id": 100, "body": body, "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "user": {"login": "github-actions[bot]"}
+        }])))
+        .mount(&server)
+        .await;
+    let mut st = ReviewState::default();
+    st.upsert(f, FindingState::Open);
+    st.mark_posted(&[f.id()]);
+    st.mark(&f.id(), FindingState::Resolved);
+    let mut rep = report(vec![]);
+    run_publish(&fast_api(&server), &mut rep, &mut st)
+        .await
+        .unwrap();
+    let summary = last_summary_body(&server).await;
+    (st, summary)
+}
+
+async fn republish_reopened(
+    f: &Finding,
+    body: &str,
+    mut st: ReviewState,
+    summary: &str,
+    review_comments: serde_json::Value,
+    expected_reviews: u64,
+) -> ReviewState {
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    mount_issue_comments(&server, json!([owned(555, summary)])).await;
+    mount_summary_writes(&server, 555).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(review_comments))
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/acme/widgets/pulls/42/reviews"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 999})))
+        .expect(expected_reviews)
+        .mount(&server)
+        .await;
+    assert!(st.upsert(f, FindingState::Open), "reopened");
+    let mut rep = report_with_findings(
+        vec![InlineComment {
+            file: f.file.clone(),
+            line: f.start_line,
+            end_line: None,
+            body: body.to_string(),
+        }],
+        vec![f.clone()],
+    );
+    run_publish(&fast_api(&server), &mut rep, &mut st)
+        .await
+        .unwrap();
+    st
+}
+
+#[tokio::test]
+async fn reopening_on_a_previously_reviewed_head_is_reposted() {
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    let (st, summary) = summary_after_resolution(&f, &body).await;
+    // force-pushed back to the head the original comment was made on
+    let original = json!([{
+        "id": 100, "body": body, "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "user": {"login": "github-actions[bot]"}
+    }]);
+    let st = republish_reopened(&f, &body, st, &summary, original, 1).await;
+    assert!(st.has_posted(&f.id()));
+}
+
+#[tokio::test]
+async fn reopened_comment_posted_before_a_failed_summary_is_not_duplicated() {
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    let (st, summary) = summary_after_resolution(&f, &body).await;
+    // the reopening's review landed as comment 101, then its summary failed
+    let both = json!([
+        {"id": 100, "body": body, "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         "user": {"login": "github-actions[bot]"}},
+        {"id": 101, "body": body, "commit_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+         "user": {"login": "github-actions[bot]"}}
+    ]);
+    let st = republish_reopened(&f, &body, st, &summary, both, 0).await;
+    assert!(st.has_posted(&f.id()));
 }

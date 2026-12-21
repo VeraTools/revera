@@ -1,5 +1,5 @@
 import { parseDocument } from 'yaml';
-import { mockFixRequest, updateMockFix } from './mock-fixes';
+import { mockFixRequest, setMockFixDeliveryRecord, updateMockFix } from './mock-fixes';
 import { applyMockGuidance, mockGuidanceNotes, mockGuidanceRequest } from './mock-guidance';
 import { mockPullRequest, annotatePullJob } from './mock-pulls';
 import { mockPlaybookRequest } from './mock-playbook';
@@ -443,20 +443,34 @@ const secretValues = new Map<string, string>();
 let setupAuthorized = true;
 let signedIn = true;
 const listeners = new Set<
-  (event: 'job' | 'repos' | 'fix', payload?: JobSummary | FixSummary) => void
+  (event: 'job' | 'repos' | 'fix' | 'resync', payload?: JobSummary | FixSummary) => void
 >();
 export function subscribeMock(
-  listener: (event: 'job' | 'repos' | 'fix', payload?: JobSummary | FixSummary) => void,
+  listener: (event: 'job' | 'repos' | 'fix' | 'resync', payload?: JobSummary | FixSummary) => void,
 ) {
   listeners.add(listener);
   return () => {
     listeners.delete(listener);
   };
 }
-const emit = (event: 'job' | 'repos' | 'fix', payload?: JobSummary | FixSummary) =>
+const emit = (event: 'job' | 'repos' | 'fix' | 'resync', payload?: JobSummary | FixSummary) =>
   listeners.forEach((listener) => listener(event, payload));
 export function setMockFixState(id: string, state: FixState, progress: string | null = null) {
   updateMockFix(id, state, progress, (fix) => emit('fix', fix));
+}
+// Change delivery metadata; notify=false leaves the change for a resync to pick up.
+export function setMockFixDelivery(
+  id: string,
+  state: FixState,
+  delivery: Parameters<typeof setMockFixDeliveryRecord>[2],
+  notify = true,
+) {
+  const fix = setMockFixDeliveryRecord(id, state, delivery);
+  if (notify) emit('fix', fix);
+}
+// Mirrors the server's `resync` SSE event after a lagged receiver.
+export function emitMockResync() {
+  emit('resync');
 }
 export function setMockStage(next: SetupStage, authorized = true) {
   stage = next;

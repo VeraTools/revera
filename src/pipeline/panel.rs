@@ -206,7 +206,7 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
         coverage_gaps: Vec<String>,
     }
     let mut stream =
-        futures::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+        futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut completed: Vec<CompletedScout> = vec![];
     let mut skipped = 0usize;
     while let Some((lane_index, focus, run, lane_start)) = stream.next().await {

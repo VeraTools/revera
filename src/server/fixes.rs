@@ -724,6 +724,8 @@ async fn check_installation(server: &Server, repo: &Repo) -> Result<()> {
     }
     Ok(())
 }
+/// A known reviewed base must match the live base. Missing live metadata
+/// cannot establish freshness, so it fails closed.
 fn fresh(pr: &Value, head: &str, base_ref: Option<&str>) -> Result<()> {
     if pr["state"] != "open" || pr["merged"] == true {
         bail!("PR closed");
@@ -731,13 +733,45 @@ fn fresh(pr: &Value, head: &str, base_ref: Option<&str>) -> Result<()> {
     if pr["head"]["sha"].as_str() != Some(head) {
         bail!("PR changed since the review; request a new review");
     }
-    if let Some(expected_base) = base_ref.filter(|s| !s.is_empty())
-        && let Some(live_base) = pr["base"]["ref"].as_str().filter(|s| !s.is_empty())
-        && live_base != expected_base
-    {
-        bail!("PR base branch changed since the review; request a new review");
+    if let Some(expected_base) = base_ref.filter(|s| !s.is_empty()) {
+        match pr["base"]["ref"].as_str().filter(|s| !s.is_empty()) {
+            None => bail!("GitHub did not report the PR base branch; try again later"),
+            Some(live_base) if live_base != expected_base => {
+                bail!("PR base branch changed since the review; request a new review")
+            }
+            Some(_) => {}
+        }
     }
     Ok(())
+}
+/// Records saved before `base_ref` existed fall back to their review job.
+fn reviewed_base<'a>(r: &'a Record, job: Option<&'a dashboard::JobSummary>) -> Option<&'a str> {
+    r.base_ref
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .or_else(|| job.and_then(|j| j.base_ref.as_deref()))
+        .filter(|s| !s.is_empty())
+}
+/// Per-key async serialization for work that spans network calls. Dropping a
+/// waiting or held guard releases the key, and idle keys are pruned.
+async fn serialize(key: String) -> tokio::sync::OwnedMutexGuard<()> {
+    type Locks = std::sync::Mutex<BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>;
+    static LOCKS: std::sync::LazyLock<Locks> = std::sync::LazyLock::new(Default::default);
+    let lock = {
+        let mut locks = LOCKS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        match locks.get(&key).and_then(std::sync::Weak::upgrade) {
+            Some(lock) => lock,
+            None => {
+                let lock = Arc::new(tokio::sync::Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&lock));
+                lock
+            }
+        }
+    };
+    lock.lock_owned().await
 }
 fn key(job: &dashboard::JobSummary, findings: &[Finding]) -> String {
     use sha2::{Digest, Sha256};
@@ -751,6 +785,25 @@ fn authorized(permission: &Value, p: &Policy) -> bool {
         || matches!(permission["role_name"].as_str(), Some("admin" | "maintain"))
         || (p.requesters == Requesters::Writers && permission["permission"] == "write")
 }
+const NOT_AUTHORIZED: &str = "not authorized to request fixes";
+/// `authorize` returns an explicit denial as a value; `Err` means the
+/// permission could not be determined and the command stays retryable.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Permission {
+    Granted,
+    Preview,
+    Denied(&'static str),
+}
+fn unverified(error: anyhow::Error) -> Failure {
+    tracing::warn!(
+        "fix permission check: {}",
+        crate::redact::diagnostic(&format!("{error:#}"))
+    );
+    Failure(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "could not verify requester permission; try again later".into(),
+    )
+}
 async fn authorize(
     server: &Server,
     origin: &str,
@@ -758,15 +811,15 @@ async fn authorize(
     repo: &Repo,
     pr: &Value,
     p: &Policy,
-) -> Result<bool> {
+) -> Result<Permission> {
     if origin == "auto" {
-        return Ok(false);
+        return Ok(Permission::Granted);
     }
     if origin == "dashboard" {
         if !server.dashboard.lock().await.preferences.admin(actor) {
-            bail!("administrator access required");
+            return Ok(Permission::Denied("administrator access required"));
         }
-        return Ok(false);
+        return Ok(Permission::Granted);
     }
     if actor.is_empty()
         || actor == "ghost"
@@ -774,7 +827,7 @@ async fn authorize(
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-')
     {
-        bail!("not authorized to request fixes");
+        return Ok(Permission::Denied(NOT_AUTHORIZED));
     }
     let app = server
         .setup
@@ -812,16 +865,43 @@ async fn authorize(
         Err(e) => return Err(e),
     };
     if authorized(&permission, p) {
-        return Ok(false);
+        return Ok(Permission::Granted);
     }
     if p.author_preview
         && pr["user"]["login"]
             .as_str()
             .is_some_and(|s| s.eq_ignore_ascii_case(actor))
     {
-        return Ok(true);
+        return Ok(Permission::Preview);
     }
-    bail!("not authorized to request fixes")
+    Ok(Permission::Denied(NOT_AUTHORIZED))
+}
+/// Request-time denials are kept for audit but never own PR status or
+/// become the target of `fix status`/`fix cancel`.
+fn request_denied(r: &Record) -> bool {
+    r.events
+        .iter()
+        .find(|e| e.action != "requested")
+        .is_some_and(|e| e.action == "permission_denied")
+}
+impl Store {
+    /// The newest authorized fix for a PR owns its GitHub status block.
+    fn status_owner(&self, repo_id: u64, source: Source, pr: u64) -> Option<&Entry> {
+        self.entries
+            .values()
+            .filter(|o| {
+                o.context.repo.id == repo_id
+                    && o.record.repo_source == source
+                    && o.record.pr == pr
+                    && !request_denied(&o.record)
+            })
+            .max_by(|a, b| {
+                a.record
+                    .created_at
+                    .cmp(&b.record.created_at)
+                    .then(a.record.id.cmp(&b.record.id))
+            })
+    }
 }
 
 /// All entry points converge here. Consent is attached to this durable record only.
@@ -901,12 +981,14 @@ pub async fn request(
     let (repo, pr) = live(server, &job).await?;
     // Authorize before finding selection or freshness checks so untrusted users
     // cannot enumerate finding IDs or bypass denial throttling.
-    let permission = authorize(server, origin, actor, &repo, &pr, &p).await;
-    let denied = permission
-        .as_ref()
-        .err()
-        .map(|e| crate::redact::diagnostic(&e.to_string()));
-    let preview_only = permission.unwrap_or(false);
+    let permission = authorize(server, origin, actor, &repo, &pr, &p)
+        .await
+        .map_err(unverified)?;
+    let denied = match permission {
+        Permission::Denied(reason) => Some(reason.to_owned()),
+        Permission::Granted | Permission::Preview => None,
+    };
+    let preview_only = permission == Permission::Preview;
     let selected = if denied.is_some() {
         Vec::new()
     } else {
@@ -1269,7 +1351,7 @@ async fn plan(State(s): State<Arc<Server>>, Query(q): Query<Plan>) -> Outcome<Js
         stale: None,
     };
     Ok(Json(
-        json!({"job":summary,"findings":selected.iter().map(|f|super::api::finding_detail(f,&context)).collect::<Vec<_>>(),"execution_enabled":p.execution,"consent_required":!p.execution,"confirm_required":p.confirm,"auto_publish_draft_pr":!p.require_approval && p.delivery == Delivery::DraftPr,"sandbox":sandbox_json().await,"limits":p.limits,"estimate":{"max_model_requests":p.limits.model_requests,"max_seconds":p.limits.seconds,"attempts":p.limits.attempts},"delivery":delivery,"existing":existing,"blocked":blocked}),
+        json!({"job":summary,"findings":selected.iter().map(|f|super::api::finding_detail(f,&context)).collect::<Vec<_>>(),"execution_enabled":p.execution,"consent_required":!p.execution,"confirm_required":p.confirm,"auto_publish_draft_pr":!p.require_approval && p.delivery == Delivery::DraftPr && summary.source == Source::Installed,"sandbox":sandbox_json().await,"limits":p.limits,"estimate":{"max_model_requests":p.limits.model_requests,"max_seconds":p.limits.seconds,"attempts":p.limits.attempts},"delivery":delivery,"existing":existing,"blocked":blocked}),
     ))
 }
 fn preview_entry(
@@ -1318,6 +1400,7 @@ async fn detail(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome
         .jobs
         .get(&e.record.review_job)
         .cloned();
+    let base = reviewed_base(&e.record, job.as_ref()).map(str::to_owned);
     // Skip live GitHub PR fetches on terminal states where publication is disabled.
     let live = if e.record.state == "ready"
         && let Some(job) = job
@@ -1332,9 +1415,10 @@ async fn detail(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome
         && delivery
             .iter()
             .any(|c| c.mode != Delivery::Patch && c.available)
-        && live.as_ref().is_some_and(|(_, pr)| {
-            fresh(pr, &e.record.head_sha, e.record.base_ref.as_deref()).is_ok()
-        });
+        && base.is_some()
+        && live
+            .as_ref()
+            .is_some_and(|(_, pr)| fresh(pr, &e.record.head_sha, base.as_deref()).is_ok());
     let state = e.record.state.as_str();
     let regen = regenerable(&e.record);
     let mut record = e.record.clone();
@@ -1359,7 +1443,18 @@ fn read_patch(s: &Server, id: &str) -> Result<String> {
     ))
 }
 async fn download(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome<Response> {
-    entry(&s, &id).await?;
+    let e = entry(&s, &id).await?;
+    let patch = read_patch(&s, &id)?;
+    if e.record.patch.as_ref().is_some_and(|p| {
+        p["redacted"] == true
+            || p["bytes"]
+                .as_u64()
+                .is_some_and(|len| len != patch.len() as u64)
+    }) {
+        return Err(conflict(
+            "Only a redacted or shortened preview is available; download the instructions instead",
+        ));
+    }
     Ok((
         [
             ("content-type", "text/plain; charset=utf-8"),
@@ -1368,7 +1463,7 @@ async fn download(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outco
                 "attachment; filename=\"revera-fix.diff\"",
             ),
         ],
-        read_patch(&s, &id)?,
+        patch,
     )
         .into_response())
 }
@@ -1382,10 +1477,11 @@ async fn instructions(State(s): State<Arc<Server>>, Path(id): Path<String>) -> O
         .get(&e.record.review_job)
         .cloned();
     let stale = if let Some(job) = job {
+        let base = reviewed_base(&e.record, Some(&job));
         live(&s, &job)
             .await
             .ok()
-            .map(|(_, pr)| fresh(&pr, &e.record.head_sha, e.record.base_ref.as_deref()).is_err())
+            .map(|(_, pr)| fresh(&pr, &e.record.head_sha, base).is_err())
     } else {
         None
     };
@@ -1911,24 +2007,25 @@ async fn authorize_execution(s: &Server, id: &str, pr: &Value) -> Result<()> {
         (e.record.source.as_str(), e.record.requested_by.as_str()),
         |actor| ("dashboard", actor),
     );
-    match authorize(s, origin, actor, &e.context.repo, pr, &p).await {
-        Ok(preview) => {
-            change(s, id, |e| {
-                // A confirming administrator never promotes an author preview.
-                e.context.preview_only |= preview;
-                e.record
-                    .audit(actor, "authorized", "execution permission rechecked");
-            })
-            .await?;
-            Ok(())
-        }
-        Err(error) => {
+    // Operational failures propagate without being recorded as a revocation.
+    match authorize(s, origin, actor, &e.context.repo, pr, &p).await? {
+        Permission::Denied(reason) => {
             change(s, id, |e| {
                 e.record
                     .audit(actor, "permission_denied", "execution permission revoked")
             })
             .await?;
-            Err(error)
+            bail!("{reason}")
+        }
+        grant => {
+            change(s, id, |e| {
+                // A confirming administrator never promotes an author preview.
+                e.context.preview_only |= grant == Permission::Preview;
+                e.record
+                    .audit(actor, "authorized", "execution permission rechecked");
+            })
+            .await?;
+            Ok(())
         }
     }
 }
@@ -1959,6 +2056,22 @@ fn seconds_left(deadline: tokio::time::Instant) -> Result<u64> {
     // them at the exact remaining duration, including fractional seconds.
     Ok(remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0))
 }
+/// Current policy may tighten an admitted request, never expand its snapshot
+/// caps. Delivery requires the recorded test command to match current policy,
+/// so every generation, including regeneration, runs the current command.
+fn generation_policy(admitted: &Policy, current: &Policy) -> Policy {
+    let mut p = admitted.clone();
+    p.allow_workflow_changes &= current.allow_workflow_changes;
+    p.limits.attempts = p.limits.attempts.min(current.limits.attempts);
+    p.limits.model_requests = p.limits.model_requests.min(current.limits.model_requests);
+    p.limits.seconds = p.limits.seconds.min(current.limits.seconds);
+    p.limits.tool_calls = p.limits.tool_calls.min(current.limits.tool_calls);
+    p.limits.max_files = p.limits.max_files.min(current.limits.max_files);
+    p.limits.max_patch_kb = p.limits.max_patch_kb.min(current.limits.max_patch_kb);
+    p.test_command = current.test_command.clone();
+    p.test_timeout_seconds = current.test_timeout_seconds;
+    p
+}
 async fn generate_until(
     s: &Server,
     id: &str,
@@ -1982,7 +2095,11 @@ async fn generate_until(
         }
         Err(error) => return Err(error),
     };
-    if let Err(error) = fresh(&pr, &e.record.head_sha, e.record.base_ref.as_deref()) {
+    if let Err(error) = fresh(
+        &pr,
+        &e.record.head_sha,
+        reviewed_base(&e.record, Some(&job)),
+    ) {
         change(s, id, |e| {
             e.record
                 .transition("stale", Some(&error.to_string()), "revera", "stale")
@@ -2017,15 +2134,7 @@ async fn generate_until(
         .await?;
         return Ok(());
     }
-    // Current policy may tighten an admitted request, never expand its snapshot caps.
-    let mut p = e.context.policy.clone();
-    p.allow_workflow_changes &= current.allow_workflow_changes;
-    p.limits.attempts = p.limits.attempts.min(current.limits.attempts);
-    p.limits.model_requests = p.limits.model_requests.min(current.limits.model_requests);
-    p.limits.seconds = p.limits.seconds.min(current.limits.seconds);
-    p.limits.tool_calls = p.limits.tool_calls.min(current.limits.tool_calls);
-    p.limits.max_files = p.limits.max_files.min(current.limits.max_files);
-    p.limits.max_patch_kb = p.limits.max_patch_kb.min(current.limits.max_patch_kb);
+    let p = generation_policy(&e.context.policy, &current);
     let (cfg, secrets) = {
         let d = s.dashboard.lock().await;
         let yaml = s.config_yaml()?.context("models are not configured")?;
@@ -2081,7 +2190,11 @@ async fn generate_until(
         // the first attempt; recheck on retry attempts before more paid work.
         if attempt > first_attempt {
             let (_, pr) = live(s, &job).await?;
-            fresh(&pr, &e.record.head_sha, e.record.base_ref.as_deref())?;
+            fresh(
+                &pr,
+                &e.record.head_sha,
+                reviewed_base(&e.record, Some(&job)),
+            )?;
             authorize_execution(s, id, &pr).await?;
         }
         // Clear any prior attempt's patch artifacts immediately so an early failure
@@ -2190,7 +2303,12 @@ async fn generate_until(
             use sha2::{Digest, Sha256};
             hex::encode(Sha256::digest(persisted_patch.unified.as_bytes()))
         };
-        let meta = json!({"files":patch.files.iter().map(|f|json!({"path":f.path,"status":f.status,"additions":f.additions,"deletions":f.deletions})).collect::<Vec<_>>(),"bytes":persisted_patch.unified.len(),"sha256":patch_sha256,"warnings":messages(&policy_report.warnings),"errors":errors});
+        let meta = json!({
+            "files":patch.files.iter().map(|f|json!({"path":f.path,"status":f.status,"additions":f.additions,"deletions":f.deletions})).collect::<Vec<_>>(),
+            "bytes":persisted_patch.unified.len(), "sha256":patch_sha256,
+            "redacted": persisted_patch.unified != patch.unified,
+            "warnings":messages(&policy_report.warnings), "errors":errors
+        });
         change(s, id, |e| e.record.patch = Some(meta)).await?;
         time_left(deadline)?;
         if safe && policy_report.allowed() && !patch.files.is_empty() {
@@ -2586,6 +2704,7 @@ async fn publish_authorized(
 async fn verify_delivery_grants(
     s: &Server,
     e: &Entry,
+    job: &dashboard::JobSummary,
     app: &app::App,
     repo: &Repo,
     pr: &Value,
@@ -2593,7 +2712,10 @@ async fn verify_delivery_grants(
     mode: Delivery,
     automatic: bool,
 ) -> Result<Policy> {
-    fresh(pr, &e.record.head_sha, e.record.base_ref.as_deref())?;
+    // GitHub writes fail closed when the reviewed base branch is unknown.
+    let base = reviewed_base(&e.record, Some(job))
+        .context("the reviewed PR base branch is unknown; request a new review")?;
+    fresh(pr, &e.record.head_sha, Some(base))?;
     if repo.id != e.context.repo.id || repo.installation != e.context.repo.installation {
         bail!("installation or repository changed since approval");
     }
@@ -2660,7 +2782,7 @@ async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Resu
     let path = root.join("patch.json");
     crate::fsutil::check_regular_target(&path)?;
     let patch: fix::workspace::Patch = serde_json::from_slice(&std::fs::read(path)?)?;
-    let _p = verify_delivery_grants(s, e, &app, &repo, &pr, &patch, mode, automatic).await?;
+    let _p = verify_delivery_grants(s, e, &job, &app, &repo, &pr, &patch, mode, automatic).await?;
     if !matches!(
         e.record.tests.as_ref().and_then(|v| v["outcome"].as_str()),
         Some("passed" | "not_configured")
@@ -2729,7 +2851,8 @@ async fn deliver(s: &Server, e: &Entry, mode: Delivery, automatic: bool) -> Resu
     // PR head, base_ref, and live grants again immediately before the single ref write.
     check_installation(s, &repo).await?;
     let (_, latest) = live(s, &job).await?;
-    let p = verify_delivery_grants(s, e, &app, &repo, &latest, &patch, mode, automatic).await?;
+    let p =
+        verify_delivery_grants(s, e, &job, &app, &repo, &latest, &patch, mode, automatic).await?;
     let branch = pr["head"]["ref"].as_str().context("PR branch is missing")?;
     if latest["head"]["ref"].as_str() != Some(branch) {
         bail!("PR target branch changed");
@@ -3056,26 +3179,22 @@ async fn status(s: &Server, r: &Record) {
 async fn update_status(s: &Server, r: &Record) -> Result<()> {
     let e = entry(s, &r.id).await?;
     let r = &e.record;
-    // Never let an older fix overwrite a newer fix's status block on the same PR.
-    let is_latest = s
-        .fixes
-        .lock()
-        .await
-        .entries
-        .values()
-        .filter(|other| {
-            other.context.repo.id == e.context.repo.id
-                && other.record.repo_source == r.repo_source
-                && other.record.pr == r.pr
-        })
-        .max_by(|a, b| {
-            a.record
-                .created_at
-                .cmp(&b.record.created_at)
-                .then(a.record.id.cmp(&b.record.id))
-        })
-        .is_none_or(|latest| latest.record.id == r.id);
-    if !is_latest {
+    // Serialize writers per PR through the final PATCH, and recheck ownership
+    // just before it, so an older fix never overwrites a newer fix's block.
+    let _writer = serialize(format!(
+        "{}\0status\0{:?}\0{}\0{}",
+        s.settings.data_dir.display(),
+        r.repo_source,
+        e.context.repo.id,
+        r.pr
+    ))
+    .await;
+    let owns_status = |store: &Store| {
+        store
+            .status_owner(e.context.repo.id, r.repo_source, r.pr)
+            .is_some_and(|owner| owner.record.id == r.id)
+    };
+    if !owns_status(&*s.fixes.lock().await) {
         return Ok(());
     }
     if review_busy(s, &e).await {
@@ -3138,7 +3257,7 @@ async fn update_status(s: &Server, r: &Record) -> Result<()> {
     } else {
         format!("{latest_body}\n{block}")
     };
-    if body == latest_body {
+    if body == latest_body || !owns_status(&*s.fixes.lock().await) {
         return Ok(());
     }
     s.api
@@ -3177,14 +3296,7 @@ pub async fn refresh_review_status(s: &Server, job: &Job) {
         .fixes
         .lock()
         .await
-        .entries
-        .values()
-        .filter(|e| {
-            e.context.repo.id == job.repo.id
-                && e.record.repo_source == job.repo.source()
-                && e.record.pr == job.key().1
-        })
-        .max_by_key(|e| &e.record.updated_at)
+        .status_owner(job.repo.id, job.repo.source(), job.key().1)
         .map(|e| e.record.clone());
     if let Some(record) = record {
         status(s, &record).await;
@@ -3213,7 +3325,15 @@ pub async fn mention(s: &Server, app: &app::App, command: super::mentions::Reque
     {
         return Ok(());
     }
-    {
+    // Disabled offers and review triggers stop new requests only; status and
+    // cancellation of existing fixes stay available as documented PR commands.
+    let existing_only = matches!(
+        command.command,
+        super::mentions::Command::Fix(
+            super::mentions::FixCommand::Status | super::mentions::FixCommand::Cancel
+        )
+    );
+    if !existing_only {
         let d = s.dashboard.lock().await;
         if d.preferences.trigger(&command.repo.full_name) == dashboard::Trigger::Off {
             return Ok(());
@@ -3267,14 +3387,16 @@ pub async fn mention(s: &Server, app: &app::App, command: super::mentions::Reque
             let (_, pr) = live(s, &job).await?;
             let auth = authorize(s, "mention", &command.actor, &command.repo, &pr, &p).await;
             match auth {
-                Err(e) => {
+                Err(error) => Err(unverified(error)),
+                Ok(Permission::Denied(reason)) => {
                     let mut store = s.fixes.lock().await;
                     match record_denial(s, &mut store, &command.actor, &job.repo) {
-                        Ok(()) => Err(forbidden(&e.to_string())),
+                        Ok(()) => Err(forbidden(reason)),
                         Err(limit) => Err(limit),
                     }
                 }
-                Ok(preview) => {
+                Ok(grant) => {
+                    let preview = grant == Permission::Preview;
                     let mut store = s.fixes.lock().await;
                     if let Err(error) = admit_attempt(s, &mut store, &command.actor, &job.repo, &p)
                     {
@@ -3293,6 +3415,7 @@ pub async fn mention(s: &Server, app: &app::App, command: super::mentions::Reque
                         .filter(|e| {
                             e.record.repo == job.repo
                                 && e.record.pr == command.number
+                                && !request_denied(&e.record)
                                 && (!preview
                                     || e.record.requested_by.eq_ignore_ascii_case(&command.actor))
                         })
@@ -3423,8 +3546,17 @@ pub async fn check_action(s: &Server, app: &app::App, payload: &Value) -> Result
         job.base_ref.as_deref(),
     )?;
     // Check deliveries have their own durable claim namespace, separate from
-    // issue-comment IDs. Check before running, and persist only after request()
-    // resolves (accepted or explicitly denied) so transient errors remain retryable.
+    // issue-comment IDs. Overlapping deliveries of one action serialize on its
+    // key (not the store lock) so only one runs request(); the claim is
+    // persisted only for a controller decision, so operational errors
+    // (422/429/503 and other failures) remain retryable.
+    let _delivery = serialize(format!(
+        "{}\0check\0{}\0{id}\0{}",
+        s.settings.data_dir.display(),
+        repo.id,
+        actor.to_ascii_lowercase()
+    ))
+    .await;
     {
         let _store = s.fixes.lock().await;
         let claims: Vec<(u64, u64, String)> =
@@ -3436,10 +3568,7 @@ pub async fn check_action(s: &Server, app: &app::App, payload: &Value) -> Result
     let result = request(s, "check", actor, &job.id, None, false).await;
     let should_claim = match &result {
         Ok(_) => true,
-        Err(err) => matches!(
-            err.0,
-            StatusCode::FORBIDDEN | StatusCode::CONFLICT | StatusCode::UNPROCESSABLE_ENTITY
-        ),
+        Err(err) => matches!(err.0, StatusCode::FORBIDDEN | StatusCode::CONFLICT),
     };
     if should_claim {
         let _store = s.fixes.lock().await;

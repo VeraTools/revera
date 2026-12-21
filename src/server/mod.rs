@@ -92,6 +92,9 @@ pub(super) struct Server {
     /// expiry), persisted under `data_dir` and bumped on logout so previously
     /// issued stateless cookies stay revoked across restarts.
     session_epochs: std::sync::Mutex<std::collections::HashMap<String, auth::SessionEpoch>>,
+    /// Serializes logout revocation writes so file I/O never runs under
+    /// `session_epochs`, which every authenticated request reads.
+    session_epochs_write: Mutex<()>,
     /// Bounded FIFO + set of recent `X-GitHub-Delivery` IDs for deduplicating
     /// redelivered forced-rerun webhooks (`check_run` `rerequested`).
     deliveries: std::sync::Mutex<(std::collections::VecDeque<String>, HashSet<String>)>,
@@ -728,6 +731,7 @@ async fn initialize_inner(
         reconcile_request: watch::channel(0).0,
         installation_epoch: std::sync::atomic::AtomicU64::new(0),
         session_epochs: std::sync::Mutex::new(session_epochs),
+        session_epochs_write: Mutex::new(()),
         deliveries: std::sync::Mutex::new((std::collections::VecDeque::new(), HashSet::new())),
         head_cache: Mutex::new(api::HeadCache::new()),
         stage_cache: Mutex::new(None),

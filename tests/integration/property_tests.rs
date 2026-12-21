@@ -268,6 +268,7 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
                 },
                 title: finding.title,
                 posted: rng.range(2) == 0,
+                reopened: rng.range(2) == 0,
                 defect_key: key,
                 severity: finding.severity,
                 claim: finding.claim,
@@ -304,6 +305,7 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
             assert_eq!(got.end_line, want.end_line);
             assert_eq!(got.title, want.title);
             assert_eq!(got.posted, want.posted);
+            assert_eq!(got.reopened, want.reopened);
             assert_eq!(got.defect_key, want.defect_key);
             assert_eq!(got.severity, want.severity);
             assert_eq!(got.claim, want.claim);

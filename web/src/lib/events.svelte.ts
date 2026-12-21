@@ -25,6 +25,10 @@ export function connectEvents() {
         if (event === 'job') live.job = payload as JobSummary;
         else if (event === 'fix') live.fix = payload as FixSummary;
         else if (event === 'repos') live.repos += 1;
+        else if (event === 'resync') {
+          live.resync += 1;
+          live.repos += 1;
+        }
       });
     });
     return () => {

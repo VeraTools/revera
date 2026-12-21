@@ -330,6 +330,18 @@ export function updateMockFix(
   f.updated_at = now();
   emit(fixSummary(f));
 }
+export function setMockFixDeliveryRecord(
+  id: string,
+  state: FixState,
+  delivery: FixRecord['delivery'],
+) {
+  const f = records.find((f) => f.id === id);
+  if (!f) throw new Error('Fix request not found.');
+  f.state = state;
+  f.delivery = structuredClone(delivery);
+  f.updated_at = now();
+  return fixSummary(f);
+}
 type Context = {
   jobs: JobSummary[];
   findings: (job: JobSummary) => Finding[];
@@ -488,6 +500,14 @@ export function mockFixRequest(url: URL, method: string, body: unknown, ctx: Con
         'This action is not available in the current state.',
     );
   if (action === 'approve') {
+    // Mirror the server's stale-approval guard: both revision fields are required.
+    const reload = 'reload and review before approving';
+    if (typeof data?.attempt !== 'number' || !data?.patch_sha256)
+      throw new Error(`approval must include the reviewed attempt and patch digest; ${reload}`);
+    if (data.attempt !== f.attempt)
+      throw new Error(`fix attempt changed since preview was loaded; ${reload}`);
+    if (data.patch_sha256 !== f.patch?.sha256)
+      throw new Error(`patch digest changed since preview was loaded; ${reload}`);
     const cap = current.delivery.find((c) => c.mode === data?.delivery && c.mode !== 'patch');
     if (!cap?.available)
       throw new Error(cap?.reason || 'Choose an available GitHub delivery method.');

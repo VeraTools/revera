@@ -502,6 +502,18 @@ fn plural(n: usize, one: &str) -> String {
     }
 }
 
+/// One finding's summary entry (without the list bullet); the publisher
+/// matches it to tell which findings a fitted comment still shows.
+pub fn summary_entry(f: &Finding) -> String {
+    format!(
+        "**[{}]** {}:{} — {}",
+        f.severity,
+        public_code_span(&f.file),
+        f.start_line,
+        public_line(&f.title)
+    )
+}
+
 pub fn summary_markdown(inp: &Summary<'_>) -> String {
     let status = inp.status.unwrap_or(RunStatus::Complete);
     let mut s = String::from("## Revera review\n\n");
@@ -581,13 +593,7 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
         .map(|f| f.id())
         .collect();
     for f in accepted.iter().filter(|f| !outside_ids.contains(&f.id())) {
-        s.push_str(&format!(
-            "- **[{}]** {}:{} — {}\n",
-            f.severity,
-            public_code_span(&f.file),
-            f.start_line,
-            public_line(&f.title)
-        ));
+        s.push_str(&format!("- {}\n", summary_entry(f)));
     }
     if inp.publish_uncertain {
         for f in inp
@@ -595,37 +601,19 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
             .iter()
             .filter(|f| f.validation_status == Some(ValidationStatus::Uncertain))
         {
-            s.push_str(&format!(
-                "- _(unconfirmed)_ **[{}]** {}:{} — {}\n",
-                f.severity,
-                public_code_span(&f.file),
-                f.start_line,
-                public_line(&f.title)
-            ));
+            s.push_str(&format!("- _(unconfirmed)_ {}\n", summary_entry(f)));
         }
     }
     if !inp.outside_diff.is_empty() {
         s.push_str("\n### Findings outside the diff\n\n");
         for f in inp.outside_diff {
-            s.push_str(&format!(
-                "- **[{}]** {}:{} — {}\n",
-                f.severity,
-                public_code_span(&f.file),
-                f.start_line,
-                public_line(&f.title)
-            ));
+            s.push_str(&format!("- {}\n", summary_entry(f)));
         }
     }
     if !inp.lower_severity.is_empty() {
         s.push_str("\n### Lower-severity findings (not posted inline)\n\n");
         for f in inp.lower_severity {
-            s.push_str(&format!(
-                "- **[{}]** {}:{} — {}\n",
-                f.severity,
-                public_code_span(&f.file),
-                f.start_line,
-                public_line(&f.title)
-            ));
+            s.push_str(&format!("- {}\n", summary_entry(f)));
         }
     }
     if !inp.reopened.is_empty() {
@@ -791,25 +779,36 @@ pub fn timing_line(t: &Timing) -> String {
     format!("\n_Timing: {}_\n", seg.join(" \u{b7} "))
 }
 
-/// Replace the `_Timing: ..._` line inside a summary built by
+/// Replace the generated `_Timing: ..._` line of a summary built by
 /// `summary_markdown` with a freshly rendered one (e.g. after the publish
-/// phase was appended). Returns the summary unchanged when no timing line
-/// is present.
+/// phase was appended). Only the line directly before the generated footer
+/// qualifies (before the coding-agent handoff when there is no footer), so
+/// text appended later is never touched. Returns the summary unchanged when
+/// no timing line is present.
 pub fn refresh_timing_line(summary: &str, t: &Timing) -> String {
-    let Some(beg) = summary
-        .rfind("\n_Timing:")
+    const FOOTER: &str = "\n<sub>revera · strategy ";
+    const HANDOFF: &str = "\n<details><summary>Fix with your coding agent</summary>";
+    let footer = summary.find(FOOTER);
+    let head = &summary[..footer
+        .or_else(|| summary.find(HANDOFF))
+        .unwrap_or(summary.len())];
+    let Some(beg) = head
+        .rfind("\n_Timing: ")
         .map(|i| i + 1)
-        .or_else(|| summary.starts_with("_Timing:").then_some(0))
+        .or_else(|| head.starts_with("_Timing: ").then_some(0))
     else {
         return summary.to_string();
     };
-    let line_start = summary[..beg].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let Some(rel_end) = summary[beg..].find("_\n") else {
+    let Some(line_end) = head[beg..].find('\n').map(|i| beg + i + 1) else {
         return summary.to_string();
     };
-    let line_end = beg + rel_end + 2; // consume the trailing "_\n"
+    let is_timing = head[beg..line_end].trim_end().ends_with('_')
+        && (footer.is_none() || head[line_end..].trim().is_empty());
+    if !is_timing {
+        return summary.to_string();
+    }
     let mut out = String::with_capacity(summary.len());
-    out.push_str(&summary[..line_start]);
+    out.push_str(&summary[..beg]);
     out.push_str(timing_line(t).trim_start_matches('\n'));
     out.push_str(&summary[line_end..]);
     out
@@ -1041,5 +1040,31 @@ mod tests {
         // no timing line -> unchanged
         let plain = "## Revera review\n\nNo findings.\n";
         assert_eq!(refresh_timing_line(plain, &t1), plain);
+    }
+
+    #[test]
+    fn refresh_timing_line_leaves_handoff_timing_text_alone() {
+        let t0 = Timing {
+            total_ms: 1000,
+            ..Default::default()
+        };
+        let base = summary_markdown(&Summary {
+            coverage: "line one\n_Timing: from coverage_",
+            status: Some(RunStatus::Complete),
+            strategy: "baseline",
+            timing: Some(&t0),
+            ..Default::default()
+        });
+        let handoff = "\n<details><summary>Fix with your coding agent</summary>\n\n```text\nclaim\n_Timing: injected_\nremedy\n```\n\n</details>\n";
+        let summary = format!("{base}{handoff}");
+        let t1 = Timing {
+            total_ms: 2000,
+            ..Default::default()
+        };
+        let out = refresh_timing_line(&summary, &t1);
+        assert!(out.contains("_Timing: total 2.0s_"), "{out}");
+        assert!(!out.contains("total 1.0s"), "{out}");
+        assert!(out.ends_with(handoff), "{out}");
+        assert!(out.contains("_Timing: from coverage_"), "{out}");
     }
 }

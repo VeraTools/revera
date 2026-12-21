@@ -76,16 +76,14 @@ pub struct Output {
 
 fn base(proc: bool, net: bool) -> Command {
     let mut c = Command::new("/usr/bin/bwrap");
-    // Pass the curated environment via execve envp (never `--setenv` in argv)
-    // so model credentials stay in `/proc/<pid>/environ` (0400) instead of
-    // world-readable `/proc/<pid>/cmdline`.
     c.env_clear()
         .kill_on_drop(true)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    c.arg("--clearenv");
     for (name, value) in FIXED_ENV {
-        c.env(name, value);
+        c.args(["--setenv", name, value]);
     }
     c.args([
         "--unshare-all",
@@ -278,7 +276,28 @@ pub fn command(status: &SandboxStatus, p: &Profile, argv: &[String]) -> Result<C
         {
             return Err(Error::Profile("forbidden environment variable".into()));
         }
-        c.env(k, v);
+        env_args.extend_from_slice(b"--setenv\0");
+        env_args.extend_from_slice(k.as_bytes());
+        env_args.push(0);
+        env_args.extend_from_slice(v.as_bytes());
+        env_args.push(0);
+    }
+    if !env_args.is_empty() {
+        // Pass secrets outside argv and the launcher's environment. An anonymous
+        // file also avoids blocking on a full pipe before bwrap has started.
+        #[cfg(target_os = "linux")]
+        {
+            use nix::sys::memfd::{MFdFlags, memfd_create};
+            use std::io::{Seek, Write};
+            let fd =
+                memfd_create("sandbox-env", MFdFlags::MFD_CLOEXEC).map_err(std::io::Error::from)?;
+            let mut file = std::fs::File::from(fd);
+            file.write_all(&env_args)?;
+            file.rewind()?;
+            c.stdin(Stdio::from(file)).args(["--args", "0"]);
+        }
+        #[cfg(not(target_os = "linux"))]
+        return Err(Error::Unavailable("bubblewrap requires Linux".into()));
     }
     c.args(["--remount-ro", "/", "--", "/usr/bin/prlimit"]);
     for (name, limit) in [

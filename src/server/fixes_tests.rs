@@ -2637,3 +2637,255 @@ async fn approve_requires_matching_attempt_digest_and_recorded_test_command() {
             .contains("approved test command changed")
     );
 }
+
+fn check_payload() -> Value {
+    json!({"action":"requested_action","requested_action":{"identifier":"revera_fix"},"installation":{"id":9},"repository":{"id":1,"full_name":"owner/repo"},"sender":{"login":"maintainer","type":"User"},"check_run":{"id":17,"name":"Revera","app":{"id":42},"external_id":"7","head_sha":HEAD}})
+}
+#[tokio::test]
+async fn check_actions_retry_unverified_permissions_and_run_overlapping_deliveries_once() {
+    let (_data, s, mock, _job) = fixture().await;
+    let app = super::super::tests::test_app();
+    let payload = check_payload();
+    Mock::given(method("GET"))
+        .and(path(
+            "/repos/owner/repo/collaborators/maintainer/permission",
+        ))
+        .respond_with(ResponseTemplate::new(502).set_body_json(json!({"message":"upstream"})))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&mock)
+        .await;
+    // An unanswered role lookup is neither a denial nor a durable claim.
+    assert!(check_action(&s, &app, &payload).await.is_err());
+    {
+        let store = s.fixes.lock().await;
+        assert!(store.entries.is_empty());
+        assert!(store.denials.is_empty());
+        assert!(store.attempts.is_empty());
+    }
+    let claims: Vec<(u64, u64, String)> =
+        dashboard::read_json(&s.settings.data_dir, "fix-checks.json").unwrap();
+    assert!(claims.is_empty());
+    let (a, b) = tokio::join!(
+        check_action(&s, &app, &payload),
+        check_action(&s, &app, &payload)
+    );
+    a.unwrap();
+    b.unwrap();
+    let store = s.fixes.lock().await;
+    assert_eq!(store.entries.len(), 1);
+    assert_eq!(store.attempts.len(), 1);
+    let r = &store.entries.values().next().unwrap().record;
+    assert_eq!(
+        r.events
+            .iter()
+            .filter(|e| e.action == "requested")
+            .map(|e| e.count)
+            .sum::<u64>(),
+        1
+    );
+    let claims: Vec<(u64, u64, String)> =
+        dashboard::read_json(&s.settings.data_dir, "fix-checks.json").unwrap();
+    assert_eq!(claims, vec![(1, 17, "maintainer".to_owned())]);
+}
+
+#[tokio::test]
+async fn denied_requests_never_own_pr_status_or_capture_fix_cancel() {
+    let (_data, s, mock, job) = fixture().await;
+    let a = request(&s, "dashboard", "admin", &job, None, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        request(&s, "mention", "outsider", &job, None, false)
+            .await
+            .unwrap_err()
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    let denied = s
+        .fixes
+        .lock()
+        .await
+        .entries
+        .values()
+        .find(|e| e.record.id != a.id)
+        .unwrap()
+        .record
+        .id
+        .clone();
+    change(&s, &denied, |e| {
+        e.record.created_at = "9999-01-01T00:00:00Z".into()
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        s.fixes
+            .lock()
+            .await
+            .status_owner(1, Source::Installed, 7)
+            .unwrap()
+            .record
+            .id,
+        a.id
+    );
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/comments/36/reactions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":45})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    invoke_fix(
+        &s,
+        &fix_comment("@revera-test fix cancel", 36, "maintainer"),
+    )
+    .await;
+    assert_eq!(entry(&s, &a.id).await.unwrap().record.state, "cancelled");
+    assert_eq!(entry(&s, &denied).await.unwrap().record.state, "failed");
+}
+
+#[tokio::test]
+async fn fix_status_and_cancel_work_when_offers_execution_and_review_trigger_are_off() {
+    let (_data, s, mock, job) = fixture().await;
+    let r = request(&s, "dashboard", "admin", &job, None, false)
+        .await
+        .unwrap();
+    {
+        let mut d = s.dashboard.lock().await;
+        d.preferences.fixes.offer = false;
+        d.preferences.fixes.execution = false;
+        d.preferences.default_trigger = dashboard::Trigger::Off;
+    }
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/7/comments"))
+        .and(body_partial_json(json!({"body":format!(
+            "This fix request is awaiting confirmation. [Open it in the dashboard](https://revera.example.com/fixes/{}) to review and confirm it.",
+            r.id
+        )})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":44})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/comments/36/reactions"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id":45})))
+        .expect(1)
+        .mount(&mock)
+        .await;
+    invoke_fix(
+        &s,
+        &fix_comment("@revera-test fix status", 35, "maintainer"),
+    )
+    .await;
+    invoke_fix(
+        &s,
+        &fix_comment("@revera-test fix cancel", 36, "maintainer"),
+    )
+    .await;
+    assert_eq!(entry(&s, &r.id).await.unwrap().record.state, "cancelled");
+    // New requests stay suppressed while fixes are off.
+    invoke_fix(&s, &fix_comment("@revera-test fix", 37, "maintainer")).await;
+    assert_eq!(s.fixes.lock().await.entries.len(), 1);
+}
+
+#[tokio::test]
+async fn delivery_fails_closed_on_retargeted_missing_or_unknown_base_for_legacy_records() {
+    let mut missing = pull(HEAD);
+    missing["base"].as_object_mut().unwrap().remove("ref");
+    assert!(fresh(&missing, HEAD, Some("main")).is_err());
+    assert!(fresh(&missing, HEAD, None).is_ok());
+    for (case, reason) in [
+        ("retargeted", "base branch changed"),
+        ("missing_live", "did not report the PR base branch"),
+        ("unknown", "base branch is unknown"),
+    ] {
+        let (_data, s, mock, job) = fixture().await;
+        let id = ready(&s, &job).await;
+        // Records saved before base_ref existed fall back to the review job.
+        change(&s, &id, |e| e.record.base_ref = None).await.unwrap();
+        let mut pr = pull(HEAD);
+        match case {
+            "retargeted" => pr["base"]["ref"] = json!("release"),
+            "missing_live" => pr = missing.clone(),
+            _ => {
+                s.dashboard
+                    .lock()
+                    .await
+                    .jobs
+                    .get_mut(&job)
+                    .unwrap()
+                    .base_ref = None
+            }
+        }
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr))
+            .with_priority(1)
+            .mount(&mock)
+            .await;
+        let r = publish(&s, &id, "admin", Delivery::DraftPr).await.unwrap();
+        assert_eq!(r.state, "publish_failed", "{case}");
+        assert!(
+            r.reason.as_deref().unwrap_or("").contains(reason),
+            "{case}: {:?}",
+            r.reason
+        );
+        assert!(
+            mock.received_requests()
+                .await
+                .unwrap()
+                .iter()
+                .all(|r| !r.url.path().contains("/git/")),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn generation_uses_current_test_command_and_never_expands_admitted_caps() {
+    let admitted = Policy {
+        test_command: vec!["old".into()],
+        test_timeout_seconds: 60,
+        ..Policy::default()
+    };
+    let mut current = Policy {
+        test_command: vec!["new".into()],
+        test_timeout_seconds: 120,
+        ..Policy::default()
+    };
+    current.limits.attempts = 10;
+    current.limits.max_files = 5;
+    let p = generation_policy(&admitted, &current);
+    assert_eq!(p.test_command, ["new"]);
+    assert_eq!(p.test_timeout_seconds, 120);
+    assert_eq!(p.limits.attempts, admitted.limits.attempts);
+    assert_eq!(p.limits.max_files, 5);
+}
+
+#[tokio::test]
+async fn plan_reports_automatic_draft_publication_only_for_installed_reviews() {
+    for external in [false, true] {
+        let (_data, s, _mock, job) = fixture().await;
+        {
+            let mut d = s.dashboard.lock().await;
+            d.preferences.fixes.require_approval = false;
+            d.preferences.fixes.delivery = Delivery::DraftPr;
+            d.preferences.fixes.external = true;
+            if external {
+                d.jobs.get_mut(&job).unwrap().source = Source::External;
+            }
+        }
+        let (status, plan) = call(
+            s.clone(),
+            reqwest::Method::GET,
+            &format!("/api/fixes/plan?job={job}"),
+            None,
+            false,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            plan["auto_publish_draft_pr"], !external,
+            "external={external}"
+        );
+    }
+}

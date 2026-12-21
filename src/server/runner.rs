@@ -123,10 +123,8 @@ type Log = Arc<Mutex<LogState>>;
 
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 const MAX_LOG_FILE_BYTES: usize = 4 * 1024 * 1024;
-const LINE_TRUNCATED_MARKER: &[u8] = b" [line truncated]\n";
+const LINE_TRUNCATED_MARKER: &str = " [line truncated]\n";
 const LOG_TRUNCATED_MARKER: &[u8] = b"\n[log truncated after 4 MiB]\n";
-const MIN_REDACT_LOOKAHEAD: usize = 4 * 1024;
-const MAX_REDACT_LOOKAHEAD: usize = 64 * 1024;
 const PEM_SCAN_OVERLAP: usize = 128;
 
 impl LogState {
@@ -263,33 +261,24 @@ async fn pump(input: impl AsyncRead + Unpin, log: Log) -> Result<()> {
     let mut reader = BufReader::new(input);
     let mut raw = Vec::new();
     let mut pem = PemTracker::new();
-    let keep_limit = MAX_LOG_LINE_BYTES - LINE_TRUNCATED_MARKER.len();
     loop {
-        let lookahead =
-            crate::redact::max_secret_len().clamp(MIN_REDACT_LOOKAHEAD, MAX_REDACT_LOOKAHEAD);
-        let total =
-            read_bounded_line(&mut reader, &mut raw, keep_limit + lookahead, &mut pem).await?;
+        let total = read_bounded_line(&mut reader, &mut raw, MAX_LOG_LINE_BYTES, &mut pem).await?;
         if total == 0 {
             break;
         }
-        let text: std::borrow::Cow<'_, str> = if pem.line_touched_pem {
-            "[REDACTED]\n".into()
+        // A credential can cross any fixed cut point. Never redact a partial
+        // line or write its prefix; keep draining through the newline instead.
+        let text = if pem.line_touched_pem {
+            "[REDACTED]\n".to_owned()
         } else if total > MAX_LOG_LINE_BYTES {
-            let mut prefix_end = keep_limit.min(raw.len());
-            while prefix_end > 0 && prefix_end < raw.len() && (raw[prefix_end] & 0xC0) == 0x80 {
-                prefix_end -= 1;
-            }
-            let prefix = String::from_utf8_lossy(&raw[..prefix_end]);
-            let tail = String::from_utf8_lossy(&raw[prefix_end..]);
-            let mut combined = String::with_capacity(prefix.len() + tail.len());
-            combined.push_str(&prefix);
-            combined.push_str(&tail);
-            let mut redacted = crate::redact::text_prefix(&combined, prefix.len());
-            redacted.push_str(std::str::from_utf8(LINE_TRUNCATED_MARKER).unwrap());
-            redacted.into()
+            LINE_TRUNCATED_MARKER.to_owned()
         } else {
-            let line = String::from_utf8_lossy(&raw);
-            crate::redact::text(&line).into_owned().into()
+            let line = crate::redact::text(&String::from_utf8_lossy(&raw)).into_owned();
+            if line.len() > MAX_LOG_LINE_BYTES {
+                LINE_TRUNCATED_MARKER.to_owned()
+            } else {
+                line
+            }
         };
         let mut state = log.lock().await;
         state.record_error_line(&text);
@@ -1630,6 +1619,22 @@ fn failure_reason(path: &Path, exit: i32) -> String {
 #[cfg(test)]
 mod git_retry_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn oversized_log_line_never_exposes_a_partial_credential() {
+        let dir = tempfile::tempdir().unwrap();
+        let log = Arc::new(Mutex::new(LogState::from_std(
+            crate::fsutil::create_private(dir.path(), "log.txt").unwrap(),
+        )));
+        let input = format!(
+            "error: credential-prefix{}\nnext line\n",
+            "z".repeat(3 * MAX_LOG_LINE_BYTES)
+        );
+        pump(input.as_bytes(), log.clone()).await.unwrap();
+        log.lock().await.flush().await.unwrap();
+        let text = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
+        assert_eq!(text, format!("{LINE_TRUNCATED_MARKER}next line\n"));
+    }
 
     #[tokio::test]
     async fn fetch_retries_transient_and_permanent_failures() {

@@ -546,7 +546,6 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
     }
     let mut accounts = discover(server, &app).await?;
     let mut inventory = BTreeMap::new();
-    let mut listed_repo_ids = BTreeSet::new();
     let mut installed = 0;
     for installation in &mut accounts.installations {
         if !installation.allowed || installation.suspended {
@@ -630,12 +629,42 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
             let repo = match Repo::parse(&value, id) {
                 Ok(repo) => repo,
                 Err(error) => {
-                    if let Some(repo_id) = value["id"].as_u64() {
-                        listed_repo_ids.insert(repo_id);
-                    }
                     tracing::warn!(
                         "reconcile skipping malformed repo payload: {}",
                         crate::redact::diagnostic(&format!("{error:#}"))
+                    );
+                    // GitHub still lists this ID, so a known repository of this
+                    // installation and account keeps its last inventory entry
+                    // instead of being removed; anything else is dropped.
+                    let Some(previous) =
+                        value["id"].as_u64().and_then(|repo_id| known.get(&repo_id))
+                    else {
+                        continue;
+                    };
+                    if previous.installation != Some(id)
+                        || !previous.full_name.split('/').next().is_some_and(|owner| {
+                            owner.eq_ignore_ascii_case(&installation.account.login)
+                        })
+                    {
+                        continue;
+                    }
+                    let existing = server
+                        .dashboard
+                        .lock()
+                        .await
+                        .repos
+                        .get(&previous.full_name)
+                        .filter(|info| info.repo.id == previous.id)
+                        .cloned();
+                    inventory.insert(
+                        previous.full_name.clone(),
+                        existing.unwrap_or_else(|| super::dashboard::RepoInfo {
+                            repo: previous.clone(),
+                            private: false,
+                            html_url: format!("https://github.com/{}", previous.full_name),
+                            has_override: false,
+                            open_prs: None,
+                        }),
                     );
                     continue;
                 }
@@ -653,7 +682,6 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
                 );
                 continue;
             }
-            listed_repo_ids.insert(repo.id);
             let repo_result: Result<super::dashboard::RepoInfo> = async {
                 if let Some(previous) = known.get(&repo.id)
                     && previous.full_name != repo.full_name
@@ -864,10 +892,7 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
     }
     let removed: Vec<_> = known
         .into_values()
-        .filter(|repo| {
-            !listed_repo_ids.contains(&repo.id)
-                && !inventory.values().any(|info| info.repo.id == repo.id)
-        })
+        .filter(|repo| !inventory.values().any(|info| info.repo.id == repo.id))
         .collect();
     // The per-repository retry above never runs on an empty inventory.
     if server
@@ -887,11 +912,7 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
         }
         server.remove_repo(repo).await?;
     }
-    let retained_ids: BTreeSet<u64> = inventory
-        .values()
-        .map(|info| info.repo.id)
-        .chain(listed_repo_ids)
-        .collect();
+    let retained_ids: BTreeSet<u64> = inventory.values().map(|info| info.repo.id).collect();
     // Re-check installation_epoch atomically under both live inventory locks
     // (consistent lock order: installations -> dashboard) so a concurrent
     // removal or suspension webhook cannot be overwritten by a stale snapshot.

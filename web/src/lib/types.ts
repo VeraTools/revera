@@ -534,6 +534,7 @@ export interface FixRecord {
     }[];
     bytes: number;
     sha256?: string;
+    redacted?: boolean;
     warnings: string[];
     errors: string[];
   } | null;

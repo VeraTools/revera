@@ -136,6 +136,7 @@ impl StateFinding {
             end_line: self.end_line,
             title: crate::redact::text(&self.title).into_owned(),
             posted: self.posted,
+            reopened: self.reopened,
             defect_key,
             severity: self.severity,
             claim: redact_and_clip(&self.claim),

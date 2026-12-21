@@ -124,16 +124,20 @@ pub(super) struct StageKey {
     config_hash: Option<[u8; 32]>,
 }
 
-fn config_file_hash(path: &std::path::Path) -> Option<[u8; 32]> {
-    let bytes = std::fs::read(path).ok()?;
-    Some(Sha256::digest(&bytes).into())
-}
-
 async fn stage(server: &Server) -> &'static str {
     let app_present = server.setup.lock().await.app.is_some();
     if !app_present {
         return "create_app";
     }
+    // Read once, off the dashboard lock: the hash keys the cache and the same
+    // bytes feed `compute_stage` on a miss.
+    let yaml = tokio::fs::read(&server.config)
+        .await
+        .ok()
+        .and_then(|bytes| String::from_utf8(bytes).ok());
+    let config_hash = yaml
+        .as_deref()
+        .map(|yaml| Sha256::digest(yaml.as_bytes()).into());
     let key = {
         let dashboard = server.dashboard.lock().await;
         if dashboard.preferences.admins.is_empty() {
@@ -162,7 +166,7 @@ async fn stage(server: &Server) -> &'static str {
             health_generation: dashboard.health_generation,
             health_ok_mask: mask,
             secrets_len: dashboard.secrets.len(),
-            config_hash: config_file_hash(&server.config),
+            config_hash,
         }
     };
     if let Some((cached_key, cached_stage)) = server.stage_cache.lock().await.as_ref()
@@ -170,23 +174,23 @@ async fn stage(server: &Server) -> &'static str {
     {
         return cached_stage;
     }
-    let computed = compute_stage(server).await;
+    let computed = compute_stage(server, yaml.as_deref()).await;
     *server.stage_cache.lock().await = Some((key, computed));
     computed
 }
 
-async fn compute_stage(server: &Server) -> &'static str {
-    let Ok(yaml) = std::fs::read_to_string(&server.config) else {
+async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
+    let Some(yaml) = yaml else {
         return "configure";
     };
     let mut dashboard = server.dashboard.lock().await;
     if dashboard
-        .sync_health(&server.settings.data_dir, Some(&yaml), &server.session_key)
+        .sync_health(&server.settings.data_dir, Some(yaml), &server.session_key)
         .is_err()
     {
         return "configure";
     }
-    let Ok(config) = dashboard.validate(&yaml) else {
+    let Ok(config) = dashboard.validate(yaml) else {
         return "configure";
     };
     let roles = required_roles(&config);
@@ -1240,13 +1244,7 @@ async fn repos(State(server): State<Arc<Server>>) -> Json<Value> {
     let ready_flags: Vec<bool> = tokio::task::spawn_blocking(move || {
         names
             .into_iter()
-            .map(|name| {
-                data_dir
-                    .join("repos")
-                    .join(&name)
-                    .join(".vera/vectors.manifest")
-                    .exists()
-            })
+            .map(|name| crate::vera::VeraClient::is_index_ready(&data_dir.join("repos").join(name)))
             .collect()
     })
     .await
@@ -1594,6 +1592,12 @@ async fn server_settings(
     }
     if let Some(fixes) = &payload.fixes {
         fixes.validate().map_err(invalid)?;
+    }
+    if payload.admins.as_ref().is_some_and(Vec::is_empty) {
+        return Err(Error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "at least one administrator login is required".into(),
+        ));
     }
     if payload
         .admins
@@ -2069,17 +2073,16 @@ async fn events(
                 _ = stopping.changed() => return None,
                 received = rx.recv() => received,
             };
+            let dashboard = server.dashboard.lock().await;
+            if session.exp <= crate::timeutil::now_unix()
+                || session.epoch < auth::min_session_epoch(&server, &session.user.login)
+                || !dashboard.preferences.admin(&session.user.login)
+            {
+                return None;
+            }
+            drop(dashboard);
             match received {
                 Ok((name, mut value)) => {
-                    let min_epoch = auth::min_session_epoch(&server, &session.user.login);
-                    let dashboard = server.dashboard.lock().await;
-                    if session.exp <= crate::timeutil::now_unix()
-                        || session.epoch < min_epoch
-                        || !dashboard.preferences.admin(&session.user.login)
-                    {
-                        return None;
-                    }
-                    drop(dashboard);
                     crate::redact::json(&mut value);
                     let event = Event::default().event(name).json_data(value).unwrap();
                     Some((Ok(event), (rx, stopping, server, session)))
