@@ -1022,7 +1022,8 @@ async fn rerun(
             .map(output)
             .map_err(|error| Error(error.status, error.message));
     }
-    let repo = repo(&server, &job.repo).await?;
+    let (owner, name) = job.repo.split_once('/').ok_or_else(missing)?;
+    let (_app, repo) = server.installed_repo(owner, name).await?;
     submit_review(&server, repo, number, "rerun", input.and_then(|v| v.0.mode)).await
 }
 async fn cancel(State(server): State<Arc<Server>>, Path(id): Path<String>) -> ApiResult {
@@ -1262,8 +1263,7 @@ async fn pulls(
     State(server): State<Arc<Server>>,
     Path((owner, name)): Path<(String, String)>,
 ) -> ApiResult {
-    let repo = repo(&server, &format!("{owner}/{name}")).await?;
-    let app = server.setup.lock().await.app.clone().ok_or_else(missing)?;
+    let (app, repo) = server.installed_repo(&owner, &name).await?;
     let token = server
         .api
         .installation_token(
@@ -1305,7 +1305,7 @@ async fn review(
     Path((owner, name, number)): Path<(String, String, u64)>,
     input: Option<Json<ReviewRequest>>,
 ) -> ApiResult {
-    let repo = repo(&server, &format!("{owner}/{name}")).await?;
+    let (_app, repo) = server.installed_repo(&owner, &name).await?;
     submit_review(
         &server,
         repo,

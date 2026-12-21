@@ -476,11 +476,13 @@ async fn execute_external(
         bail!("external targets support reviews only");
     };
     let yaml = server.config_yaml()?.context(UNCONFIGURED)?;
-    let (cfg, env) = {
+    let (cfg, git_env, review_env) = {
         let dashboard = server.dashboard.lock().await;
         let cfg = dashboard.parse(&yaml)?;
         cfg.check_trust(true)?;
-        let mut env = anonymous_env(&server.settings.data_dir, job.repo.id);
+        // Keep anonymous git subprocesses completely free of model/search credentials.
+        let git_env = anonymous_env(&server.settings.data_dir, job.repo.id);
+        let mut review_env = git_env.clone();
         let routes = [&cfg.models.investigator, cfg.effective_validator()]
             .into_iter()
             .chain(cfg.models.lead.iter())
@@ -511,10 +513,10 @@ async fn execute_external(
             .is_ok()
                 && let Some(value) = dashboard.env(&name)
             {
-                env.push((name, value));
+                review_env.push((name, value));
             }
         }
-        (cfg, env)
+        (cfg, git_env, review_env)
     };
     if cfg.vera.executable.contains('/') && !Path::new(&cfg.vera.executable).is_absolute() {
         bail!("external reviews require a trusted absolute Vera executable or PATH name");
@@ -534,7 +536,7 @@ async fn execute_external(
         *number,
         pr["head"]["sha"].as_str().context("missing head")?,
         pr["base"]["sha"].as_str().context("missing base")?,
-        &env,
+        &git_env,
         log.clone(),
     )
     .await?;
@@ -550,7 +552,7 @@ async fn execute_external(
     let mut command = server.runner.command();
     command
         .env_clear()
-        .envs(env)
+        .envs(review_env)
         .current_dir(&ws)
         .stdin(Stdio::null())
         .arg("review")
@@ -577,11 +579,51 @@ async fn execute_external(
     if let Some(profile) = job.mode.profile() {
         command.arg("--profile").arg(profile);
     }
-    review_playbook(server, &mut command)?;
+    review_playbook_snapshot(server, execution.report.parent().unwrap(), &mut command).await?;
     logged(&mut command, log).await
 }
 
+/// Snapshot operator playbook files under the server's playbook lock so concurrent
+/// edits or deletions cannot produce torn reads or ENOENT in the review child.
+async fn review_playbook_snapshot(
+    server: &Server,
+    job_dir: &Path,
+    command: &mut Command,
+) -> Result<()> {
+    let _guard = server.playbook.lock().await;
+    let dir = server.settings.data_dir.join("playbook");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() => {
+            let overrides = crate::playbook::Overrides::load(&dir, None)
+                .context("load server review playbook")?;
+            crate::playbook::Playbook::from_overrides(&overrides)
+                .context("validate server review playbook")?;
+            let snapshot_dir = job_dir.join("playbook");
+            crate::fsutil::ensure_dir(job_dir, Path::new("playbook"))?;
+            if let Some(reviewer) = &overrides.reviewer {
+                crate::fsutil::write_atomic_in(&snapshot_dir, "reviewer.md", reviewer.as_bytes())?;
+            }
+            if !overrides.skills.is_empty() {
+                let skills_dir = crate::fsutil::ensure_dir(&snapshot_dir, Path::new("skills"))?;
+                for (name, content) in &overrides.skills {
+                    crate::fsutil::write_atomic_in(
+                        &skills_dir,
+                        &format!("{name}.md"),
+                        content.as_bytes(),
+                    )?;
+                }
+            }
+            command.arg("--playbook-dir").arg(snapshot_dir);
+        }
+        Ok(_) => anyhow::bail!("server playbook root must be a real directory, not a symlink"),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("read server playbook directory"),
+    }
+    Ok(())
+}
+
 /// Both review launch paths use operator files; index commands never do.
+#[cfg(test)]
 pub(super) fn review_playbook(server: &Server, command: &mut Command) -> Result<()> {
     let dir = server.settings.data_dir.join("playbook");
     match std::fs::symlink_metadata(&dir) {
@@ -794,7 +836,8 @@ async fn execute(
             if let Some(profile) = job.mode.profile() {
                 command.arg("--profile").arg(profile);
             }
-            review_playbook(server, &mut command)?;
+            review_playbook_snapshot(server, execution.report.parent().unwrap(), &mut command)
+                .await?;
             let preference = server
                 .dashboard
                 .lock()
@@ -1074,6 +1117,10 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
     crate::fsutil::check_regular_target(&event)?;
     if event.exists() {
         std::fs::remove_file(event)?;
+    }
+    let playbook_snapshot = dir.join("playbook");
+    if std::fs::symlink_metadata(&playbook_snapshot).is_ok_and(|meta| meta.file_type().is_dir()) {
+        let _ = std::fs::remove_dir_all(&playbook_snapshot);
     }
     server.prune_jobs().await?;
     Ok(())

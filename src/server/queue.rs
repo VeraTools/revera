@@ -119,8 +119,9 @@ pub struct Queue {
 impl Queue {
     pub fn review_admission(&mut self, key: Key) -> ReviewAdmission {
         self.admissions.retain(|_, token| token.strong_count() > 0);
-        self.observations
-            .retain(|key, _| self.admissions.contains_key(&(key.0, 0, key.2)));
+        self.observations.retain(|key, _| {
+            self.admissions.contains_key(&(key.0, 0, key.2)) || self.admissions.contains_key(key)
+        });
         let token = self.admissions.entry(key).or_default();
         let current = token.upgrade().unwrap_or_else(|| {
             let current = Arc::new(());
@@ -140,21 +141,24 @@ impl Queue {
                 .admissions
                 .get(&admission.key)
                 .is_some_and(|current| current.ptr_eq(&Arc::downgrade(&admission.token)))
-            && (admission.key.1 != 0
-                || self
-                    .observations
-                    .get(&key)
-                    .is_none_or(|at| *at <= admission.observed_at))
+            && self
+                .observations
+                .get(&key)
+                .is_none_or(|at| *at <= admission.observed_at)
     }
 
-    /// Expire only this PR's candidates in in-flight listings, including PRs
-    /// absent when the listing began. Other PRs and index jobs remain eligible.
+    /// Expire only this PR's candidates in in-flight listings and single-PR lookups,
+    /// including PRs absent when the listing began. Other PRs and index jobs remain eligible.
     pub fn observe_pull(&mut self, key: Key) {
-        if self
+        let tracked_listing = self
             .admissions
             .get(&(key.0, 0, key.2))
-            .is_some_and(|token| token.strong_count() > 0)
-        {
+            .is_some_and(|token| token.strong_count() > 0);
+        let tracked_pr = self
+            .admissions
+            .get(&key)
+            .is_some_and(|token| token.strong_count() > 0);
+        if tracked_listing || tracked_pr {
             self.observation_sequence += 1;
             self.observations.insert(key, self.observation_sequence);
         }

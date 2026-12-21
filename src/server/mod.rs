@@ -260,6 +260,44 @@ impl Server {
         self.allowed_account(app, owner, None).await
     }
 
+    /// Unified installed-repository lookup and authorization gate across API,
+    /// pulls, and guidance endpoints.
+    async fn installed_repo(
+        &self,
+        owner: &str,
+        name: &str,
+    ) -> std::result::Result<(app::App, events::Repo), api::Error> {
+        let missing = || api::Error(StatusCode::NOT_FOUND, "not found".into());
+        let repo = self
+            .dashboard
+            .lock()
+            .await
+            .repos
+            .get(&format!("{owner}/{name}"))
+            .map(|r| r.repo.clone())
+            .ok_or_else(missing)?;
+        let app = self.setup.lock().await.app.clone().ok_or_else(missing)?;
+        if repo.source() != events::Source::Installed
+            || !self
+                .allowed_owner(&app, repo.full_name.split('/').next().unwrap_or(""))
+                .await
+        {
+            return Err(missing());
+        }
+        let installations = self.installations.lock().await;
+        // Before initial discovery, the persisted inventory is the known installation set.
+        let allowed = installations.install_url.is_empty()
+            || installations
+                .installations
+                .iter()
+                .any(|i| i.id == repo.installation && i.allowed && !i.suspended);
+        drop(installations);
+        if !allowed {
+            return Err(missing());
+        }
+        Ok((app, repo))
+    }
+
     async fn allowed_account(&self, app: &app::App, owner: &str, id: Option<u64>) -> bool {
         let dashboard = self.dashboard.lock().await;
         let preferences = &dashboard.preferences;

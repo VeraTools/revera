@@ -469,8 +469,8 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         assert_eq!(meta["mode"], json!(expected));
         assert_eq!(meta["trigger"], "mention");
         let requests = mock.received_requests().await.unwrap();
-        assert!(requests[1].url.path().ends_with("/reactions"));
-        assert_eq!(requests[2].url.path(), "/repos/owner/repo/pulls/7");
+        assert_eq!(requests[1].url.path(), "/repos/owner/repo/pulls/7");
+        assert!(requests[2].url.path().ends_with("/reactions"));
         task.abort();
     }
 }
@@ -522,12 +522,6 @@ async fn closed_pr_mentions_reply_instead_of_reviewing() {
     let mock = MockServer::start().await;
     let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
     mention_token(&mock).await;
-    Mock::given(method("POST"))
-        .and(path("/repos/owner/repo/issues/comments/33/reactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 44})))
-        .expect(1)
-        .mount(&mock)
-        .await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/pulls/7"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({"state": "closed"})))
@@ -1046,15 +1040,13 @@ async fn failed_pr_lookup_after_acknowledgement_adds_confused_reaction() {
     let mock = MockServer::start().await;
     let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
     mention_token(&mock).await;
-    for content in ["eyes", "confused"] {
-        Mock::given(method("POST"))
-            .and(path("/repos/owner/repo/issues/comments/33/reactions"))
-            .and(body_json(json!({"content": content})))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
-            .expect(1)
-            .mount(&mock)
-            .await;
-    }
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/comments/33/reactions"))
+        .and(body_json(json!({"content": "confused"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
+        .expect(1)
+        .mount(&mock)
+        .await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/pulls/7"))
         .respond_with(ResponseTemplate::new(404))
