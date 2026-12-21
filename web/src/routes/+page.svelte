@@ -15,7 +15,8 @@
   let ready = $state(false);
   let error = $state('');
   let mounted = false;
-  let lastEvent: unknown;
+  let generation = 0;
+  let lastEvent: unknown = live.job;
   let lastResync = live.resync;
   const windowStats = $derived(period === '7d' ? overview?.last_7d : overview?.last_24h);
   const partialHistory = $derived(
@@ -63,11 +64,14 @@
       : [],
   );
   async function load() {
+    const current = ++generation;
     try {
-      overview = await api.overview();
+      const next = await api.overview();
+      if (current !== generation) return;
+      overview = next;
       error = '';
     } catch (cause) {
-      error = errorMessage(cause);
+      if (current === generation) error = errorMessage(cause);
     }
   }
   onMount(() => {

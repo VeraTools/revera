@@ -57,17 +57,40 @@
     const current = ++generation;
     loading = true;
     try {
-      const result = await api.jobs({
-        repo,
-        status,
-        kind,
-        q,
-        ...(limitOverride ? { limit: String(limitOverride) } : {}),
-        ...(more && next ? { before: next } : {}),
-      });
-      if (current !== generation) return;
-      jobs = more ? [...jobs, ...result.jobs] : result.jobs;
-      next = result.next;
+      const target = !more && limitOverride ? limitOverride : 25;
+      if (more || target <= 500) {
+        const result = await api.jobs({
+          repo,
+          status,
+          kind,
+          q,
+          ...(limitOverride ? { limit: String(limitOverride) } : {}),
+          ...(more && next ? { before: next } : {}),
+        });
+        if (current !== generation) return;
+        jobs = more ? [...jobs, ...result.jobs] : result.jobs;
+        next = result.next;
+      } else {
+        const collected: JobSummary[] = [];
+        let cursor: string | undefined;
+        while (collected.length < target) {
+          const batch = Math.min(500, target - collected.length);
+          const result = await api.jobs({
+            repo,
+            status,
+            kind,
+            q,
+            limit: String(batch),
+            ...(cursor ? { before: cursor } : {}),
+          });
+          if (current !== generation) return;
+          collected.push(...result.jobs);
+          cursor = result.next;
+          if (!cursor || !result.jobs.length) break;
+        }
+        jobs = collected;
+        next = cursor;
+      }
       error = '';
     } catch (cause) {
       if (current === generation) error = errorMessage(cause);

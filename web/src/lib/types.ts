@@ -533,7 +533,6 @@ export interface FixRecord {
       deletions: number;
     }[];
     bytes: number;
-    sha256?: string;
     warnings: string[];
     errors: string[];
   } | null;

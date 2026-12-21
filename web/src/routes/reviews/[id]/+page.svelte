@@ -24,6 +24,7 @@
   let rerunId = $state('');
   let generation = 0;
   let logGeneration = 0;
+  let repoLookupFor = '';
   let repository = $state<Repository>();
   let reviewMode = $state<ReviewMode | ''>('');
   let now = $state(Date.now());
@@ -72,10 +73,12 @@
   };
   const roleLabel = (role: string) => role[0].toUpperCase() + role.slice(1);
   async function loadRepository(repo: string) {
+    repoLookupFor = repo;
     try {
       const match = (await api.repos()).find((item) => item.full_name === repo);
       if (detail?.job.repo === repo) repository = match;
     } catch (cause) {
+      if (repoLookupFor === repo) repoLookupFor = '';
       if (detail?.job.repo === repo) notice.failure(errorMessage(cause));
     }
   }
@@ -84,6 +87,7 @@
     if (detail?.job.id !== id) {
       detail = undefined;
       repository = undefined;
+      repoLookupFor = '';
       reviewMode = '';
       rerunId = '';
       showRaw = false;
@@ -91,7 +95,8 @@
     try {
       const result = await api.job(id, showDiagnostics);
       if (current === generation) {
-        if (!repository && result.job.source !== 'external') void loadRepository(result.job.repo);
+        if (!repository && repoLookupFor !== result.job.repo && result.job.source !== 'external')
+          void loadRepository(result.job.repo);
         detail = result;
         notice.state.error = '';
       }
@@ -121,20 +126,23 @@
   });
   async function action(which: 'rerun' | 'cancel') {
     if (!detail) return;
+    const jobId = detail.job.id;
     busy = true;
     try {
       if (which === 'rerun') {
-        const result = await api.rerun(detail.job.id, reviewMode || null);
+        const result = await api.rerun(jobId, reviewMode || null);
+        if (page.params.id !== jobId) return;
         rerunId = result.id;
       } else {
-        await api.cancel(detail.job.id);
+        await api.cancel(jobId);
+        if (page.params.id !== jobId) return;
       }
       notice.success(
         which === 'rerun' ? 'A new review has been queued.' : 'The job has been cancelled.',
       );
-      await load(detail.job.id);
+      await load(jobId);
     } catch (cause) {
-      notice.failure(errorMessage(cause));
+      if (page.params.id === jobId) notice.failure(errorMessage(cause));
     } finally {
       busy = false;
     }

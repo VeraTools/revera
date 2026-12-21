@@ -23,6 +23,7 @@
   );
   async function load(job: string, ids?: string[]) {
     const current = ++loadGeneration;
+    revision++;
     clearTimeout(selectTimer);
     selectionBusy = false;
     plan = undefined;
@@ -52,6 +53,7 @@
     return () => {
       clearTimeout(selectTimer);
       loadGeneration++;
+      revision++;
     };
   });
   function select(id: string, checked: boolean) {
@@ -122,7 +124,7 @@
       <div class="notice" role="note">
         Revera prepares a minimal patch in an isolated sandbox, checks it, and asks an independent
         verifier to inspect the result. {autoPublishesDraftPr
-          ? 'Automatic draft pull request delivery is enabled for this repository: a ready preview will publish as a draft PR without further approval.'
+          ? 'Automatic draft pull request delivery is enabled for this repository. Eligible ready previews may publish as draft PRs without further approval.'
           : 'Generation does not write to GitHub. Publishing from this flow requires your approval.'}
       </div>
       <div class="section-heading">

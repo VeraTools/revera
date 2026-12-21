@@ -20,6 +20,7 @@
   let autoPublishDraftPr = $state(false);
   let generation = 0;
   const liveFix = $derived(live.fix);
+  let seenLiveFix = live.fix;
   let seenResync = live.resync;
   const running = $derived(
     !!detail &&
@@ -73,8 +74,10 @@
     if (id) untrack(() => void load(id));
   });
   $effect(() => {
+    const event = liveFix;
     const resync = live.resync;
-    if (liveFix?.id === page.params.id || resync !== seenResync) {
+    if ((event?.id === page.params.id && event !== seenLiveFix) || resync !== seenResync) {
+      seenLiveFix = event;
       seenResync = resync;
       if (page.params.id) untrack(() => void load(page.params.id!));
     }
@@ -101,11 +104,7 @@
         detail.fix.id,
         which,
         which === 'approve'
-          ? {
-              delivery,
-              attempt: detail.fix.attempt,
-              ...(detail.fix.patch?.sha256 ? { patch_sha256: detail.fix.patch.sha256 } : {}),
-            }
+          ? { delivery }
           : which === 'confirm'
             ? { once: !executionEnabled && once }
             : which === 'regenerate'

@@ -62,7 +62,7 @@
       return '';
     }
   }
-  function setBaseUrl(value: string) {
+  function commitBaseUrl(value: string) {
     const previousKey = keyName;
     config.set([...path, 'base_url'], value);
     // Switching the validator to a different endpoint origin must not silently reuse
@@ -123,7 +123,8 @@
         id={`${id}-endpoint`}
         type="url"
         value={config.get([...path, 'base_url'], '')}
-        oninput={(event) => setBaseUrl(event.currentTarget.value)}
+        oninput={(event) => config.set([...path, 'base_url'], event.currentTarget.value)}
+        onchange={(event) => commitBaseUrl(event.currentTarget.value)}
         placeholder="https://api.example.com/v1"
       />
       {#if compact || retrieval}<small>Use HTTPS. Local endpoints can use HTTP.</small>{/if}

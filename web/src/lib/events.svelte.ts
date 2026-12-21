@@ -34,20 +34,18 @@ export function connectEvents() {
     };
   }
   const source = new EventSource('/api/events');
-  let openedOnce = false;
   let disconnected = false;
   source.onopen = () => {
     live.connected = true;
-    if (openedOnce && disconnected) {
+    if (disconnected) {
       live.resync += 1;
       live.repos += 1;
     }
-    openedOnce = true;
     disconnected = false;
   };
   source.onerror = () => {
     live.connected = false;
-    if (openedOnce) disconnected = true;
+    disconnected = true;
   };
   source.addEventListener('job', (event) => {
     try {

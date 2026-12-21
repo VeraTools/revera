@@ -1388,8 +1388,8 @@ async fn config(State(server): State<Arc<Server>>, Json(input): Json<Yaml>) -> A
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ServerSettingsInput {
-    admins: Vec<String>,
-    allowed_owners: Vec<String>,
+    admins: Option<Vec<String>>,
+    allowed_owners: Option<Vec<String>>,
     owner_accounts: std::collections::BTreeMap<String, u64>,
     revoked_owners: Vec<String>,
     revoked_owner_ids: std::collections::BTreeSet<u64>,
@@ -1413,7 +1413,11 @@ async fn server_settings(
     if let Some(fixes) = &payload.fixes {
         fixes.validate().map_err(invalid)?;
     }
-    if payload.admins.iter().any(|name| name.trim().is_empty()) {
+    if payload
+        .admins
+        .as_ref()
+        .is_some_and(|admins| admins.iter().any(|name| name.trim().is_empty()))
+    {
         return Err(Error(
             StatusCode::UNPROCESSABLE_ENTITY,
             "administrator logins must not be blank".into(),
@@ -1442,8 +1446,10 @@ async fn server_settings(
         }
     });
     let mut input = Preferences {
-        admins: payload.admins,
-        allowed_owners: payload.allowed_owners,
+        admins: payload.admins.unwrap_or_else(|| previous.admins.clone()),
+        allowed_owners: payload
+            .allowed_owners
+            .unwrap_or_else(|| previous.allowed_owners.clone()),
         owner_accounts: previous.owner_accounts.clone(),
         revoked_owners: previous.revoked_owners.clone(),
         revoked_owner_ids: previous.revoked_owner_ids.clone(),

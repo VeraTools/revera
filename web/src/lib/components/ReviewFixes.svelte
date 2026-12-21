@@ -10,6 +10,7 @@
   let error = $state('');
   let generation = 0;
   const liveFix = $derived(live.fix?.review_job === job.id ? live.fix : undefined);
+  let seenLiveFix = live.fix;
   let seenResync = live.resync;
   async function load(id: string) {
     const current = ++generation;
@@ -28,8 +29,10 @@
     untrack(() => void load(id));
   });
   $effect(() => {
+    const event = liveFix;
     const resync = live.resync;
-    if (liveFix || resync !== seenResync) {
+    if ((event && event !== seenLiveFix) || resync !== seenResync) {
+      seenLiveFix = event;
       seenResync = resync;
       untrack(() => void load(job.id));
     }

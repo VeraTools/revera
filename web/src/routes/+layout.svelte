@@ -158,8 +158,10 @@
         <DropdownMenu.Root>
           <DropdownMenu.Trigger
             class="user-menu"
-            aria-label={`Account menu for ${session.user?.login || 'administrator'}`}
-            title={session.user?.login}
+            aria-label={collapsed
+              ? `${session.user?.login ? `${session.user.login}, Administrator` : 'Administrator'} · Account menu`
+              : undefined}
+            title={collapsed ? session.user?.login || 'Administrator' : undefined}
             ><img src={session.user?.avatar_url} alt="" width="30" height="30" /><span
               class="sidebar-label user-copy"
               ><strong>{session.user?.login}</strong><span>Administrator</span></span

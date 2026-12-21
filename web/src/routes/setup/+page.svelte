@@ -45,7 +45,7 @@
   let tests = $state<Partial<Record<Role, TestResult>>>({});
   let testedYaml = $state('');
   let apiRerankerInitialized = false;
-  let loadingSession = false;
+  let inflightLoad: Promise<void> | null = null;
   let capturedToken = $state('');
   const step = $derived(session ? Math.max(0, stages.indexOf(session.setup.stage)) : 0);
   const setupToken = $derived(capturedToken || page.url.searchParams.get('token') || '');
@@ -69,57 +69,65 @@
       (!embeddingRequired || tests.embedding?.ok),
   );
   const testRoles: Role[] = ['investigator', 'validator', 'embedding'];
-  async function load() {
-    if (loadingSession) return;
-    loadingSession = true;
-    try {
-      const urlToken = page.url.searchParams.get('token');
-      if (urlToken) {
-        capturedToken = urlToken;
-        if (typeof window !== 'undefined') {
-          const clean = new URL(window.location.href);
-          clean.searchParams.delete('token');
-          window.history.replaceState(window.history.state, '', clean.toString());
-        }
-      }
-      session = await api.session();
-      error = '';
-      if (session.setup.stage === 'done' && page.url.searchParams.get('stage') !== 'configure') {
-        await goto('/');
-        return;
-      }
-      if (session.setup.stage === 'create_app') {
-        const parts = new URL(session.setup.public_url).hostname.split('.');
-        const host = parts.find((part) => part !== 'revera' && part !== 'www') || 'review';
-        name = `revera-${host}`.slice(0, 34);
-      }
-      if (session.authenticated) {
-        installUrl = (await api.overview()).app.install_url;
-        if (session.setup.stage === 'install') {
-          try {
-            accounts = await api.installations();
-          } catch {
-            /* Keep waiting if GitHub installation listing is temporarily unavailable. */
+  async function load(background = false) {
+    while (inflightLoad) {
+      if (background) return;
+      await inflightLoad;
+    }
+    const run = (async () => {
+      try {
+        const urlToken = page.url.searchParams.get('token');
+        if (urlToken) {
+          capturedToken = urlToken;
+          if (typeof window !== 'undefined') {
+            const clean = new URL(window.location.href);
+            clean.searchParams.delete('token');
+            window.history.replaceState(window.history.state, '', clean.toString());
           }
         }
-        if (session.setup.stage === 'configure' && !config) {
-          const data = await api.settings();
-          config = new ConfigDocument(data.yaml);
-          secrets = data.secrets;
-          separateValidator = config.has(['models', 'validator']);
-          initializeApiReranker();
+        session = await api.session();
+        if (!background) error = '';
+        if (session.setup.stage === 'done' && page.url.searchParams.get('stage') !== 'configure') {
+          await goto('/');
+          return;
         }
+        if (session.setup.stage === 'create_app') {
+          const parts = new URL(session.setup.public_url).hostname.split('.');
+          const host = parts.find((part) => part !== 'revera' && part !== 'www') || 'review';
+          name = `revera-${host}`.slice(0, 34);
+        }
+        if (session.authenticated) {
+          installUrl = (await api.overview()).app.install_url;
+          if (session.setup.stage === 'install') {
+            try {
+              accounts = await api.installations();
+            } catch {
+              /* Keep waiting if GitHub installation listing is temporarily unavailable. */
+            }
+          }
+          if (session.setup.stage === 'configure' && !config) {
+            const data = await api.settings();
+            config = new ConfigDocument(data.yaml);
+            secrets = data.secrets;
+            separateValidator = config.has(['models', 'validator']);
+            initializeApiReranker();
+          }
+        }
+      } catch (cause) {
+        if (!background) error = errorMessage(cause);
       }
-    } catch (cause) {
-      error = errorMessage(cause);
+    })();
+    inflightLoad = run;
+    try {
+      await run;
     } finally {
-      loadingSession = false;
+      if (inflightLoad === run) inflightLoad = null;
     }
   }
   onMount(() => {
     void initialize();
     const timer = setInterval(() => {
-      if (session?.setup.stage === 'install' && !loadingSession) void load();
+      if (session?.setup.stage === 'install' && !inflightLoad) void load(true);
     }, 4000);
     return () => clearInterval(timer);
   });
@@ -139,9 +147,9 @@
     busy = `approve:${login}`;
     error = '';
     try {
-      await api.owner(login, true);
-      await api.reconcileInstallations();
+      const result = await api.owner(login, true);
       await load();
+      if (result.warning) error = result.warning;
     } catch (cause) {
       error = errorMessage(cause);
     } finally {

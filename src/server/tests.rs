@@ -1207,6 +1207,30 @@ async fn repository_guidance_patch_validates_trims_and_resets() {
         notes.starts_with("key ") && !notes.ends_with(' '),
         "{notes}"
     );
+    // Partial PUT omitting admins and allowed_owners preserves saved values.
+    {
+        let mut d = server.dashboard.lock().await;
+        d.preferences.admins = vec!["admin".into()];
+        d.preferences.allowed_owners = vec!["owner".into()];
+    }
+    assert_eq!(
+        client
+            .put(&settings)
+            .header("Cookie", &cookie)
+            .header("X-Revera-CSRF", &csrf)
+            .json(&json!({"review_drafts": true}))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let after: dashboard::Preferences =
+        serde_json::from_str(&std::fs::read_to_string(data.path().join("settings.json")).unwrap())
+            .unwrap();
+    assert_eq!(after.admins, vec!["admin"]);
+    assert_eq!(after.allowed_owners, vec!["owner"]);
+    assert!(after.review_drafts);
     task.abort();
 }
 

@@ -118,8 +118,9 @@
     savedServer = JSON.stringify(editable);
   }
   function readTab() {
-    const requested = page.url.searchParams.get('tab');
-    if (requested && tabs.some((item) => item.toLowerCase() === requested)) tab = requested;
+    const url = typeof window !== 'undefined' ? new URL(window.location.href) : page.url;
+    const requested = url.searchParams.get('tab');
+    tab = requested && tabs.some((item) => item.toLowerCase() === requested) ? requested : 'models';
   }
   function selectTab(value: string) {
     tab = value;
@@ -157,8 +158,9 @@
   afterNavigate(({ type, shallow }) => {
     if (type !== 'goto' || !shallow) readTab();
   });
-  beforeNavigate(({ cancel, willUnload }) => {
-    if (!willUnload && dirty && !window.confirm('Discard your unsaved settings?')) cancel();
+  beforeNavigate(({ cancel, willUnload, shallow }) => {
+    if (!willUnload && !shallow && dirty && !window.confirm('Discard your unsaved settings?'))
+      cancel();
   });
   function beforeUnload(event: BeforeUnloadEvent) {
     if (dirty) {
