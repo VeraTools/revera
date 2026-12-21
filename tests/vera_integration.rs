@@ -146,7 +146,7 @@ fn reranker_config_pairs_include_effective_budgets_only_when_configured() {
             ("retrieval.reranker_return_documents", "false".into()),
         ]
     );
-    for backend in [VeraBackend::Api, VeraBackend::Local] {
+    for backend in [VeraBackend::Api, VeraBackend::Local, VeraBackend::BlinkCode] {
         for (extra, candidates, max_doc_chars) in [
             ("protocol: generic", "20", "2000"),
             (
@@ -577,6 +577,42 @@ fn logging_vera(dir: &Path, fail: &str) -> (PathBuf, PathBuf) {
     .unwrap();
     std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
     (exe, log)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn blink_is_distinct_from_local_and_requires_cli_support() {
+    let dir = tempfile::tempdir().unwrap();
+    let (exe, log) = logging_vera(dir.path(), "__none__");
+    let repo = fixture_repo();
+    let yaml = format!(
+        "models:\n  investigator: {{protocol: scripted, script: /dev/null, model: m}}\nvera:\n  executable: '{}'\n  backend: blink-code\n",
+        exe.display()
+    );
+    let mut cfg = Config::parse(&yaml, "t").unwrap();
+    let blink = VeraClient::from_config(&cfg.vera, repo.path()).unwrap();
+    cfg.vera.backend = VeraBackend::Local;
+    assert_ne!(blink.index_key, cfg.vera.index_key());
+    assert!(
+        blink
+            .env
+            .contains(&("VERA_BACKEND".into(), "blink-code".into()))
+    );
+    // The fake executable returns no JSON. Only inspect what was requested.
+    assert!(blink.ensure_index().await.is_err());
+    let index = repo.path().join(".vera");
+    std::fs::create_dir_all(&index).unwrap();
+    std::fs::write(index.join("existing"), b"usable").unwrap();
+    let err = blink.ensure_index().await.unwrap_err();
+    assert!(err.to_string().contains("existing index preserved"));
+    assert!(index.join("existing").is_file());
+    assert!(blink.search("--api", None, None, None, 3).await.is_err());
+    let calls = std::fs::read_to_string(log).unwrap();
+    assert!(calls.contains("index --blink-code . --json"), "{calls}");
+    assert!(
+        calls.contains("search --blink-code -n 3 --json -- --api"),
+        "{calls}"
+    );
 }
 
 #[cfg(unix)]

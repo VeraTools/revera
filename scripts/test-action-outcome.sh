@@ -66,6 +66,8 @@ run 0 "$good" sometimes; [ "$rc" = 1 ] || { echo "FAIL: invalid fail-on accepted
 # exit 0 without a report is not a complete review
 run 0 "$missing" failed; expect "0/no-report" 1 failed 0 ""
 run 2 "$missing" never;  expect "2/no-report" 0 failed 0 ""
+ln -s "$good" "$tmp/link.json"
+run 0 "$tmp/link.json" failed; expect "0/symlink" 1 failed 0 ""
 
 # corrupt or shape-less report: the outcome cannot be verified -> failed,
 # no findings, no report path
@@ -91,6 +93,17 @@ if ! grep -q 'Status: complete' "$tmp/summary" || grep -q 'Status: failed' "$tmp
     fails=$((fails + 1))
 fi
 
+mkdir "$tmp/checkout"
+cd "$tmp/checkout"
+for path in .revera .vera .revera/vera-cache.json; do
+    mkdir -p "$(dirname "$path")"
+    ln -s "$tmp/missing" "$path"
+    if "$HERE/action-mode.sh" pull_request >/dev/null 2>&1; then
+        echo "FAIL: accepted symlink at $path" >&2
+        fails=$((fails + 1))
+    fi
+    rm "$path"
+done
 for event in pull_request pull_request_target push schedule workflow_dispatch; do
     case "$event" in pull_request*) want=review ;; *) want=index ;; esac
     if ! mode=$("$HERE/action-mode.sh" "$event") || [ "$mode" != "$want" ]; then

@@ -346,7 +346,7 @@
       </div>
       <div class="model-grid">
         {#each modelRoles as model}
-          {@const role = model.role}
+          {const role = $derived(model.role)}
           <section class="model-card" aria-label={role}>
             <div class="model-card-header">
               <h3>
@@ -417,7 +417,7 @@
           </div>
         </div>
         {#each envNames as name}
-          {@const source = keySource(name)}
+          {const source = $derived(keySource(name))}
           <div class="secret-row">
             <code>{name}</code><Status
               status={source === 'missing' ? 'partial' : 'complete'}
@@ -670,7 +670,7 @@
           <Toggle
             checked={retrievalOn || false}
             label="Enable Vera retrieval"
-            onchange={(value) => config!.set(['vera', 'enabled'], value)}
+            onchange={(value) => config!.setRetrievalEnabled(value)}
           />
         </div>
         {#if retrievalOn}
@@ -680,7 +680,7 @@
               id="vera-backend"
               value={config.get(['vera', 'backend'], 'local')}
               options={backends}
-              onchange={(value) => config!.set(['vera', 'backend'], value)}
+              onchange={(value) => config!.setBackend(value)}
             />
             <small>Local embeddings do not need an API key.</small>
           </div>

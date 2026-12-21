@@ -523,11 +523,12 @@ impl ToolBox {
         if !canon.starts_with(&self.repo_root) {
             return Err("path escapes repo root".into());
         }
-        for comp in canon.strip_prefix(&self.repo_root).unwrap().components() {
-            let s = comp.as_os_str().to_string_lossy();
-            if Self::is_internal_dir(&s) {
-                return Err(format!("path under {s} is not readable"));
-            }
+        let relative = canon.strip_prefix(&self.repo_root).unwrap();
+        let relative = relative.to_string_lossy();
+        #[cfg(windows)]
+        let relative = relative.replace('\\', "/");
+        if self.is_excluded(&relative) {
+            return Err("resolved path is excluded by the repository content policy".into());
         }
         Ok(canon)
     }
@@ -555,6 +556,10 @@ impl ToolBox {
             }
             None => {
                 let canon = self.resolve_path(path)?;
+                let meta = canon.metadata().map_err(|e| format!("read {path}: {e}"))?;
+                if !meta.is_file() || meta.len() > MAX_READ_BYTES as u64 {
+                    return Err("expected a regular file up to 4 MiB".into());
+                }
                 std::fs::read_to_string(&canon).map_err(|e| format!("read {path}: {e}"))?
             }
         };
@@ -565,25 +570,19 @@ impl ToolBox {
             .insert(path.to_string());
         let start = args["start_line"].as_u64().unwrap_or(1).max(1) as usize;
         let end = args["end_line"].as_u64().map(|e| e as usize);
-        let lines: Vec<&str> = text.lines().collect();
         let mut out = String::new();
-        let mut n = 0usize;
-        for (i, l) in lines.iter().enumerate() {
+        for (i, l) in text.lines().enumerate().skip(start - 1) {
             let ln = i + 1;
-            if ln < start {
-                continue;
-            }
             if let Some(e) = end
                 && ln > e
             {
                 break;
             }
-            if n >= 400 {
+            if ln - start >= 400 {
                 out.push_str("...[max 400 lines per call]\n");
                 break;
             }
             out.push_str(&format!("{}| {}\n", ln, l));
-            n += 1;
         }
         Ok(out)
     }
@@ -679,8 +678,8 @@ impl ToolBox {
             ),
             None => None,
         };
-        let (v, omitted) = filter_search(v, tracked, |path| self.is_excluded(path));
-        let mut output = render_search(&v);
+        let (items, omitted) = filter_search(&v, tracked, |path| self.is_excluded(path))?;
+        let mut output = render_search(&items);
         if omitted > 0 {
             if !output.is_empty() && !output.ends_with('\n') {
                 output.push('\n');
@@ -758,7 +757,7 @@ impl ToolBox {
             }
             "vera_search" => {
                 let q = args["query"].as_str().ok_or("missing query")?;
-                let limit = args["limit"].as_u64().unwrap_or(8).min(20) as u32;
+                let limit = args["limit"].as_u64().unwrap_or(8).clamp(1, 20) as u32;
                 let v = self
                     .vera
                     .search(
@@ -775,7 +774,7 @@ impl ToolBox {
             "vera_references" => {
                 let sym = args["symbol"].as_str().ok_or("missing symbol")?;
                 let callees = args["direction"].as_str() == Some("callees");
-                let limit = args["limit"].as_u64().unwrap_or(20) as u32;
+                let limit = args["limit"].as_u64().unwrap_or(20).clamp(1, 200) as u32;
                 let v = self
                     .vera
                     .references(sym, callees, limit)
@@ -785,7 +784,7 @@ impl ToolBox {
             }
             "vera_grep" => {
                 let pat = args["pattern"].as_str().ok_or("missing pattern")?;
-                let limit = args["limit"].as_u64().unwrap_or(30) as u32;
+                let limit = args["limit"].as_u64().unwrap_or(30).clamp(1, 200) as u32;
                 let v = self
                     .vera
                     .grep(pat, args["path_glob"].as_str(), limit)
@@ -890,25 +889,12 @@ impl ToolBox {
     }
 }
 
+type SearchHit<'a> = (&'a str, &'a Value);
+
 /// Render vera JSON results into compact `path:start-end [type name]` blocks.
-fn render_search(v: &Value) -> String {
+fn render_search(items: &[SearchHit<'_>]) -> String {
     let mut out = String::new();
-    // Tolerate several shapes: {results:[...]}, [...], {matches:[...]}
-    let items: Vec<&Value> = if let Some(a) = v.as_array() {
-        a.iter().collect()
-    } else if let Some(a) = v["results"].as_array() {
-        a.iter().collect()
-    } else if let Some(a) = v["matches"].as_array() {
-        a.iter().collect()
-    } else {
-        return serde_json::to_string_pretty(v).unwrap_or_default();
-    };
-    for it in items {
-        let path = it["path"]
-            .as_str()
-            .or_else(|| it["file_path"].as_str())
-            .or_else(|| it["file"].as_str())
-            .unwrap_or("?");
+    for &(path, it) in items {
         let start = it["start_line"]
             .as_u64()
             .or_else(|| it["line_start"].as_u64())
@@ -936,52 +922,35 @@ fn render_search(v: &Value) -> String {
     out
 }
 
-fn filter_search(
-    mut v: Value,
+fn filter_search<'a>(
+    v: &'a Value,
     tracked: Option<&HashSet<String>>,
     is_excluded: impl Fn(&str) -> bool,
-) -> (Value, usize) {
-    let omitted = if v.is_array() {
-        filter_search_items(
-            v.as_array_mut().expect("array checked above"),
-            tracked,
-            &is_excluded,
-        )
-    } else if v["results"].is_array() {
-        filter_search_items(
-            v["results"].as_array_mut().expect("array checked above"),
-            tracked,
-            &is_excluded,
-        )
-    } else if v["matches"].is_array() {
-        filter_search_items(
-            v["matches"].as_array_mut().expect("array checked above"),
-            tracked,
-            &is_excluded,
-        )
-    } else {
-        0
-    };
-    (v, omitted)
-}
-
-fn filter_search_items(
-    items: &mut Vec<Value>,
-    tracked: Option<&HashSet<String>>,
-    is_excluded: &impl Fn(&str) -> bool,
-) -> usize {
-    let original_len = items.len();
-    items.retain(|item| {
+) -> Result<(Vec<SearchHit<'a>>, usize), String> {
+    // Never forward an unknown envelope: its paths haven't passed content policy.
+    let items = v
+        .as_array()
+        .or_else(|| v["results"].as_array())
+        .or_else(|| v["matches"].as_array())
+        .ok_or("unsupported Vera result format")?;
+    let mut kept = Vec::new();
+    for item in items {
         let path = item["path"]
             .as_str()
             .or_else(|| item["file_path"].as_str())
             .or_else(|| item["file"].as_str());
         match path {
-            Some(path) => !is_excluded(path) && tracked.is_none_or(|files| files.contains(path)),
-            None => tracked.is_none(),
+            Some(path)
+                if !is_excluded(path) && tracked.is_none_or(|files| files.contains(path)) =>
+            {
+                kept.push((path, item))
+            }
+            None if tracked.is_none() => kept.push(("?", item)),
+            _ => {}
         }
-    });
-    original_len - items.len()
+    }
+    let omitted = items.len() - kept.len();
+    Ok((kept, omitted))
 }
 
 #[cfg(test)]
@@ -1148,16 +1117,30 @@ JSON
             json!([{"path":"tracked.rs"},{"file":"loose.rs"}]),
             json!({"matches":[{"file_path":"tracked.rs"},{"file":"loose.rs"}]}),
         ] {
-            let (filtered, omitted) = filter_search(value, Some(&files), |path| path == ".env");
+            let (filtered, omitted) =
+                filter_search(&value, Some(&files), |path| path == ".env").unwrap();
             assert_eq!(omitted, 1);
-            assert_eq!(
-                filtered
-                    .as_array()
-                    .or_else(|| filtered["matches"].as_array())
-                    .unwrap()
-                    .len(),
-                1
-            );
+            assert_eq!(filtered.len(), 1);
+            assert_eq!(filtered[0].0, "tracked.rs");
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn content_policy_covers_resolved_files_and_unknown_vera_envelopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        std::fs::write(root.join(".env"), "private").unwrap();
+        std::os::unix::fs::symlink(".env", root.join("alias")).unwrap();
+        let mut vera = VeraClient::disabled(&root);
+        vera.exclude = vec![".env".into()];
+        let tools = ToolBox::new(root, Arc::new(DiffSet::default()), Arc::new(vera), 1024);
+        let err = tools.read_file(&json!({"path":"alias"})).await.unwrap_err();
+        assert!(err.contains("excluded"));
+        let err = tools
+            .render_vera_results(json!({"hits":[{"file":".env","content":"private"}]}))
+            .await
+            .unwrap_err();
+        assert_eq!(err, "unsupported Vera result format");
     }
 }

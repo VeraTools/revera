@@ -2,7 +2,7 @@ FROM debian:trixie-slim AS binaries
 
 ARG TARGETARCH
 ARG DEBIAN_FRONTEND=noninteractive
-ARG VERA_VERSION=2.5.0
+ARG VERA_VERSION=2.6.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl python3 \
@@ -10,8 +10,10 @@ RUN apt-get update \
 
 WORKDIR /build
 COPY revera-*-unknown-linux-musl.tar.gz* ./
+COPY scripts/install-vera.sh ./
 
 # Both tools come from release archives; no compilation happens in this image.
+# install-vera.sh picks the Vera build from uname -m (QEMU reports the target).
 RUN set -eu; \
     case "$TARGETARCH" in \
       amd64) arch=x86_64 ;; \
@@ -20,21 +22,10 @@ RUN set -eu; \
     esac; \
     archive="revera-${arch}-unknown-linux-musl.tar.gz"; \
     sha256sum -c "$archive.sha256"; \
-    mkdir -p /out /build/revera /build/vera; \
+    mkdir -p /out /build/revera; \
     tar -xzf "$archive" -C /build/revera revera; \
     install -m755 /build/revera/revera /out/revera; \
-    target="${arch}-unknown-linux-gnu"; \
-    archive="vera-${target}.tar.gz"; \
-    base="https://github.com/VeraTools/vera/releases/download/v${VERA_VERSION}"; \
-    curl -fsSL "$base/$archive" -o "$archive"; \
-    curl -fsSL "$base/release-manifest.json" -o manifest.json; \
-    want=$(python3 -c 'import json, sys; m = json.load(open(sys.argv[1])); assets = m.get("assets", m); entry = assets[sys.argv[2]] if isinstance(assets, dict) else next(a for a in assets if sys.argv[2] in json.dumps(a)); print(entry["sha256"])' manifest.json "$target"); \
-    test -n "$want"; \
-    printf '%s  %s\n' "$want" "$archive" | sha256sum -c -; \
-    tar -xzf "$archive" -C /build/vera; \
-    bin=$(find /build/vera -name vera -type f | head -n 1); \
-    test -n "$bin"; \
-    install -m755 "$bin" /out/vera
+    ./install-vera.sh "$VERA_VERSION" /out
 
 FROM debian:trixie-slim
 

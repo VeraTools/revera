@@ -275,7 +275,7 @@ key or index is needed. Present: enabled unless `enabled: false`.
 | `enabled` | `true` when the block is present | |
 | `executable` | `vera` | binary name or path |
 | `version` | — | expected Vera version; mismatch is reported by `doctor` |
-| `backend` | `local` | `local` (on-device embeddings) or `api` |
+| `backend` | `local` | `local` (Potion Code), `blink-code` (on-device int8, Vera 2.6+), or `api`. The dashboard selects Blink Code for new retrieval configurations. Switching models rebuilds the index. |
 | `embedding` | — | `api` backend: `{base_url, model, api_key_env, max_concurrent_requests?, max_in_flight_inputs?, timeout_secs?}` |
 | `reranker` | — | optional `{base_url, model, api_key_env, protocol?, endpoint_path?, return_documents?, candidates?, max_doc_chars?}` |
 | `exclude` | `[]` | glob patterns excluded from indexing and lexical tools |
@@ -530,7 +530,7 @@ and version pinning.
 | `publish` | `comment` | `dry-run` to only print the plan |
 | `fail-on` | `failed` | `failed` · `partial` · `never` |
 | `revera-version` | pinned to the Action release | Revera binary to install |
-| `vera-version` | `2.5.0` | Vera binary to install (skipped when Vera is disabled) |
+| `vera-version` | `2.6.0` | Vera binary to install (skipped when Vera is disabled) |
 | `github-token` | `${{ github.token }}` | |
 | `cache` | `true` | cache the `.vera` index between runs |
 

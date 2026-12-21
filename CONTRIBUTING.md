@@ -2,11 +2,12 @@
 
 ## Build and test
 
-Rust toolchain per `rust-toolchain.toml`. Everything below runs offline.
+Use stable Rust and build the embedded dashboard first. Integration tests use local mock endpoints and run the Vera binary named by `REVERA_TEST_VERA` (absolute path) or found on `PATH`. If neither is available, they skip the real CLI.
 
 ```sh
+(cd web && npm ci && npm run check && npm run build)
 cargo fmt --check && cargo clippy --all-targets -- -D warnings
-cargo test
+cargo test --locked               # finds Vera on PATH unless REVERA_TEST_VERA is set
 scripts/test-install-revera.sh && scripts/test-install-vera.sh && scripts/test-action-outcome.sh
 scripts/test-verify-release-report.sh  # release-verify report checks (mock GitHub)
 scripts/check-versions.sh          # Cargo.toml and action.yml agree

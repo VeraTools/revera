@@ -39,11 +39,14 @@ models:
         temperature: 0.2
         reasoning: high
 vera:
-  version: "2.5.0"
+  version: "2.6.0"
   backend: api
   embedding:
     base_url: ${REVERA_EMBEDDING_BASE_URL}
     model: qwen/qwen3-embedding-8b
+    # Concurrent self-review jobs share an endpoint that returned HTTP 429
+    # during cold builds at Vera's default of eight requests per job.
+    max_concurrent_requests: 2
     api_key_env: REVERA_EMBEDDING_API_KEY
   reranker:
     base_url: ${REVERA_RERANKER_BASE_URL}

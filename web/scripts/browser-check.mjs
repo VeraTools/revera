@@ -14,9 +14,8 @@ const emptyYaml = process.argv.includes('--empty-yaml');
 const output = process.env.REVERA_WEB_OUTPUT || join(homedir(), '.local/tmp/revera-server/shots');
 await mkdir(output, { recursive: true });
 const browser = await chromium.launch({
-  executablePath:
-    process.env.CHROMIUM_PATH ||
-    join(homedir(), '.cache/ms-playwright/chromium-1247/chrome-linux64/chrome'),
+  // Unset uses the Chromium revision bundled with the installed Playwright.
+  executablePath: process.env.CHROMIUM_PATH || undefined,
   headless: true,
 });
 const errors = [];
@@ -280,6 +279,7 @@ async function checkWizardReranker() {
     await page.locator('summary').filter({ hasText: 'Repository search' }).click();
     const retrieval = page.getByLabel('Enable Vera retrieval', { exact: true });
     if ((await retrieval.getAttribute('aria-checked')) === 'false') await retrieval.click();
+    if (emptyYaml) assert.match(await page.locator('#setup-backend').innerText(), /Blink Code/);
     await choose(page, 'Embedding backend', 'API endpoint');
     const reranker = page.getByLabel('Enable reranker', { exact: true });
     assert.equal(await reranker.getAttribute('aria-checked'), 'true', 'Reranker defaults on');
@@ -296,8 +296,10 @@ async function checkWizardReranker() {
     await page.getByRole('dialog').getByRole('button', { name: 'Set key', exact: true }).click();
     await page.getByRole('dialog').waitFor({ state: 'hidden' });
     await edit(page, 'model-reranker-name', 'reranker-model');
-    await choose(page, 'Embedding backend', 'Local (on-device)');
+    await choose(page, 'Embedding backend', 'Potion Code (on-device)');
     assert.equal(await page.locator('.reranker-fields').count(), 0);
+    await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+    assert.equal(await page.locator('#model-embedding-endpoint').count(), 0);
     await choose(page, 'Embedding backend', 'API endpoint');
     await retrieval.click();
     await retrieval.click();
@@ -374,7 +376,7 @@ ${custom ? `  reranker: ${JSON.stringify(reranker)}\n` : ''}`;
       assert.ok(doc.toString().includes('# Keep this setup comment'));
     } else {
       await toggle.click();
-      await choose(page, 'Embedding backend', 'Local (on-device)');
+      await choose(page, 'Embedding backend', 'Potion Code (on-device)');
       await choose(page, 'Embedding backend', 'API endpoint');
       await page.getByLabel('Enable Vera retrieval', { exact: true }).click();
       await page.getByLabel('Enable Vera retrieval', { exact: true }).click();
@@ -788,6 +790,89 @@ async function checkAgentHandoff() {
   await carried.page.getByRole('checkbox').uncheck();
   await carried.page.getByText('Select at least one finding to fix.', { exact: true }).waitFor();
   await carried.context.close();
+}
+
+// The server rejects API-only embedding tuning with an on-device backend; switching keeps
+// everything else and restores the tuning if the API backend is chosen again.
+const embeddingTuning = { max_concurrent_requests: 4, max_in_flight_inputs: 32, timeout_secs: 120 };
+function tunedApiYaml(yaml) {
+  const doc = parseDocument(yaml);
+  doc.setIn(['vera', 'enabled'], true);
+  doc.setIn(['vera', 'backend'], 'api');
+  doc.setIn(
+    ['vera', 'embedding'],
+    doc.createNode({
+      base_url: 'https://embedding.example.com/v1',
+      model: 'embedding-model',
+      api_key_env: 'OPENAI_API_KEY',
+      ...embeddingTuning,
+    }),
+  );
+  doc.getIn(['vera', 'embedding']).items[3].key.commentBefore = ' Provider rate limit';
+  doc.setIn(
+    ['vera', 'reranker'],
+    doc.createNode({
+      base_url: 'https://rerank.example.com/v1',
+      model: 'rr',
+      api_key_env: 'RR_KEY',
+    }),
+  );
+  return doc.toString();
+}
+function withoutTuning(yaml, backend) {
+  const value = parseDocument(yaml).toJS();
+  value.vera.backend = backend;
+  for (const key of Object.keys(embeddingTuning)) delete value.vera.embedding[key];
+  return value;
+}
+async function editorYaml(page) {
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  return page.locator('#yaml-editor').inputValue();
+}
+async function checkEmbeddingTuningSwitch() {
+  const { context, page } = await open('/settings');
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
+  const seeded = tunedApiYaml((await savedConfig(page)).toString());
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  await page.locator('#yaml-editor').fill(seeded);
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  assert.deepEqual(
+    parseDocument(await editorYaml(page)).toJS(),
+    withoutTuning(seeded, 'blink-code'),
+    'Blink drops only the API-only embedding tuning',
+  );
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'API endpoint');
+  const restored = await editorYaml(page);
+  assert.deepEqual(parseDocument(restored).toJS(), parseDocument(seeded).toJS());
+  assert.ok(restored.includes('# Provider rate limit'), 'Restored tuning keeps its comment');
+  await page.getByRole('tab', { name: 'Retrieval', exact: true }).click();
+  await choose(page, 'Embedding backend', 'Potion Code (on-device)');
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), withoutTuning(seeded, 'blink-code'));
+
+  // Setup uses the same document: seed a tuned API config, then reach the wizard.
+  await page.evaluate(async (yaml) => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    await api.saveConfig(yaml);
+    setMockStage('configure');
+  }, seeded);
+  await page.getByRole('link', { name: 'Reviews', exact: true }).click();
+  await page.getByRole('heading', { name: 'Connect your review models', exact: true }).waitFor();
+  await page.locator('summary').filter({ hasText: 'Repository search' }).click();
+  await choose(page, 'Embedding backend', 'Blink Code (on-device, int8)');
+  await page.getByRole('button', { name: 'Test connections', exact: true }).click();
+  await page.getByText('All tested connections are working.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), withoutTuning(seeded, 'blink-code'));
+  await choose(page, 'Embedding backend', 'API endpoint');
+  await page.getByRole('button', { name: 'Test connections', exact: true }).click();
+  await page.getByText('All tested connections are working.', { exact: true }).waitFor();
+  assert.deepEqual((await savedConfig(page)).toJS(), parseDocument(seeded).toJS());
+  await context.close();
 }
 
 async function checkThemeAndRetrievalLink() {
@@ -1393,6 +1478,8 @@ try {
   if (!emptyYaml && !process.argv.includes('--screenshots-only')) await checkDashboardQol();
   if (!emptyYaml && !process.argv.includes('--screenshots-only')) await checkAuditSettings();
   if (!process.argv.includes('--screenshots-only')) await checkThemeAndRetrievalLink();
+  if (!emptyYaml && !process.argv.includes('--screenshots-only'))
+    await checkEmbeddingTuningSwitch();
   if (!process.argv.includes('--screenshots-only')) await checkWizardReranker();
   if (!process.argv.includes('--screenshots-only')) await checkFallbacksAndWebSearch();
   if (!emptyYaml && !process.argv.includes('--checks-only')) {
@@ -1578,7 +1665,7 @@ try {
       ['dark', { width: 390, height: 844 }],
     ]) {
       const { context, page } = await open('/reviews', scheme, viewport);
-      const status = page.getByRole('button', { name: 'Status', exact: true });
+      const status = page.getByRole('combobox', { name: 'Status', exact: true });
       await status.focus();
       await status.press('Space');
       const menu = page.getByRole('listbox');
@@ -1617,7 +1704,7 @@ try {
         'All statuses',
         'Empty value retains its display label',
       );
-      const kind = page.getByRole('button', { name: 'Job kind', exact: true });
+      const kind = page.getByRole('combobox', { name: 'Job kind', exact: true });
       await kind.click();
       await page.getByRole('option', { name: 'Indexes only', exact: true }).click();
       await page.getByRole('button', { name: 'Clear filters', exact: true }).click();
@@ -1625,7 +1712,7 @@ try {
         () => document.querySelector('.result-count')?.textContent === '7 jobs',
       );
       assert.equal(await kind.innerText(), 'Reviews and indexes', 'Clear filters resets Select');
-      const repo = page.getByRole('button', { name: 'Repository', exact: true });
+      const repo = page.getByRole('combobox', { name: 'Repository', exact: true });
       await repo.click();
       await page.getByRole('option', { name: 'northstar/api', exact: true }).click();
       await page.waitForFunction(

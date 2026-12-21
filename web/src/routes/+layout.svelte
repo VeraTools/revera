@@ -91,8 +91,9 @@
       error = errorMessage(cause);
     }
   }
-  afterNavigate(() => {
-    void load();
+  // Pages record filters with shallow goto; those keep the session and overview.
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) void load();
   });
   $effect(() => {
     if (session?.authenticated) return connectEvents();
@@ -123,7 +124,7 @@
     <a class="button primary" href="/auth/login">Sign in with GitHub <ArrowUpRight size={16} /></a>
   </main>
 {:else}
-  <div class="app-shell" class:collapsed>
+  <div class={['app-shell', { collapsed }]}>
     <aside class="sidebar" aria-label="Main navigation">
       <a class="wordmark" href="/" aria-label={`${appName} overview`}
         ><span class="brand-mark">R</span><span class="sidebar-label">{appName}</span></a
@@ -132,7 +133,7 @@
       <nav>
         {#each nav as item}<a
             href={item.href}
-            class:active={isActive(item.href)}
+            class={{ active: isActive(item.href) }}
             aria-current={isActive(item.href) ? 'page' : undefined}
             title={item.name}
             ><item.icon size={18} strokeWidth={1.7} /><span class="sidebar-label">{item.name}</span

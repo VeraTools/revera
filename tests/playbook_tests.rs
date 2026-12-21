@@ -604,6 +604,36 @@ async fn dedup_uses_post_validation_time_but_preserves_finalization_margin() {
 }
 
 #[tokio::test]
+async fn exhausted_investigation_cannot_be_reused_as_a_clean_review() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(terminal(
+            "submit_findings",
+            json!({"findings":[],"coverage":"checked"}),
+        ))
+        .mount(&server)
+        .await;
+    for strategy in ["baseline", "panel", "delegated"] {
+        let (_dir, req) = fixture();
+        let mut cfg = config(&server.uri(), strategy);
+        if strategy == "baseline" {
+            cfg.budget.agent_max_seconds = 0;
+        } else {
+            cfg.budget.run_max_seconds = 0;
+        }
+        let (report, state) = revera::pipeline::run(&cfg, &req).await.unwrap();
+        assert_eq!(
+            report.status,
+            revera::report::RunStatus::Partial,
+            "{strategy}"
+        );
+        assert_eq!(state.last_status, Some(revera::report::RunStatus::Partial));
+        assert!(!state.can_reuse(&state.review_key));
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn rediscovered_unposted_recheck_has_one_id_before_dedup() {
     let server = MockServer::start().await;
     Mock::given(method("POST")).respond_with(|request: &Request| {

@@ -54,9 +54,9 @@
   }
 </script>
 
-<div class="field-grid" class:compact-fields={compact}>
+<div class={['field-grid', { 'compact-fields': compact }]}>
   {#if !retrieval}
-    <div class="field" class:full={compact}>
+    <div class={['field', { full: compact }]}>
       <label for={`${id}-protocol`}>Protocol</label>
       <SelectField
         id={`${id}-protocol`}

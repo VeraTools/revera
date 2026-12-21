@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { afterNavigate, goto, replaceState } from '$app/navigation';
+  import { afterNavigate, goto } from '$app/navigation';
   import { Dialog, DropdownMenu } from 'bits-ui';
   import {
     Search,
@@ -161,7 +161,10 @@
     sort = sortOptions.some((item) => item.value === params.get('sort')) ? params.get('sort')! : '';
     ready = true;
   }
-  afterNavigate(readQuery);
+  // Our own shallow URL updates also fire afterNavigate, but leave page.url unchanged.
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) readQuery();
+  });
   $effect(() => {
     const values = { q: search, trigger: triggerFilter, active: activityFilter, sort };
     if (!ready) return;
@@ -170,7 +173,8 @@
       if (value) url.searchParams.set(key, value);
       else url.searchParams.delete(key);
     }
-    if (url.href !== window.location.href) replaceState(url, {});
+    if (url.href !== window.location.href)
+      void goto(url, { state: {}, shallow: true, replace: true });
   });
   $effect(() => {
     const visible = new Set(filtered.map((repo) => repo.full_name));
@@ -456,7 +460,7 @@
         ></thead
       ><tbody
         >{#each filtered as repo (repo.full_name)}<tr
-            class:selected-row={selection.includes(repo.full_name)}
+            class={{ 'selected-row': selection.includes(repo.full_name) }}
             ><td class="selection-cell"
               ><input
                 type="checkbox"

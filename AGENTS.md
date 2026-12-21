@@ -25,28 +25,10 @@ diff, review identity, state and publication. Keep that split.
 
 ## Checks
 
-Everything runs offline except `npm ci`; run before pushing:
+Pin workflow actions to full commit SHAs with version comments. Keep routing intermediaries out of public files.
 
-```sh
-cargo fmt --check && cargo clippy --all-targets -- -D warnings
-REVERA_TEST_VERA=$(command -v vera) cargo test
-./scripts/check-versions.sh && ./scripts/check-docs-hygiene.sh
-bash scripts/test-install-revera.sh && bash scripts/test-install-vera.sh
-bash scripts/test-action-outcome.sh
-bash scripts/test-verify-release-report.sh
-bash eval/test-run-all.sh && bash eval/test-frozen.sh
-(cd web && npm ci && npm run check && npm run build)
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for checks, live-provider prerequisites and release verification. Report skipped live checks explicitly.
 
 The dashboard (`web/`) is embedded into the binary from `web/build`;
 `VITE_MOCK=1 npm run dev` serves it against `web/src/lib/mock.ts`, which must
 mirror every API route the pages call.
-
-Static analysis (deny, machete, shellcheck, ruff, actionlint, zizmor, MSRV)
-and the release sequence are listed in CONTRIBUTING.md.
-
-Public files (README, docs, prompts, skills, AGENTS.md) name model providers;
-`check-docs-hygiene.sh` checks every tracked text file for routing
-intermediaries using hashes. Workflow `uses:` pins are full commit SHAs with a
-version comment. Live-provider checks are listed in CONTRIBUTING.md; report
-them as run, skipped or blocked, never as passed when they did not run.

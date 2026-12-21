@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.13.0
+
+- The Action and container install Vera 2.6.0. New dashboard retrieval configurations use Blink Code, a smaller on-device embedding model. Set `vera.backend: blink-code` to switch. Existing `local` and implicit YAML backends keep Potion Code. Switching models rebuilds the index.
+- Reviews with no investigation time left stay partial and cannot be reused as clean results. Repeated words in a title no longer make two distinct findings merge in one scout order.
+- Revera bounds Vera subprocess output, retains fallback notices even in long diagnostics, and rejects unrecognized search responses. File reads apply exclusions to resolved paths. The Action avoids following report symlinks and reading cache metadata from the checkout to detect updates.
+- The container and Action share the Linux Vera installer with architecture and checksum checks. Updated Rust dependencies, CI tools and the dashboard, including URL-backed filters.
+
 ## v0.12.6
 
 - The Action and the container image now install Vera 2.5.0 (was 2.4.1), which refuses to overwrite an existing usable index unless `--replace` is passed.

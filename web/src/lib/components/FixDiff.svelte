@@ -30,9 +30,11 @@
           >{/if}</summary
       >
       <pre aria-label={`Diff for ${block.path}`}>{#each block.lines as line, index}<span
-            class:add={block.hunk >= 0 && index > block.hunk && line.startsWith('+')}
-            class:remove={block.hunk >= 0 && index > block.hunk && line.startsWith('-')}
-            class:hunk={line.startsWith('@@')}>{line || ' '}{'\n'}</span
+            class={{
+              add: block.hunk >= 0 && index > block.hunk && line.startsWith('+'),
+              remove: block.hunk >= 0 && index > block.hunk && line.startsWith('-'),
+              hunk: line.startsWith('@@'),
+            }}>{line || ' '}{'\n'}</span
           >{/each}</pre>
     </details>{/each}
 </section>

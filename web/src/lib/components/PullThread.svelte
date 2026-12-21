@@ -14,15 +14,15 @@
     <details class="diff-context">
       <summary>Diff context</summary>
       <pre class="diff-full">{#each lines as line}<span
-            class:added={line.startsWith('+')}
-            class:removed={line.startsWith('-')}>{line || ' '}{'\n'}</span
+            class={{ added: line.startsWith('+'), removed: line.startsWith('-') }}
+            >{line || ' '}{'\n'}</span
           >{/each}</pre>
     </details>
     <pre
       class="diff-preview"
       aria-label="Last four lines of diff context">{#each lines.slice(-4) as line}<span
-          class:added={line.startsWith('+')}
-          class:removed={line.startsWith('-')}>{line || ' '}{'\n'}</span
+          class={{ added: line.startsWith('+'), removed: line.startsWith('-') }}
+          >{line || ' '}{'\n'}</span
         >{/each}</pre>
   {/if}
   <div class="replies">

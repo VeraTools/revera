@@ -32,10 +32,9 @@
         · {relative(latest.finished_at || latest.queued_at)}
       </p>
       {#if latest.findings.total}<div class="severity-counts">
-          {#each ['high', 'medium', 'low'] as severity}{@const count =
-              latest.findings[severity as 'high' | 'medium' | 'low']}{#if count}<span
-                class={severity}>{count} {severity}</span
-              >{/if}{/each}
+          {#each ['high', 'medium', 'low'] as severity}{const count = $derived(
+              latest.findings[severity as 'high' | 'medium' | 'low'],
+            )}{#if count}<span class={severity}>{count} {severity}</span>{/if}{/each}
         </div>{/if}
       {#if latest.findings.carried}<p class="helper reviewed">
           {latest.findings.carried} still open from earlier reviews

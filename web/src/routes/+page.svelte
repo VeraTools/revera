@@ -103,7 +103,7 @@
 <div class="page-header"><h1>Overview</h1></div>
 {#if error}<Notice message={error} retry={load} />{/if}
 {#if overview}
-  <div class="health-line" class:needs-attention={attention.length > 0}>
+  <div class={['health-line', { 'needs-attention': attention.length > 0 }]}>
     {#if attention.length}<CircleAlert size={18} />
       <div>
         <strong>{attention[0]}</strong>
@@ -170,7 +170,7 @@
           >{overview.queue.running.length} running · {overview.queue.queued.length} queued</span
         >
       </h2>
-      <span class="live-label" class:offline={!$live.connected}
+      <span class={['live-label', { offline: !$live.connected }]}
         >{$live.connected ? 'Live updates' : 'Reconnecting'}</span
       >
     </div>

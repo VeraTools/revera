@@ -7,12 +7,60 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 
 /// Per-invocation cap for query subcommands (search/grep/references).
 const QUERY_TIMEOUT: Duration = Duration::from_secs(60);
+/// Cap for `vera --version`.
+const VERSION_TIMEOUT: Duration = Duration::from_secs(20);
 /// Cap on captured Vera stdout (JSON results).
 const MAX_OUTPUT: usize = 64 * 1024 * 1024;
+/// Stderr bytes retained for error diagnostics; the rest is drained.
+const STDERR_TAIL: usize = 64 * 1024;
+const RERANK_FALLBACK_MARKER: &[u8] = b"reranker unavailable";
+const SEMANTIC_FALLBACK_MARKER: &[u8] = b"BM25-only";
+
+/// What Revera keeps from a drained Vera stderr stream.
+#[derive(Debug, Default)]
+struct StderrSummary {
+    /// The last `STDERR_TAIL` bytes.
+    tail: Vec<u8>,
+    truncated: bool,
+    rerank_fallback: bool,
+    semantic_fallback: bool,
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Read stderr to EOF, keeping a bounded tail and noting fallback markers
+/// anywhere in the stream (including across read boundaries).
+async fn drain_stderr(mut pipe: impl AsyncRead + Unpin) -> std::io::Result<StderrSummary> {
+    let overlap = RERANK_FALLBACK_MARKER
+        .len()
+        .max(SEMANTIC_FALLBACK_MARKER.len())
+        - 1;
+    let mut s = StderrSummary::default();
+    let mut buf = [0u8; 8192];
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            return Ok(s);
+        }
+        let start = s.tail.len().saturating_sub(overlap);
+        s.tail.extend_from_slice(&buf[..n]);
+        let window = &s.tail[start..];
+        s.rerank_fallback |= contains(window, RERANK_FALLBACK_MARKER);
+        s.semantic_fallback |= contains(window, SEMANTIC_FALLBACK_MARKER);
+        if s.tail.len() > STDERR_TAIL {
+            s.truncated = true;
+            let excess = s.tail.len() - STDERR_TAIL;
+            s.tail.drain(..excess);
+        }
+    }
+}
 
 /// Ambient variables Vera reads that Revera always controls itself; they
 /// are removed from the child environment before Revera's own are set.
@@ -191,21 +239,11 @@ impl VeraClient {
             return Ok(c);
         }
         let home = cfg.vera_home();
-        let backend = match cfg.backend {
-            VeraBackend::Api => "api",
-            VeraBackend::Local => "local",
-        }
-        .to_string();
+        let backend = cfg.backend.name().to_string();
         let mut env: Vec<(String, String)> = vec![
             ("VERA_NO_UPDATE_CHECK".into(), "1".into()),
             ("VERA_HOME".into(), home.display().to_string()),
-            (
-                "VERA_BACKEND".into(),
-                match cfg.backend {
-                    VeraBackend::Api => "api".into(),
-                    VeraBackend::Local => crate::config::LOCAL_VERA_BACKEND.into(),
-                },
-            ),
+            ("VERA_BACKEND".into(), cfg.backend.vera_backend().into()),
         ];
         let key = |what: &str, name: &str| {
             crate::redact::secret_env(name)
@@ -346,20 +384,73 @@ impl VeraClient {
             bail!("{label}: run time budget exhausted");
         };
         let mut cmd = self.command();
-        cmd.args(args);
-        let child = cmd
+        // Older binaries silently ignore unknown VERA_BACKEND values. Require
+        // the CLI flag too so they cannot build a Potion index labeled Blink.
+        match args {
+            [verb @ ("index" | "update" | "search"), rest @ ..] if self.backend == "blink-code" => {
+                cmd.arg(verb).arg("--blink-code").args(rest);
+            }
+            _ => {
+                cmd.args(args);
+            }
+        }
+        let mut child = cmd
             .spawn()
             .with_context(|| format!("failed to run {} ({label})", self.exe.display()))?;
-        let out = match tokio::time::timeout(limit, child.wait_with_output()).await {
-            Ok(r) => r.with_context(|| format!("{label} failed"))?,
+        let stdout = child.stdout.take().context("vera stdout not piped")?;
+        let stderr = child.stderr.take().context("vera stderr not piped")?;
+        // read both pipes while waiting so neither can fill up and stall the
+        // child; a stdout overflow ends the join early and the child is
+        // killed below without waiting for it to exit on its own
+        let task = async {
+            tokio::try_join!(
+                async {
+                    child
+                        .wait()
+                        .await
+                        .with_context(|| format!("{label} failed"))
+                },
+                async {
+                    let mut buf = Vec::new();
+                    stdout
+                        .take(MAX_OUTPUT as u64 + 1)
+                        .read_to_end(&mut buf)
+                        .await
+                        .with_context(|| format!("{label}: read stdout"))?;
+                    if buf.len() > MAX_OUTPUT {
+                        bail!("{label} output exceeds {MAX_OUTPUT} bytes");
+                    }
+                    Ok(buf)
+                },
+                async {
+                    drain_stderr(stderr)
+                        .await
+                        .with_context(|| format!("{label}: read stderr"))
+                },
+            )
+        };
+        let (status, stdout, stderr) = match tokio::time::timeout(limit, task).await {
+            Ok(Ok(out)) => out,
+            Ok(Err(e)) => {
+                let _ = child.kill().await;
+                return Err(e);
+            }
             Err(_) => {
-                // the child is killed and reaped by `kill_on_drop` when the
-                // dropped future releases it
+                let _ = child.kill().await;
                 bail!("{label} timed out after {}s", limit.as_secs());
             }
         };
-        if !out.status.success() {
-            let stderr = crate::redact::diagnostic(&String::from_utf8_lossy(&out.stderr));
+        if !status.success() {
+            // Never expose a partial line: the discarded prefix may contain
+            // the URL scheme or field name needed to recognize a secret.
+            let mut bytes = stderr.tail.as_slice();
+            if stderr.truncated {
+                bytes = bytes.splitn(2, |&b| b == b'\n').nth(1).unwrap_or_default();
+                if bytes.is_empty() {
+                    bail!("{label} failed: oversized diagnostic omitted");
+                }
+            }
+            let stderr = crate::redact::diagnostic(&String::from_utf8_lossy(bytes));
             let tail: String = stderr
                 .chars()
                 .rev()
@@ -370,19 +461,16 @@ impl VeraClient {
                 .collect();
             bail!("{label} failed: {}", tail.trim());
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        if stderr.contains("reranker unavailable") {
+        if stderr.rerank_fallback {
             self.rerank_fallbacks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if stderr.contains("BM25-only") {
+        if stderr.semantic_fallback {
             self.semantic_fallbacks
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
-        if out.stdout.len() > MAX_OUTPUT {
-            bail!("{label} output exceeds {MAX_OUTPUT} bytes");
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        Ok(String::from_utf8(stdout)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
     }
 
     /// Query subcommand: bounded by the deadline and `QUERY_TIMEOUT`.
@@ -403,19 +491,12 @@ impl VeraClient {
     }
 
     pub async fn version(&self) -> Result<String> {
-        if self.backend == "disabled" {
-            bail!("vera is disabled by config");
-        }
-        let out = tokio::time::timeout(
-            Duration::from_secs(20),
-            self.command().arg("--version").output(),
-        )
-        .await
-        .map_err(|_| anyhow::anyhow!("vera --version timed out"))?
-        .context("vera not found")?;
-        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let out = self
+            .run_bounded(&["--version"], Some(VERSION_TIMEOUT))
+            .await?;
+        let s = out.trim();
         // "vera 1.4.1" -> "1.4.1"
-        Ok(s.split_whitespace().last().unwrap_or(&s).to_string())
+        Ok(s.split_whitespace().last().unwrap_or(s).to_string())
     }
 
     fn embedding_model(&self) -> String {
@@ -523,6 +604,16 @@ impl VeraClient {
         let index_dir = self.repo_root.join(".vera");
         let mut indexed = std::fs::symlink_metadata(&index_dir).is_ok();
         if indexed && let Some(why) = self.cache_incompatibility() {
+            if self.backend == "blink-code" {
+                // Check the actual executable before dropping a usable index.
+                // Source builds need not report a release version.
+                let help = self
+                    .run_bounded(&["index", "--help"], Some(VERSION_TIMEOUT))
+                    .await?;
+                if !help.contains("--blink-code") {
+                    bail!("Blink Code requires Vera 2.6 or newer; existing index preserved");
+                }
+            }
             tracing::warn!("discarding incompatible vera index: {why}");
             self.discard_index(&index_dir)?;
             indexed = false;
@@ -1110,5 +1201,61 @@ mod tests {
         assert!(!root.join(".vera.old").exists());
         assert!(!root.join(".vera.build").exists());
         assert!(root.join(".vera/fresh").exists());
+    }
+
+    fn script_client(dir: &std::path::Path, body: &str) -> super::VeraClient {
+        use std::os::unix::fs::PermissionsExt;
+        let exe = dir.join("vera");
+        std::fs::write(&exe, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut client = super::VeraClient::disabled(dir);
+        client.exe = exe;
+        client.backend = "api".into();
+        client
+    }
+
+    #[tokio::test]
+    async fn stdout_overflow_kills_a_child_that_never_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = script_client(dir.path(), "exec yes");
+        let start = std::time::Instant::now();
+        let err = client.run(&["search", "x"]).await.unwrap_err();
+        assert!(format!("{err:#}").contains("output exceeds"), "{err:#}");
+        assert!(start.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn large_stderr_is_drained_and_early_fallback_markers_still_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = script_client(
+            dir.path(),
+            "echo 'reranker unavailable' >&2; head -c 1000000 /dev/zero >&2; echo 'BM25-only' >&2; echo ok",
+        );
+        assert_eq!(client.run(&["search", "x"]).await.unwrap(), "ok\n");
+        let n = |c: &std::sync::atomic::AtomicUsize| c.load(std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(n(&client.rerank_fallbacks), 1);
+        assert_eq!(n(&client.semantic_fallbacks), 1);
+    }
+
+    #[tokio::test]
+    async fn stderr_tail_never_exposes_a_partial_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = script_client(
+            dir.path(),
+            "{ printf 'https://example.org/?pad='; head -c 80000 /dev/zero | tr '\\000' x; echo '&key=private'; echo 'failed to update'; } >&2; exit 1",
+        );
+        let err = client.version().await.unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "vera --version failed: failed to update"
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_version_reports_the_stderr_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = script_client(dir.path(), "echo 'vera 9.9.9'; echo boom >&2; exit 3");
+        let err = client.version().await.unwrap_err();
+        assert_eq!(format!("{err:#}"), "vera --version failed: boom");
     }
 }

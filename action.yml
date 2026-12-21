@@ -23,10 +23,10 @@ inputs:
     default: failed
   revera-version:
     description: Revera release version to install
-    default: "0.12.6"
+    default: "0.13.0"
   vera-version:
     description: Vera release version to install
-    default: "2.5.0"
+    default: "2.6.0"
   github-token:
     description: Token used to read PR data and post comments
     default: ${{ github.token }}
@@ -138,7 +138,10 @@ runs:
         MODE: ${{ steps.mode.outputs.mode }}
       run: |
         rm -f .revera/report.json
-        before=$(cat .revera/vera-cache.json 2>/dev/null || true)
+        # Rust replaces metadata atomically. Compare file identity without
+        # reading a potentially large or non-regular file from the checkout.
+        cache_stamp() { stat -c '%d:%i:%y' .revera/vera-cache.json 2>/dev/null || true; }
+        before=$(cache_stamp)
         if [ "$MODE" = index ]; then
           args=(index --config "$CONFIG")
         else
@@ -152,7 +155,7 @@ runs:
         set -e
         echo "code=$code" >> "$GITHUB_OUTPUT"
         # the cache info is rewritten only after a successful index/update
-        after=$(cat .revera/vera-cache.json 2>/dev/null || true)
+        after=$(cache_stamp)
         if [ -n "$after" ] && [ "$after" != "$before" ]; then
           echo "index-ok=true" >> "$GITHUB_OUTPUT"
         else

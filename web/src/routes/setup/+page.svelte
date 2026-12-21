@@ -185,11 +185,11 @@
     if (!config.has(['vera', 'reranker'])) config.setRerankerEnabled(true, true);
   }
   function setRetrievalEnabled(enabled: boolean) {
-    config!.set(['vera', 'enabled'], enabled);
+    config!.setRetrievalEnabled(enabled);
     initializeApiReranker();
   }
   function setEmbeddingBackend(value: string) {
-    config!.set(['vera', 'backend'], value);
+    config!.setBackend(value);
     initializeApiReranker();
   }
   async function refreshSecrets() {
@@ -278,12 +278,10 @@
   <header class="setup-header">
     <a class="wordmark" href="/"><span class="brand-mark">R</span>Revera</a>
   </header>
-  <main class="setup-content" class:models-step={step === 3}>
+  <main class={['setup-content', { 'models-step': step === 3 }]}>
     <nav class="setup-progress" aria-label="Setup progress">
       {#each labels as label, index}<div
-          class="setup-step"
-          class:current={index === step}
-          class:finished={index < step}
+          class={['setup-step', { current: index === step, finished: index < step }]}
           aria-current={index === step ? 'step' : undefined}
         >
           <span class="step-number"

@@ -69,6 +69,25 @@ fn collapse_overlapping_lines_similar_titles() {
 }
 
 #[test]
+fn repeated_words_do_not_merge_distinct_defects_in_one_scout_order() {
+    let mut a = finding("cache.rs", "copy", 10, Severity::Medium);
+    a.title = "Cache to cache copy fails".into();
+    let mut b = finding("cache.rs", "lock", 10, Severity::High);
+    b.title = "Cache lock fails under contention".into();
+    assert_eq!(collapse(vec![a.clone(), b.clone()]).len(), 2);
+    assert_eq!(collapse(vec![b, a]).len(), 2);
+}
+
+#[test]
+fn repeating_an_unshared_word_cannot_raise_similarity() {
+    let mut a = finding("cache.rs", "lock", 10, Severity::Medium);
+    a.title = "Cache update fails with lock contention".into();
+    let mut b = finding("cache.rs", "path", 10, Severity::High);
+    b.title = "Cache update fails with invalid path path".into();
+    assert_eq!(collapse(vec![a, b]).len(), 2);
+}
+
+#[test]
 fn no_collapse_different_files() {
     let a = finding("a.rs", "k1", 10, Severity::Low);
     let b = finding("b.rs", "k1", 10, Severity::Low);

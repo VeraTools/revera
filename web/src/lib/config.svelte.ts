@@ -1,4 +1,5 @@
-import { parseDocument, isMap, isSeq } from 'yaml';
+import { parseDocument, isMap, isScalar, isSeq } from 'yaml';
+import type { Pair } from 'yaml';
 
 export type ConfigPath = (string | number)[];
 export const triggers = [
@@ -21,13 +22,19 @@ export const protocols = [
 ];
 export const efforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 export const backends = [
-  { value: 'local', label: 'Local (on-device)' },
+  { value: 'blink-code', label: 'Blink Code (on-device, int8)' },
+  { value: 'local', label: 'Potion Code (on-device)' },
   { value: 'api', label: 'API endpoint' },
 ];
+// The server rejects these vera.embedding fields unless vera.backend is api.
+const apiEmbeddingTuning = ['max_concurrent_requests', 'max_in_flight_inputs', 'timeout_secs'];
 
 export class ConfigDocument {
   private document = parseDocument('');
   private revision = $state(0);
+  // API-only embedding tuning set aside while an on-device backend is selected,
+  // so switching back to the API before reloading keeps it.
+  private stashedTuning: Pair[] = [];
   yaml = $state('');
   errors = $state<string[]>([]);
   constructor(yaml: string) {
@@ -175,6 +182,41 @@ export class ConfigDocument {
     this.yaml = this.document.toString();
     this.revision++;
   }
+  setRetrievalEnabled(enabled: boolean) {
+    // Preserve the meaning of an existing block with an implicit backend.
+    if (enabled && !this.has(['vera'])) this.set(['vera', 'backend'], 'blink-code');
+    this.set(['vera', 'enabled'], enabled);
+    this.syncEmbeddingTuning();
+  }
+  setBackend(value: string) {
+    this.set(['vera', 'backend'], value);
+    this.syncEmbeddingTuning();
+  }
+  private syncEmbeddingTuning() {
+    if (this.errors.length || !this.has(['vera'])) return;
+    const name = (pair: Pair) => (isScalar(pair.key) ? String(pair.key.value) : '');
+    const embedding = this.document.getIn(['vera', 'embedding']);
+    if (this.get(['vera', 'backend'], 'local') === 'api') {
+      if (!this.stashedTuning.length) return;
+      const target = isMap(embedding) ? embedding : this.document.createNode({});
+      for (const pair of this.stashedTuning) if (!target.has(name(pair))) target.items.push(pair);
+      if (target !== embedding) this.document.setIn(['vera', 'embedding'], target);
+      this.stashedTuning = [];
+    } else if (this.get(['vera', 'enabled'], true) && isMap(embedding)) {
+      // A disabled section is not validated, so tuning only moves when it would be rejected.
+      const tuning = embedding.items.filter((pair) => apiEmbeddingTuning.includes(name(pair)));
+      if (!tuning.length) return;
+      this.stashedTuning = [
+        ...this.stashedTuning.filter((old) => !tuning.some((pair) => name(pair) === name(old))),
+        ...tuning,
+      ];
+      embedding.items = embedding.items.filter((pair) => !tuning.includes(pair));
+      if (!embedding.items.length) this.document.deleteIn(['vera', 'embedding']);
+    } else return;
+    this.yaml = this.document.toString();
+    this.revision++;
+  }
+
   setRerankerEnabled(enabled: boolean, useEmbedding = false) {
     if (!enabled) {
       this.remove(['vera', 'reranker']);

@@ -874,12 +874,6 @@ async fn doctor(
         format!("{:?}", strategy).to_lowercase(),
         notes
     );
-    if strategy != Strategy::Baseline {
-        println!(
-            "strategy: {:?} is advanced/experimental; baseline is the supported default",
-            strategy
-        );
-    }
 
     let mut routes: Vec<(String, &crate::config::ModelRoute)> =
         vec![("investigator".into(), &cfg.models.investigator)];

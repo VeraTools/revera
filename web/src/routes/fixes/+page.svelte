@@ -1,7 +1,7 @@
 <script lang="ts">
   import { untrack } from 'svelte';
   import { page } from '$app/state';
-  import { replaceState } from '$app/navigation';
+  import { goto } from '$app/navigation';
   import { api, errorMessage } from '#lib/api';
   import { live } from '#lib/events';
   import { relative } from '#lib/time';
@@ -62,7 +62,7 @@
     const url = new URL(page.url.href);
     if (value) url.searchParams.set('state', value);
     else url.searchParams.delete('state');
-    replaceState(url, {});
+    void goto(url, { state: {}, shallow: true, replace: true });
   }
 </script>
 
