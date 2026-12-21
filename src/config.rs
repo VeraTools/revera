@@ -1555,7 +1555,6 @@ impl Config {
 
     pub fn apply_profile(&mut self, name: &str) -> Result<()> {
         let builtin_deep = name == "deep" && !self.profiles.contains_key(name);
-        let builtin_quick = name == "quick" && !self.profiles.contains_key(name);
         let deep_panel = builtin_deep && self.review.strategy == Strategy::Baseline;
         let p = self
             .profiles
@@ -1628,19 +1627,25 @@ impl Config {
                 self.budget.retries = v;
             }
         }
-        if builtin_quick {
-            self.panel.scout_max_tool_calls = self
-                .panel
-                .scout_max_tool_calls
-                .min(self.budget.agent_max_tool_calls);
-            self.delegated.worker_max_tool_calls = self
-                .delegated
-                .worker_max_tool_calls
-                .min(self.budget.agent_max_tool_calls);
-            self.delegated.worker_max_seconds = self
-                .delegated
-                .worker_max_seconds
-                .min(self.budget.agent_max_seconds);
+        if let Some(b) = &p.budget {
+            if b.agent_max_tool_calls.is_some() {
+                if !self.panel.scout_max_tool_calls_explicit {
+                    self.panel.scout_max_tool_calls = self
+                        .panel
+                        .scout_max_tool_calls
+                        .min(self.budget.agent_max_tool_calls);
+                }
+                self.delegated.worker_max_tool_calls = self
+                    .delegated
+                    .worker_max_tool_calls
+                    .min(self.budget.agent_max_tool_calls);
+            }
+            if b.agent_max_seconds.is_some() {
+                self.delegated.worker_max_seconds = self
+                    .delegated
+                    .worker_max_seconds
+                    .min(self.budget.agent_max_seconds);
+            }
         }
         if deep_panel && !self.panel.scout_max_tool_calls_explicit {
             self.panel.scout_max_tool_calls = self.budget.agent_max_tool_calls;
