@@ -1,6 +1,8 @@
 use super::http::{
     AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
-    detect_400_fallback, route_headers,
+    detect_400_fallback, ensure_json_object, from_route_api_key, join_endpoint_url,
+    normalize_base_url, parse_json_response, reconcile_thinking_budget, route_compat_key,
+    route_headers,
 };
 use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
 use crate::config::{ModelRoute, ReasoningEffort};
@@ -42,21 +44,17 @@ pub type AnthropicClient = HttpClient<AnthropicAdapter>;
 
 impl AnthropicAdapter {
     pub fn from_route(route: ModelRoute) -> Result<Self, ProviderError> {
-        let env_name = route.api_key_env.clone().unwrap_or_default();
-        let api_key =
-            crate::redact::secret_env(&env_name).ok_or(ProviderError::MissingKey(env_name))?;
+        let api_key = from_route_api_key(&route)?;
         Ok(Self::with_api_key(route, api_key))
     }
 
     pub fn with_api_key(route: ModelRoute, api_key: String) -> Self {
+        let api_key = api_key.trim().to_string();
         crate::redact::register(&api_key);
-        // default base; strip a trailing /v1 if the user already supplied it
         let base = route
             .base_url
             .as_deref()
             .unwrap_or("https://api.anthropic.com")
-            .trim_end_matches('/')
-            .trim_end_matches("/v1")
             .to_string();
         Self {
             route,
@@ -64,6 +62,10 @@ impl AnthropicAdapter {
             base,
             learned_thinking_mode: OnceLock::new(),
         }
+    }
+
+    fn normalized_base(&self) -> String {
+        normalize_base_url(&self.base, Some("/v1"))
     }
 }
 
@@ -92,7 +94,9 @@ fn to_blocks(messages: &[ChatMessage], drop_reasoning: bool) -> (Vec<String>, Ve
     for m in messages {
         match m.role {
             Role::System => {
-                if let Some(c) = &m.content {
+                if let Some(c) = &m.content
+                    && !c.is_empty()
+                {
                     system.push(c.clone());
                 }
             }
@@ -100,11 +104,21 @@ fn to_blocks(messages: &[ChatMessage], drop_reasoning: bool) -> (Vec<String>, Ve
                 let mut parts: Vec<Value> = vec![];
                 // verbatim thinking/redacted_thinking blocks lead the
                 // assistant message (required for echo-back); skipped once
-                // a 400 has dropped thinking for this attempt
+                // a 400 has dropped thinking for this attempt. Foreign shapes
+                // are ignored.
                 if !drop_reasoning && let Some(Value::Array(items)) = &m.provider_state {
-                    parts.extend(items.iter().cloned());
+                    for item in items {
+                        if matches!(
+                            item["type"].as_str(),
+                            Some("thinking" | "redacted_thinking")
+                        ) {
+                            parts.push(item.clone());
+                        }
+                    }
                 }
-                if let Some(c) = &m.content {
+                if let Some(c) = &m.content
+                    && !c.is_empty()
+                {
                     parts.push(json!({"type": "text", "text": c}));
                 }
                 for t in &m.tool_calls {
@@ -112,10 +126,12 @@ fn to_blocks(messages: &[ChatMessage], drop_reasoning: bool) -> (Vec<String>, Ve
                         "type": "tool_use",
                         "id": t.id,
                         "name": t.name,
-                        "input": t.arguments,
+                        "input": ensure_json_object(&t.arguments),
                     }));
                 }
-                push_role(&mut out, "assistant", parts);
+                if !parts.is_empty() {
+                    push_role(&mut out, "assistant", parts);
+                }
             }
             Role::Tool => {
                 // tool result -> user message with tool_result block;
@@ -138,9 +154,11 @@ fn to_blocks(messages: &[ChatMessage], drop_reasoning: bool) -> (Vec<String>, Ve
                 out.push(json!({"role": "user", "content": [blk]}));
             }
             Role::User => {
+                let text = m.content.as_deref().unwrap_or("");
+                let text = if text.is_empty() { " " } else { text };
                 let parts = vec![json!({
                     "type": "text",
-                    "text": m.content.clone().unwrap_or_default(),
+                    "text": text,
                 })];
                 push_role(&mut out, "user", parts);
             }
@@ -176,10 +194,24 @@ impl AnthropicAdapter {
             })
     }
 
+    fn effective_thinking_mode(&self, attempt: &AttemptState) -> ThinkingMode {
+        if let Some(mode) = self.learned_thinking_mode.get().copied() {
+            return mode;
+        }
+        if let Some(budget_mode) = attempt.anthropic_budget_mode {
+            return if budget_mode {
+                ThinkingMode::Budget
+            } else {
+                ThinkingMode::Adaptive
+            };
+        }
+        self.thinking_mode()
+    }
+
     /// Effort as sent: adaptive thinking has no `minimal`, so it sends `low`.
     fn sent_effort(&self, attempt: &AttemptState) -> &'static str {
         let effort = super::http::capped_effort(self.route.reasoning.effort(), attempt);
-        match (self.thinking_mode(), effort) {
+        match (self.effective_thinking_mode(attempt), effort) {
             (ThinkingMode::Adaptive, ReasoningEffort::Minimal) => "low",
             _ => effort.as_str(),
         }
@@ -199,7 +231,14 @@ impl AnthropicAdapter {
 
 impl ProtocolAdapter for AnthropicAdapter {
     fn label(&self) -> String {
-        format!("anthropic:{}", crate::config::identity_url(&self.base))
+        format!(
+            "anthropic:{}",
+            crate::config::identity_url(&self.normalized_base())
+        )
+    }
+
+    fn compat_key(&self) -> String {
+        route_compat_key("anthropic", &self.normalized_base(), &self.route)
     }
 
     fn model(&self) -> &str {
@@ -265,28 +304,32 @@ impl ProtocolAdapter for AnthropicAdapter {
         let mut body = json!({
             "model": self.route.model,
             "messages": msgs,
-            "tools": tool_specs,
-            "tool_choice": {"type": "auto"},
         });
+        if !tool_specs.is_empty() {
+            body["tools"] = Value::Array(tool_specs);
+            body["tool_choice"] = json!({"type": "auto"});
+        }
+        attempt.sent_reasoning = Some(thinking_on);
         if thinking_on {
-            match self.thinking_mode() {
+            match self.effective_thinking_mode(attempt) {
                 ThinkingMode::Adaptive => {
                     body["thinking"] = json!({"type": "adaptive"});
                     body["output_config"] = json!({"effort": self.sent_effort(attempt)});
                     // max_output_tokens caps thinking plus the answer.
                 }
                 ThinkingMode::Budget => {
-                    // thinking budget counts toward max_tokens; raise max_tokens
-                    // when the budget leaves too little headroom for the answer
-                    let b = self.budget(attempt).min(max_out.saturating_sub(1024));
-                    if max_out <= b + 1024 {
-                        max_tokens = b + max_out;
-                    }
+                    // thinking budget counts toward max_tokens; keep budget >= 1024
+                    // (Anthropic's minimum) and raise max_tokens when needed.
+                    let (b, effective_max) =
+                        reconcile_thinking_budget(self.budget(attempt), max_out, 1024);
+                    max_tokens = effective_max;
                     body["thinking"] = json!({"type": "enabled", "budget_tokens": b});
                 }
             }
         }
-        if !thinking_on && !attempt.drop_temperature {
+        let send_temperature = !thinking_on && !attempt.drop_temperature;
+        attempt.sent_temperature = Some(send_temperature);
+        if send_temperature {
             // temperature is rejected when extended thinking is enabled
             body["temperature"] = json!(self.route.temperature);
         }
@@ -312,7 +355,7 @@ impl ProtocolAdapter for AnthropicAdapter {
         ];
         headers.extend(route_headers(&self.route));
         Ok(HttpRequestSpec {
-            url: format!("{}/v1/messages", self.base),
+            url: join_endpoint_url(&self.base, Some("/v1"), "/v1/messages"),
             headers,
             body,
         })
@@ -329,13 +372,15 @@ impl ProtocolAdapter for AnthropicAdapter {
                 ThinkingMode::Adaptive => ThinkingMode::Budget,
                 ThinkingMode::Budget => ThinkingMode::Adaptive,
             };
-            if self.thinking_mode() == rejected {
+            if self.effective_thinking_mode(attempt) == rejected {
                 // Switch at most once per client; a second rejection falls through.
                 let _ = self.learned_thinking_mode.set(target);
+                attempt.anthropic_budget_mode = Some(target == ThinkingMode::Budget);
             }
             // Also retries a request built before a concurrent call switched.
-            if self.thinking_mode() == target {
+            if self.effective_thinking_mode(attempt) == target {
                 attempt.thinking_mode_retried = true;
+                attempt.anthropic_budget_mode = Some(target == ThinkingMode::Budget);
                 return Parse::RetrySameSlot(
                     match target {
                         ThinkingMode::Budget => "400: model does not support adaptive thinking; retrying with a thinking budget",
@@ -362,55 +407,10 @@ impl ProtocolAdapter for AnthropicAdapter {
         ) {
             return p;
         }
-        if status >= 400 {
-            return Parse::Err(ProviderError::Http(format!(
-                "HTTP {status}: {}",
-                crate::text::excerpt_bytes(body, 400)
-            )));
-        }
-        let parsed: Value = match serde_json::from_str(body) {
+        let parsed = match parse_json_response(status, body) {
             Ok(p) => p,
-            Err(e) => {
-                return Parse::Err(ProviderError::Other(format!(
-                    "bad JSON response: {e}: {}",
-                    crate::text::excerpt_bytes(body, 300)
-                )));
-            }
+            Err(err) => return Parse::Err(err),
         };
-        let mut content_parts: Vec<String> = vec![];
-        let mut calls = vec![];
-        let mut provider_state: Vec<Value> = vec![];
-        if let Some(arr) = parsed["content"].as_array() {
-            for b in arr {
-                match b["type"].as_str() {
-                    Some("text") => {
-                        if let Some(t) = b["text"].as_str() {
-                            content_parts.push(t.to_string());
-                        }
-                    }
-                    Some("thinking") | Some("redacted_thinking") => {
-                        provider_state.push(b.clone());
-                    }
-                    Some("tool_use") => {
-                        calls.push(ToolCall {
-                            id: b["id"].as_str().unwrap_or("").to_string(),
-                            name: b["name"].as_str().unwrap_or("").to_string(),
-                            arguments: b["input"].clone(),
-                        });
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if parsed["stop_reason"].as_str() == Some("max_tokens")
-            && content_parts.is_empty()
-            && calls.is_empty()
-        {
-            return Parse::Err(ProviderError::Other(
-                "output truncated at max_tokens with empty content; raise max_tokens or lower reasoning effort"
-                    .into(),
-            ));
-        }
         let usage = Usage {
             prompt_tokens: parsed["usage"]["input_tokens"]
                 .as_u64()
@@ -435,6 +435,52 @@ impl ProtocolAdapter for AnthropicAdapter {
             // anthropic reports thinking under output_tokens; no split
             reasoning_tokens: 0,
         };
+        let mut content_parts: Vec<String> = vec![];
+        let mut calls = vec![];
+        let mut provider_state: Vec<Value> = vec![];
+        if let Some(arr) = parsed["content"].as_array() {
+            for b in arr {
+                match b["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = b["text"].as_str() {
+                            content_parts.push(t.to_string());
+                        }
+                    }
+                    Some("thinking") | Some("redacted_thinking") => {
+                        provider_state.push(b.clone());
+                    }
+                    Some("tool_use") => {
+                        let id = b["id"].as_str().unwrap_or("").trim().to_string();
+                        let name = b["name"].as_str().unwrap_or("").trim().to_string();
+                        if id.is_empty() || name.is_empty() {
+                            return Parse::ErrWithUsage(
+                                ProviderError::Other(
+                                    "malformed tool_use in response: missing id or name".into(),
+                                ),
+                                usage,
+                            );
+                        }
+                        calls.push(ToolCall {
+                            id,
+                            name,
+                            arguments: b["input"].clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let has_content = content_parts.iter().any(|t| !t.trim().is_empty());
+        if parsed["stop_reason"].as_str() == Some("max_tokens") && !has_content && calls.is_empty()
+        {
+            return Parse::ErrWithUsage(
+                ProviderError::Other(
+                    "output truncated at max_tokens with empty content; raise max_tokens or lower reasoning effort"
+                        .into(),
+                ),
+                usage,
+            );
+        }
         Parse::Ok(
             ChatMessage {
                 role: Role::Assistant,

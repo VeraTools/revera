@@ -246,8 +246,8 @@ impl ScopedSecret {
 }
 impl Drop for ScopedSecret {
     fn drop(&mut self) {
-        if let Some(v) = self.0.take() {
-            write_registry().remove_scoped(&v);
+        if let Some(v) = &self.0 {
+            write_registry().remove_scoped(v);
         }
     }
 }
@@ -310,7 +310,7 @@ pub fn secret_env(name: &str) -> Option<String> {
         return None;
     }
     register(trimmed);
-    Some(trimmed.to_owned())
+    Some(trimmed.to_string())
 }
 
 /// Mask registered secrets and recognizable credential material.

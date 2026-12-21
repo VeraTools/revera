@@ -19,9 +19,11 @@ fn retry_after_supports_delta_dates_and_caps() {
     let date = format_rfc2822(now + TimeDuration::seconds(10)).unwrap();
     let date_delay = HttpTransport::retry_delay(Some(&date), 1, now);
     assert!((9..=10).contains(&date_delay.as_secs()));
-    assert_eq!(
-        HttpTransport::retry_delay(Some("abc"), 1, now),
-        std::time::Duration::from_millis(500)
+    let jittered = HttpTransport::retry_delay(Some("abc"), 1, now);
+    assert!(
+        (std::time::Duration::from_millis(250)..=std::time::Duration::from_millis(500))
+            .contains(&jittered),
+        "{jittered:?}"
     );
     assert_eq!(
         HttpTransport::retry_delay(Some("1e9"), 1, now),
@@ -1066,10 +1068,7 @@ async fn fallback_timeout_and_connection_errors_use_the_same_ledger() {
         )
         .unwrap();
         // Exercise the real transport timeout without waiting its production 120 s.
-        first.transport.http = reqwest::Client::builder()
-            .timeout(Duration::from_millis(50))
-            .build()
-            .unwrap();
+        first.transport.timeout = Duration::from_millis(50);
         let second = OpenAiChatClient::new(
             route_for(&backup.uri(), Protocol::OpenaiChat, "backup"),
             ledger.clone(),
@@ -4123,4 +4122,375 @@ async fn openai_responses_retries_without_prior_encrypted_reasoning_items_on_400
             .is_err()
     );
     single.verify().await;
+}
+
+#[tokio::test]
+async fn empty_tools_omitted_across_all_protocols() {
+    for (proto, ok) in [
+        (
+            Protocol::OpenaiChat,
+            json!({"choices":[{"message":{"role":"assistant","content":"ok"}}],"usage":{}}),
+        ),
+        (
+            Protocol::OpenaiResponses,
+            json!({"output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}],"usage":{}}),
+        ),
+        (
+            Protocol::Anthropic,
+            json!({"content":[{"type":"text","text":"ok"}],"usage":{}}),
+        ),
+        (
+            Protocol::Gemini,
+            json!({"candidates":[{"content":{"role":"model","parts":[{"text":"ok"}]}}],"usageMetadata":{}}),
+        ),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(ok))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let c = routed_client(
+            &route_for(&server.uri(), proto, "test-model"),
+            &LedgerHandle::new(),
+            "test",
+            4,
+            0,
+        );
+        c.complete(&[ChatMessage::user("hi")], &[]).await.unwrap();
+        let reqs = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+        assert!(body.get("tools").is_none(), "{proto:?}: {body}");
+        assert!(body.get("tool_choice").is_none(), "{proto:?}: {body}");
+    }
+}
+
+#[tokio::test]
+async fn responses_echoes_reasoning_before_assistant_message() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": [
+                {"type":"reasoning","id":"rs_9","encrypted_content":"ENC","summary":[]},
+                {"type":"message","content":[{"type":"output_text","text":"thinking out loud"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 5}
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": [{"type":"message","content":[{"type":"output_text","text":"done"}]}],
+            "usage": {"input_tokens": 8, "output_tokens": 2}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let c = resp_adapter(
+        &server.uri(),
+        spec(ReasoningEffort::High, None, ReasoningField::Auto),
+    );
+    let r1 = c.complete(&[ChatMessage::user("hi")], &[]).await.unwrap();
+    let msgs = vec![
+        ChatMessage::user("hi"),
+        r1.message,
+        ChatMessage::user("finish"),
+    ];
+    c.complete(&msgs, &[]).await.unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[1].body).unwrap();
+    let input = body["input"].as_array().unwrap();
+    assert_eq!(input[1]["type"], "reasoning");
+    assert_eq!(input[2]["role"], "assistant");
+}
+
+#[tokio::test]
+async fn gemini_filters_thought_parts_and_assigns_unique_ids_across_turns() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1beta/models/gemini-3-pro:generateContent"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "secret chain of thought", "thought": true, "thoughtSignature": "SIG1"},
+                {"text": "visible answer"},
+                {"functionCall": {"name": "read_file", "args": {"path": "a.rs"}}}
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 4, "candidatesTokenCount": 6, "thoughtsTokenCount": 20}
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    let ledger = LedgerHandle::new();
+    let rt = route_reasoning(
+        &format!("{}/v1beta", server.uri()),
+        Protocol::Gemini,
+        "models/gemini-3-pro",
+        spec(ReasoningEffort::Medium, None, ReasoningField::Auto),
+    );
+    let c = HttpClient {
+        adapter: GeminiAdapter::from_route(rt).unwrap(),
+        transport: HttpTransport::new(ledger.clone(), 10, 0, "test", 300).unwrap(),
+    };
+    let r1 = c.complete(&[ChatMessage::user("t1")], &[]).await.unwrap();
+    let r2 = c.complete(&[ChatMessage::user("t2")], &[]).await.unwrap();
+    assert_eq!(r1.message.content.as_deref(), Some("visible answer"));
+    assert_ne!(r1.message.tool_calls[0].id, r2.message.tool_calls[0].id);
+    // Gemini 3 medium maps to thinkingLevel "high", recorded truthfully on ledger.
+    {
+        let entries = &ledger.0.lock().unwrap().entries;
+        assert_eq!(entries[0].effective_reasoning, "high");
+    }
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn truncated_empty_reply_preserves_usage_and_shared_ledger_learns_compat() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{
+                "finish_reason": "length",
+                "message": {"role": "assistant", "content": ""}
+            }],
+            "usage": {"prompt_tokens": 111, "completion_tokens": 222}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let ledger = LedgerHandle::new();
+    let c = OpenAiChatClient::new(route(&server.uri()), ledger.clone(), 5, 0, "test").unwrap();
+    assert!(c.complete(&[ChatMessage::user("hi")], &[]).await.is_err());
+    {
+        let entry = &ledger.0.lock().unwrap().entries[0];
+        assert_eq!(entry.prompt_tokens, 111);
+        assert_eq!(entry.completion_tokens, 222);
+    }
+
+    // Learned compat on RunLedger is shared by recreated clients (e.g. validators).
+    let server2 = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(|req: &wiremock::Request| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            if body.get("temperature").is_some() {
+                ResponseTemplate::new(400).set_body_string("temperature is not supported")
+            } else {
+                ResponseTemplate::new(200).set_body_json(ok_body())
+            }
+        })
+        .expect(3)
+        .mount(&server2)
+        .await;
+    let shared_ledger = LedgerHandle::new();
+    let c1 =
+        OpenAiChatClient::new(route(&server2.uri()), shared_ledger.clone(), 10, 0, "v1").unwrap();
+    c1.complete(&[ChatMessage::user("c1")], &[]).await.unwrap();
+    let c2 =
+        OpenAiChatClient::new(route(&server2.uri()), shared_ledger.clone(), 10, 0, "v2").unwrap();
+    c2.complete(&[ChatMessage::user("c2")], &[]).await.unwrap();
+    server2.verify().await;
+}
+
+#[tokio::test]
+async fn transport_blocks_redirects_and_probe_models_strips_gemini_prefix() {
+    let origin = MockServer::start().await;
+    let other = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(307).insert_header("Location", other.uri()))
+        .expect(1)
+        .mount(&origin)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+        .expect(0)
+        .mount(&other)
+        .await;
+    let c = client(&origin.uri());
+    assert!(c.complete(&[ChatMessage::user("hi")], &[]).await.is_err());
+    origin.verify().await;
+    other.verify().await;
+
+    let gem = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/v1beta/models"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "models": [
+                {"name": "models/gemini-2.5-pro"},
+                {"name": "models/gemini-3-flash-preview"}
+            ]
+        })))
+        .expect(1)
+        .mount(&gem)
+        .await;
+    let rt = route_for(&format!("{}/v1beta", gem.uri()), Protocol::Gemini, "g");
+    let listed = revera::provider::probe::models(&rt, "test-secret-key")
+        .await
+        .unwrap();
+    assert_eq!(listed, vec!["gemini-2.5-pro", "gemini-3-flash-preview"]);
+    gem.verify().await;
+}
+
+#[tokio::test]
+async fn dangling_reasoning_item_recovery_stays_local_to_failing_transcript() {
+    let server = MockServer::start().await;
+    // First attempt on bad transcript returns dangling-item 400.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(400).set_body_json(json!({
+            "error": {
+                "message": "Item 'rs_bad' of type 'reasoning' was provided without its required following item."
+            }
+        })))
+        .up_to_n_times(1)
+        .expect(1)
+        .mount(&server)
+        .await;
+    // Retry without dangling reasoning items succeeds; subsequent fresh client also succeeds.
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": [
+                {"type":"reasoning","id":"rs_fresh","encrypted_content":"ENC_FRESH","summary":[]},
+                {"type":"message","content":[{"type":"output_text","text":"ok"}]}
+            ],
+            "usage": {"input_tokens": 5, "output_tokens": 5}
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+
+    let ledger = LedgerHandle::new();
+    let rt = route_reasoning(
+        &server.uri(),
+        Protocol::OpenaiResponses,
+        "o3",
+        spec(ReasoningEffort::High, None, ReasoningField::Auto),
+    );
+    let c1 = HttpClient {
+        adapter: OpenAiResponsesAdapter::from_route(rt.clone()).unwrap(),
+        transport: HttpTransport::new(ledger.clone(), 10, 0, "v1", 300).unwrap(),
+    };
+    let bad_turn = ChatMessage {
+        role: revera::provider::Role::Assistant,
+        content: Some("prior".into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        name: None,
+        provider_state: Some(json!([{"type":"reasoning","id":"rs_bad","encrypted_content":"OLD"}])),
+    };
+    c1.complete(
+        &[ChatMessage::user("hi"), bad_turn, ChatMessage::user("next")],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    // A fresh client sharing the same ledger must still request encrypted reasoning and replay items.
+    let c2 = HttpClient {
+        adapter: OpenAiResponsesAdapter::from_route(rt).unwrap(),
+        transport: HttpTransport::new(ledger, 10, 0, "v2", 300).unwrap(),
+    };
+    let good_turn = ChatMessage {
+        role: revera::provider::Role::Assistant,
+        content: Some("fresh".into()),
+        tool_calls: vec![],
+        tool_call_id: None,
+        name: None,
+        provider_state: Some(json!([{"type":"reasoning","id":"rs_ok","encrypted_content":"OK"}])),
+    };
+    c2.complete(
+        &[
+            ChatMessage::user("start"),
+            good_turn,
+            ChatMessage::user("cont"),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+
+    let reqs = server.received_requests().await.unwrap();
+    assert_eq!(reqs.len(), 3);
+    let fresh_body: serde_json::Value = serde_json::from_slice(&reqs[2].body).unwrap();
+    assert_eq!(
+        fresh_body["include"],
+        json!(["reasoning.encrypted_content"]),
+        "dangling-item recovery must not disable encrypted reasoning globally: {fresh_body}"
+    );
+    assert!(
+        fresh_body["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == "rs_ok"),
+        "fresh client must still replay reasoning items: {fresh_body}"
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn public_routing_extra_headers_do_not_redact_model_in_request_body() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ok_body()))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut rt = route_for(&server.uri(), Protocol::OpenaiChat, "gpt-4o-mini-routing");
+    rt.extra_headers
+        .insert("x-model".into(), "gpt-4o-mini-routing".into());
+    let c = OpenAiChatClient::new(rt, LedgerHandle::new(), 5, 0, "test").unwrap();
+    c.complete(&[ChatMessage::user("use gpt-4o-mini-routing")], &[])
+        .await
+        .unwrap();
+    let reqs = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(body["model"], "gpt-4o-mini-routing");
+    assert_eq!(body["messages"][0]["content"], "use gpt-4o-mini-routing");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn gemini_thought_only_error_omits_thoughts_and_probe_rejects_invalid_utf8() {
+    let gem = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "candidates": [{"content": {"role": "model", "parts": [
+                {"text": "TOP_SECRET_INTERNAL_THOUGHT", "thought": true}
+            ]}}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 0, "thoughtsTokenCount": 9}
+        })))
+        .expect(1)
+        .mount(&gem)
+        .await;
+    let rt = route_for(&gem.uri(), Protocol::Gemini, "gemini-2.5-pro");
+    let c = HttpClient {
+        adapter: GeminiAdapter::from_route(rt).unwrap(),
+        transport: HttpTransport::new(LedgerHandle::new(), 5, 0, "test", 300).unwrap(),
+    };
+    let err = c
+        .complete(&[ChatMessage::user("hi")], &[])
+        .await
+        .expect_err("thought-only response must fail as empty");
+    assert!(
+        !err.to_string().contains("TOP_SECRET_INTERNAL_THOUGHT"),
+        "filtered thought text leaked into error: {err}"
+    );
+
+    let bad = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/models"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_bytes(b"{\"data\":[{\"id\":\"bad-\xff-model\"}]}".to_vec()),
+        )
+        .expect(1)
+        .mount(&bad)
+        .await;
+    let probe_rt = route_for(&bad.uri(), Protocol::OpenaiChat, "m");
+    assert!(
+        revera::provider::probe::models(&probe_rt, "probe-secret-key")
+            .await
+            .is_err(),
+        "invalid UTF-8 in model list JSON must fail"
+    );
 }

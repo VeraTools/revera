@@ -1,6 +1,7 @@
 use super::http::{
     AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
-    capped_effort, detect_400_fallback, route_headers,
+    capped_effort, detect_400_fallback, from_route_api_key, join_endpoint_url, parse_json_response,
+    route_compat_key, route_headers,
 };
 use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
 use crate::config::{ModelRoute, ReasoningEffort, ReasoningField};
@@ -19,13 +20,12 @@ pub type OpenAiChatClient = HttpClient<OpenAiChatAdapter>;
 
 impl OpenAiChatAdapter {
     pub fn from_route(route: ModelRoute) -> Result<Self, ProviderError> {
-        let env_name = route.api_key_env.clone().unwrap_or_default();
-        let api_key =
-            crate::redact::secret_env(&env_name).ok_or(ProviderError::MissingKey(env_name))?;
+        let api_key = from_route_api_key(&route)?;
         Ok(Self::with_api_key(route, api_key))
     }
 
     pub fn with_api_key(route: ModelRoute, api_key: String) -> Self {
+        let api_key = api_key.trim().to_string();
         crate::redact::register(&api_key);
         Self {
             route,
@@ -100,6 +100,14 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         )
     }
 
+    fn compat_key(&self) -> String {
+        route_compat_key(
+            "openai-chat",
+            self.route.base_url.as_deref().unwrap_or(""),
+            &self.route,
+        )
+    }
+
     fn model(&self) -> &str {
         &self.route.model
     }
@@ -126,13 +134,10 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         tools: &[ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<HttpRequestSpec, ProviderError> {
-        let url = format!(
-            "{}/chat/completions",
-            self.route
-                .base_url
-                .as_deref()
-                .unwrap_or("")
-                .trim_end_matches('/')
+        let url = join_endpoint_url(
+            self.route.base_url.as_deref().unwrap_or(""),
+            None,
+            "/chat/completions",
         );
         let msgs: Vec<Value> = messages
             .iter()
@@ -171,29 +176,33 @@ impl ProtocolAdapter for OpenAiChatAdapter {
                 v
             })
             .collect();
-        let tool_specs: Vec<Value> = tools
-            .iter()
-            .map(|t| {
-                json!({
-                    "type": "function",
-                    "function": {"name": t.name, "description": t.description, "parameters": t.parameters}
-                })
-            })
-            .collect();
         let mut body = json!({
             "model": self.route.model,
             "messages": msgs,
-            "tools": tool_specs,
-            "tool_choice": "auto",
             attempt.tokens_key.clone(): self.route.max_output_tokens,
         });
+        if !tools.is_empty() {
+            let tool_specs: Vec<Value> = tools
+                .iter()
+                .map(|t| {
+                    json!({
+                        "type": "function",
+                        "function": {"name": t.name, "description": t.description, "parameters": t.parameters}
+                    })
+                })
+                .collect();
+            body["tools"] = Value::Array(tool_specs);
+            body["tool_choice"] = json!("auto");
+        }
         if self.route.cache
             && !attempt.drop_cache_hint
             && let Some(cache_key) = &self.cache_key
         {
             body["prompt_cache_key"] = json!(cache_key);
         }
-        if !attempt.drop_temperature {
+        let send_temperature = !attempt.drop_temperature;
+        attempt.sent_temperature = Some(send_temperature);
+        if send_temperature {
             body["temperature"] = json!(self.route.temperature);
         }
         // reasoning wire field: openai (reasoning_effort) vs openrouter
@@ -201,7 +210,9 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         // effort is sent as requested; `attempt.reasoning_cap` lowers it
         // only after a provider 400.
         let r = &self.route.reasoning;
-        if r.enabled() && !attempt.drop_reasoning {
+        let send_reasoning = r.enabled() && !attempt.drop_reasoning;
+        attempt.sent_reasoning = Some(send_reasoning);
+        if send_reasoning {
             match self.reasoning_field() {
                 ReasoningField::Openai => {
                     body["reasoning_effort"] = json!(self.effort(attempt).as_str());
@@ -254,27 +265,33 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         ) {
             return p;
         }
-        if status >= 400 {
-            return Parse::Err(ProviderError::Http(format!(
-                "HTTP {status}: {}",
-                crate::text::excerpt_bytes(body, 400)
-            )));
-        }
-        let parsed: Value = match serde_json::from_str(body) {
+        let parsed = match parse_json_response(status, body) {
             Ok(p) => p,
-            Err(e) => {
-                return Parse::Err(ProviderError::Other(format!(
-                    "bad JSON response: {e}: {}",
-                    crate::text::excerpt_bytes(body, 300)
-                )));
-            }
+            Err(err) => return Parse::Err(err),
+        };
+        let usage = Usage {
+            prompt_tokens: parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+            completion_tokens: parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+            cached_prompt_tokens: parsed["usage"]["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .or_else(|| parsed["usage"]["prompt_cache_hit_tokens"].as_u64())
+                .unwrap_or(0),
+            cache_write_tokens: 0,
+            // response `reasoning_content`/`reasoning` fields are ignored
+            // except usage accounting (completion_tokens_details)
+            reasoning_tokens: parsed["usage"]["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or(0),
         };
         let msg = &parsed["choices"][0]["message"];
         if msg.is_null() {
-            return Parse::Err(ProviderError::Other(format!(
-                "no choices[0].message in response: {}",
-                crate::text::excerpt_bytes(&parsed.to_string(), 500)
-            )));
+            return Parse::ErrWithUsage(
+                ProviderError::Other(format!(
+                    "no choices[0].message in response: {}",
+                    crate::text::excerpt_bytes(&parsed.to_string(), 500)
+                )),
+                usage,
+            );
         }
         // content may be a string, null, or an array of parts
         // (e.g. [{"type":"text","text":"..."}]) — join the text parts.
@@ -294,39 +311,42 @@ impl ProtocolAdapter for OpenAiChatAdapter {
         let mut calls = Vec::new();
         if let Some(arr) = msg["tool_calls"].as_array() {
             for t in arr {
-                let name = t["function"]["name"].as_str().unwrap_or("").to_string();
+                let id = t["id"].as_str().unwrap_or("").trim().to_string();
+                let name = t["function"]["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if id.is_empty() || name.is_empty() {
+                    return Parse::ErrWithUsage(
+                        ProviderError::Other(
+                            "malformed tool call in response: missing id or name".into(),
+                        ),
+                        usage,
+                    );
+                }
                 let raw = t["function"]["arguments"].as_str().unwrap_or("{}");
                 let arguments = serde_json::from_str(raw).unwrap_or_else(|_| json!({"_raw": raw}));
                 calls.push(ToolCall {
-                    id: t["id"].as_str().unwrap_or("").to_string(),
+                    id,
                     name,
                     arguments,
                 });
             }
         }
+        let has_content = content.as_deref().is_some_and(|s| !s.trim().is_empty());
         if parsed["choices"][0]["finish_reason"].as_str() == Some("length")
-            && content.is_none()
+            && !has_content
             && calls.is_empty()
         {
-            return Parse::Err(ProviderError::Other(
-                "output truncated at max_output_tokens with empty content; raise max_output_tokens or lower reasoning effort"
-                    .into(),
-            ));
+            return Parse::ErrWithUsage(
+                ProviderError::Other(
+                    "output truncated at max_output_tokens with empty content; raise max_output_tokens or lower reasoning effort"
+                        .into(),
+                ),
+                usage,
+            );
         }
-        let usage = Usage {
-            prompt_tokens: parsed["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
-            completion_tokens: parsed["usage"]["completion_tokens"].as_u64().unwrap_or(0),
-            cached_prompt_tokens: parsed["usage"]["prompt_tokens_details"]["cached_tokens"]
-                .as_u64()
-                .or_else(|| parsed["usage"]["prompt_cache_hit_tokens"].as_u64())
-                .unwrap_or(0),
-            cache_write_tokens: 0,
-            // response `reasoning_content`/`reasoning` fields are ignored
-            // except usage accounting (completion_tokens_details)
-            reasoning_tokens: parsed["usage"]["completion_tokens_details"]["reasoning_tokens"]
-                .as_u64()
-                .unwrap_or(0),
-        };
         Parse::Ok(
             ChatMessage {
                 role: Role::Assistant,

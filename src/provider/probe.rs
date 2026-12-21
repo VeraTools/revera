@@ -1,10 +1,13 @@
 //! Dashboard connectivity probes reuse the review adapters and HTTP transport.
 use super::http::{
-    AttemptState, HttpClient, HttpRequestSpec, HttpTransport, Parse, ProtocolAdapter,
+    AttemptState, BodyReadError, HttpClient, HttpRequestSpec, HttpTransport, MAX_RESPONSE_BYTES,
+    Parse, ProtocolAdapter, build_client, join_endpoint_url, read_bounded_bytes,
+    shared_http_client,
 };
 use super::{ChatMessage, LedgerHandle, ModelClient, ProviderError, Usage};
 use crate::config::{ModelRoute, Protocol, VeraEndpoint};
 use serde_json::{Value, json};
+use std::time::Duration;
 
 fn transport(
     role: &str,
@@ -12,42 +15,18 @@ fn transport(
     retries: u32,
     timeout_secs: u64,
 ) -> Result<HttpTransport, ProviderError> {
-    let mut transport =
-        HttpTransport::new(LedgerHandle::new(), requests, retries, role, timeout_secs)?;
-    transport.http = crate::tls::with_bundled_roots(reqwest::Client::builder())
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(concat!("revera/", env!("CARGO_PKG_VERSION")))
-        .timeout(std::time::Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|error| ProviderError::Other(error.to_string()))?;
-    Ok(transport)
+    HttpTransport::new(LedgerHandle::new(), requests, retries, role, timeout_secs)
 }
 
-pub async fn model(route: ModelRoute, key: String) -> Result<(), ProviderError> {
+pub async fn model(mut route: ModelRoute, key: String) -> Result<(), ProviderError> {
+    if route.protocol == Protocol::Scripted {
+        return Err(ProviderError::Other(
+            "connectivity tests require an HTTP protocol".into(),
+        ));
+    }
+    route.cache = false;
     let transport = transport("connectivity", 3, 1, route.timeout_secs)?;
-    let client: Box<dyn ModelClient> = match route.protocol {
-        Protocol::OpenaiChat => Box::new(HttpClient {
-            adapter: super::openai_chat::OpenAiChatAdapter::with_api_key(route, key),
-            transport,
-        }),
-        Protocol::OpenaiResponses => Box::new(HttpClient {
-            adapter: super::openai_responses::OpenAiResponsesAdapter::with_api_key(route, key),
-            transport,
-        }),
-        Protocol::Anthropic => Box::new(HttpClient {
-            adapter: super::anthropic::AnthropicAdapter::with_api_key(route, key),
-            transport,
-        }),
-        Protocol::Gemini => Box::new(HttpClient {
-            adapter: super::gemini::GeminiAdapter::with_api_key(route, key),
-            transport,
-        }),
-        Protocol::Scripted => {
-            return Err(ProviderError::Other(
-                "connectivity tests require an HTTP protocol".into(),
-            ));
-        }
-    };
+    let client = build_client(route, Some(key), None, transport)?;
     client
         .complete(&[ChatMessage::user("Reply with OK.")], &[])
         .await?;
@@ -78,10 +57,7 @@ impl ProtocolAdapter for Embedding {
         _: &mut AttemptState,
     ) -> Result<HttpRequestSpec, ProviderError> {
         Ok(HttpRequestSpec {
-            url: format!(
-                "{}/embeddings",
-                self.endpoint.base_url.trim_end_matches('/')
-            ),
+            url: join_endpoint_url(&self.endpoint.base_url, None, "/embeddings"),
             headers: vec![("Authorization".into(), format!("Bearer {}", self.key))],
             body: json!({"model": self.endpoint.model, "input": ["connectivity test"]}),
         })
@@ -104,6 +80,7 @@ impl ProtocolAdapter for Embedding {
 }
 
 pub async fn embedding(endpoint: VeraEndpoint, key: String) -> Result<(), ProviderError> {
+    let key = key.trim().to_string();
     crate::redact::register(&key);
     let timeout_secs = u64::from(
         endpoint
@@ -119,63 +96,75 @@ pub async fn embedding(endpoint: VeraEndpoint, key: String) -> Result<(), Provid
 }
 
 pub async fn models(route: &ModelRoute, key: &str) -> Result<Vec<String>, ProviderError> {
-    let transport = transport("model-list", 1, 0, route.timeout_secs)?;
-    let base = route
-        .base_url
-        .as_deref()
-        .unwrap_or(match route.protocol {
-            Protocol::Anthropic => "https://api.anthropic.com",
-            Protocol::Gemini => "https://generativelanguage.googleapis.com",
-            _ => "",
-        })
-        .trim_end_matches('/');
+    let key = key.trim();
+    let _secret_guard = crate::redact::ScopedSecret::new(key);
+    let http = shared_http_client()?;
+    let base = route.base_url.as_deref().unwrap_or(match route.protocol {
+        Protocol::Anthropic => "https://api.anthropic.com",
+        Protocol::Gemini => "https://generativelanguage.googleapis.com",
+        _ => "",
+    });
     let (url, auth) = match route.protocol {
         Protocol::OpenaiChat | Protocol::OpenaiResponses => (
-            format!("{base}/models"),
+            join_endpoint_url(base, None, "/models"),
             ("Authorization", format!("Bearer {key}")),
         ),
         Protocol::Anthropic => (
-            format!("{}/v1/models", base.trim_end_matches("/v1")),
+            join_endpoint_url(base, Some("/v1"), "/v1/models"),
             ("x-api-key", key.into()),
         ),
         Protocol::Gemini => (
-            format!("{base}/v1beta/models"),
+            join_endpoint_url(base, Some("/v1beta"), "/v1beta/models"),
             ("x-goog-api-key", key.into()),
         ),
         Protocol::Scripted => return Ok(vec![]),
     };
-    let mut request = transport.http.get(url).header(auth.0, auth.1);
+    let mut request = http
+        .get(url)
+        .timeout(Duration::from_secs(route.timeout_secs))
+        .header(auth.0, auth.1);
     if route.protocol == Protocol::Anthropic {
         request = request.header("anthropic-version", "2023-06-01");
     }
     for (name, value) in super::http::route_headers(route) {
         request = request.header(name, value);
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|e| ProviderError::Http(crate::redact::diagnostic(&e.to_string())))?;
+    let response = request.send().await.map_err(|e| {
+        ProviderError::Http(crate::redact::diagnostic(&e.without_url().to_string()))
+    })?;
     if !response.status().is_success() {
         return Err(ProviderError::Http(format!(
             "model list: HTTP {}",
             response.status()
         )));
     }
-    let value: Value = response
-        .json()
+    let body = read_bounded_bytes(response, MAX_RESPONSE_BYTES, false)
         .await
-        .map_err(|e| ProviderError::Http(e.to_string()))?;
+        .map_err(|e| match e {
+            BodyReadError::Reqwest(err) => {
+                ProviderError::Http(crate::redact::diagnostic(&err.without_url().to_string()))
+            }
+            BodyReadError::TooLarge(limit) => {
+                ProviderError::Http(format!("model list exceeded {limit} byte limit"))
+            }
+        })?;
+    let value: Value = serde_json::from_slice(&body)
+        .map_err(|e| ProviderError::Http(crate::redact::diagnostic(&e.to_string())))?;
     let items = value["data"]
         .as_array()
         .or_else(|| value["models"].as_array());
+    let strip_gemini_prefix = route.protocol == Protocol::Gemini;
     Ok(items
         .into_iter()
         .flatten()
         .filter_map(|item| {
-            item["id"]
-                .as_str()
-                .or_else(|| item["name"].as_str())
-                .map(str::to_owned)
+            let raw = item["id"].as_str().or_else(|| item["name"].as_str())?;
+            let normalized = if strip_gemini_prefix {
+                raw.strip_prefix("models/").unwrap_or(raw)
+            } else {
+                raw
+            };
+            Some(normalized.to_owned())
         })
         .collect())
 }
