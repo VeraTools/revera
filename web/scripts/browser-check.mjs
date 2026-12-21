@@ -808,7 +808,10 @@ function tunedApiYaml(yaml) {
       ...embeddingTuning,
     }),
   );
-  doc.getIn(['vera', 'embedding']).items[3].key.commentBefore = ' Provider rate limit';
+  doc
+    .getIn(['vera', 'embedding'])
+    .items.find((pair) => pair.key.value === 'max_concurrent_requests').key.commentBefore =
+    ' Provider rate limit';
   doc.setIn(
     ['vera', 'reranker'],
     doc.createNode({

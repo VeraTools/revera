@@ -6,6 +6,11 @@ or repository secrets. You can also privately review open public PRs without
 installing the App on their repositories. For reviews hosted by GitHub instead,
 use the [Action](action.md).
 
+**Contents**
+- **Setup & deployment:** [Quickstart](#quickstart) · [Deployment reference](#deployment-reference) · [HTTPS reverse proxy](#https-reverse-proxy) · [Upgrading](#upgrading)
+- **Operating the App:** [Connected accounts](#connected-accounts-and-organizations) · [Triggers, review modes and mentions](#triggers-review-modes-and-mentions) · [Pull requests](#pull-requests) · [External public PR reviews](#external-public-pr-reviews) · [Fixes (opt-in)](#fixes-opt-in) · [Review lifecycle](#review-lifecycle)
+- **Security, API & troubleshooting:** [Security model](#security-model) · [Server API](#server-api) · [Troubleshooting](#troubleshooting)
+
 ## Quickstart
 
 1. Start the container on a server with a public HTTPS address and persistent
@@ -42,8 +47,9 @@ use the [Action](action.md).
    and install an app on that account.
 5. Return to the dashboard and connect a model endpoint, model ID and key.
    Test the connection and finish setup. One model route is enough: validation
-   reuses it in a fresh conversation. Retrieval is optional; if enabled,
-   configure and test its embedding endpoint. You can also configure a reranker.
+   reuses it in a fresh conversation. Retrieval is optional; enabling it defaults
+   to on-device Blink Code (no endpoint or key needed), or you can select the
+   API backend to configure and test an embedding endpoint and optional reranker.
 
 Comment `@<app-slug> review` on a PR to start a review. The default trigger
 is **mention**. Choose **auto** in the dashboard if you want reviews on PR
@@ -85,8 +91,8 @@ server configuration for its global defaults; a repository's YAML can differ.
 Reviews read guidance and skills from the PR's immutable base commit, not its
 head. External/private reviews ignore these preferences and notes.
 
-The admin-only read APIs are `GET /api/repos/{owner}/{repo}/guidance` and
-`GET /api/repos/{owner}/{repo}/guidance/file?path=AGENTS.md`. The file endpoint
+The admin-only read APIs are `GET /api/repos/:owner/:repo/guidance` and
+`GET /api/repos/:owner/:repo/guidance/file?path=AGENTS.md`. The file endpoint
 only serves preview candidates. A truncated GitHub tree is marked in the
 preview. Guidance stays `off` by default; see [configuration](configuration.md#review).
 
@@ -220,11 +226,6 @@ commands receive help. A valid command gets an eyes reaction and forces a
 review of the current head, including drafts and otherwise skipped authors.
 A closed PR gets a reply instead. Allowed-owner and off settings still apply.
 
-When upgrading settings without a trigger field, the default becomes
-**mention**, not auto. Select auto to retain automatic reviews. Legacy
-`enabled: false` repository settings become off; `enabled: true` inherits.
-Legacy `default_enabled: false` becomes a global off default.
-
 ### Enable mentions on an existing GitHub App
 
 New apps request the permission and event during setup. Existing apps need
@@ -309,7 +310,7 @@ keeps review status, job history, fixes and repository settings together. A noti
 links to GitHub when a conversation exceeds the response limits.
 
 The administrator-only APIs are `GET /api/pulls` and
-`GET /api/repos/{owner}/{repo}/pulls/{number}`; GitHub conversation data is cached
+`GET /api/repos/:owner/:repo/pulls/:number`; GitHub conversation data is cached
 for 20 seconds, bodies are redacted, and external images are links rather than
 automatically loaded content.
 
@@ -810,6 +811,7 @@ selects keyed REST. Store keys in the dashboard or server environment, never YAM
 /data/session-key             cookie signing key (0600)
 /data/bootstrap-admin         first-admin bootstrap marker (0600)
 /data/setup-token             setup token (0600; deleted after setup)
+/data/playbook/               operator reviewer method and skill overrides
 /data/seen.json               reconciliation checkpoints
 /data/mentions.json           recent @mention dedupe records (up to 4096)
 /data/repos/<owner>/<repo>/   reusable checkouts and warm Vera index
@@ -851,107 +853,32 @@ Back up the data directory, then update with the same volume:
   `podman rm -f revera`, then repeat the original run command with the same volume.
   Restarting the old container alone does not use the new image.
 
-Check the [trigger migration](#triggers-review-modes-and-mentions) and
-[existing-app permission step](#enable-mentions-on-an-existing-github-app).
+Check the [existing-app permission step](#enable-mentions-on-an-existing-github-app).
+If your YAML sets `vera.version` explicitly, keep it aligned with the image's
+Vera release (the CLI does not enforce it during review).
 
-### From 0.12.6 to 0.13.0
+### From 0.13.0 to 0.14.0
 
-The image ships Vera 2.6.0. Existing retrieval settings keep their model.
-When the dashboard creates a new `vera` block, it selects Blink Code.
-Switching an existing repository from Potion Code to Blink Code
-rebuilds its index on the next fresh review.
+No change is required. The image ships Vera 3.0.0, which uses index format v3
+(flat vector files instead of `sqlite-vec`). Existing Vera indexes rebuild
+automatically on format mismatch during the next review or index job. If your
+YAML sets `vera.version` explicitly, update it to `"3.0.0"`.
 
-### From 0.12.2 to 0.12.6
+### Older upgrades (0.7.0 to 0.13.0)
 
-No change is required. The image ships Vera 2.5.0. Existing Vera indexes remain
-valid; unverified or format-incompatible indexes are rebuilt automatically
-during review, while an unhealthy index is discarded (leaving that review
-lexical-only) and rebuilt on the next fresh review.
+See [`CHANGELOG.md`](../CHANGELOG.md) for routine behavior notes. Action-required
+items when jumping across older releases:
 
-### From 0.12.1 to 0.12.2
-
-No change is required. The image ships Vera 2.4.1. A review that has to build
-the Vera index from scratch spends at most half of its investigation time on
-it; if the build does not finish, the next review continues from the saved
-embeddings.
-
-### From 0.12.0 to 0.12.1
-
-No change is required. Reranking now sends 20 candidates of up to 2000
-characters each instead of 50 of up to 4800, which uses about a third of the
-reranker tokens. Set `vera.reranker.candidates` and `vera.reranker.max_doc_chars`
-to change it. The first review after the upgrade does not reuse earlier
-results, because the reranker budget is part of the review identity; the Vera
-index cache stays warm.
-
-### From 0.11.x to 0.12.0
-
-No change is required. Model requests now time out after 300 seconds instead
-of a fixed 120; set `timeout_secs` on a model route to change it. Embedding
-requests keep their 120-second default and `vera.embedding.timeout_secs`.
-Budgets you have not set yourself use the larger built-in defaults. The first
-review after the upgrade does not reuse earlier results, because budgets and
-the timeout are part of the review identity.
-
-### From 0.10.x to 0.11.0
-
-No change is required. Reviews use the built-in playbook until you edit it on
-the **Playbook** page. `deep` reviews now run five focused passes and take
-longer and use more requests than before; the first review after the upgrade
-does not reuse earlier results, because the playbook is part of the review
-identity.
-
-### From 0.9.x to 0.10.0
-
-No change is required. The **Pull requests** page uses the App's existing
-read permissions. Repository guidance stays off until you choose a level in
-**Settings → Review** or per repository under **Repositories → Review
-guidance**.
-
-### From 0.8.x to 0.9.0
-
-Default-branch push indexing is now **off by default**, including for existing
-settings files. Reviews still update their own index, and in mention mode a new
-reviewable PR warms its default-branch base. To keep indexing every push,
-enable **Settings → Review → Index default-branch pushes**. Turning it on can
-also index a repository whose default branch moved in the few minutes before,
-since the last background check.
-
-### From 0.7.0 to 0.8.0
-
-No change is required for an existing review-only installation. Keep the data
-volume: old jobs default to installed/GitHub publication, existing settings
-remain valid, private Apps keep working, and external tracking and fix
-execution stay off. Fix offers are visible by default but do not run anything.
-
-- To connect other owners, [make the registered App public and approve each
-  owner](#connected-accounts-and-organizations). A setup manifest cannot update
-  the existing registration. Add the `/repositories` Setup URL for the return flow.
-- No new Contents permission is needed for reviews, external reviews or agent
-  instructions. To publish approved fixes, [change the existing App to
-  **Contents: write**](#change-an-existing-github-app) and have each installation
-  owner accept it; **Permission update required** shows a pending difference.
-  Then verify the sandbox and choose consent/execution in
-  [Settings → Fixes](#fixes-opt-in). Permission alone does not enable fixes.
-  For Podman on SELinux hosts, see the label setting in
-  [Sandbox runtime and test tools](#sandbox-runtime-and-test-tools).
-  Patch-only previews need no Contents write; keep it read-only otherwise.
-- Review details now show accepted findings by default. Use **Show diagnostics**
-  for rejected or uncertain candidates; they no longer look like confirmed defects.
-- Quick and Deep still use the budget-scaled behavior introduced in 0.7.0;
-  custom profiles still replace the built-ins. **Settings → Budgets** previews
-  the current built-in limits.
-
-Configuration can name an expected Vera version, but the CLI does not enforce
-it during review. Keep that setting aligned with the image's Vera release.
-
-Older servers without a dashboard may have no `client_secret` in `app.json`.
-Add `https://<your-host>/auth/callback` in the App's authorization callback
-URLs and generate an OAuth client secret. Stop the server and add the
-`client_secret` field without changing other credentials or file permissions.
-If absent, create `settings.json` with `{"admins":["your-github-login"]}`.
-Restart and sign in. Do not delete a bootstrap marker to reopen enrollment.
-Old flat job logs are not imported; archive them separately if needed.
+| Transition | Action / key change |
+|---|---|
+| `0.12.6 → 0.13.0` | Ships Vera 2.6.0; dashboard defaults new `vera` blocks to Blink Code (switching from Potion Code rebuilds the index). |
+| `0.12.0 → 0.12.1` | Reranker defaults changed to 20 candidates / 2,000 chars (`vera.reranker.candidates`, `max_doc_chars`). |
+| `0.11.x → 0.12.0` | Default model request timeout raised to 300 s (`timeout_secs`); embedding keeps 120 s. |
+| `0.10.x → 0.11.0` | Built-in playbook added; `deep` runs five focused passes. |
+| `0.9.x → 0.10.0` | **Pull requests** page added; repository guidance stays `off` until enabled. |
+| `0.8.x → 0.9.0` | Default-branch push indexing is now **off by default** (re-enable under **Settings → Review → Index default-branch pushes**). |
+| `0.7.0 → 0.8.0` | Settings without a `trigger` field default to **mention** (not `auto`); legacy `enabled: false` becomes `off`, `default_enabled: false` becomes global `off`. For fixes, grant **Contents: write** and accept permissions; on SELinux Podman hosts see [Sandbox runtime and test tools](#sandbox-runtime-and-test-tools). |
+| Pre-dashboard (`< 0.7.0`) | Add `https://<your-host>/auth/callback` to App OAuth callbacks, generate `client_secret`, stop the server and add it to `app.json` (plus `settings.json` with `{"admins":["your-github-login"]}` if absent). Never delete a bootstrap marker to reopen enrollment. |
 
 ## Security model
 
@@ -1062,6 +989,10 @@ Dashboard API writes require an administrator session and CSRF token.
   requested permissions, selection, management links and counts for approved,
   accessible installations. `POST /api/installations/reconcile` refreshes inventory.
   `PUT /api/owners/:login` approves an installed owner; `DELETE` revokes it.
+- `GET /api/repos/:owner/:repo/guidance` and `GET /api/repos/:owner/:repo/guidance/file?path=AGENTS.md`
+  preview repository guidance and skills on the default branch.
+- `GET /api/pulls` and `GET /api/repos/:owner/:repo/pulls/:number` serve the
+  **Pull requests** page (admin-only, cached 20 s, bodies redacted).
 
 ### External settings API
 
@@ -1090,37 +1021,18 @@ Dashboard API writes require an administrator session and CSRF token.
 
 ## Troubleshooting
 
-- If the server will not start, check the data directory's ownership, HTTPS
-  public URL and any existing YAML file. A missing default config is allowed
-  for first setup; an invalid one is not.
-- If first-time setup returns 401, use the exact logged link.
-  A rejected sign-in usually means the login is not an administrator or first
-  setup finished in a different browser.
-- If a connection failure returns you to setup, check the individual
-  investigator, validator and embedding results. Signed-in administrators can
-  use **Open settings** or visit `/settings` to repair the saved configuration.
-  Setup completion still requires successful tests for the configured connections.
-- For an embedding HTTP 400, check the endpoint, key and supported model ID.
-  Embedding models produce search vectors; rerankers reorder search results and
-  cannot replace an embedding model. To continue without semantic search, turn
-  off **Use Vera retrieval** under **Repository search**, test connections again,
-  then finish setup. Retrieval is optional, but its embedding test must pass
-  while API retrieval is enabled.
-- If mentions do nothing, check the App's Issues permission, Issue comment
-  subscription and installation approval. Confirm the repository is not off
-  and the commenter is an owner, member or collaborator.
-- If auto reviews do not start, check the trigger, allowed owners, installation
-  access, drafts and skipped authors. Installing does not backfill open PRs.
-- If an organization is missing, check App visibility on GitHub, its installation
-  and its Revera approval separately. Use **Connected accounts → Refresh**;
-  **Manage on GitHub** changes repository selection or accepts permissions.
-- If an external URL is rejected, use the exact URL format above and check
-  that the PR is open and public. For rate limits, wait for the displayed retry
-  delay; private repositories need the installed-review path instead.
-- For partial or failed reviews, open the redacted job log in Reviews and
-  check key names, endpoints and the report's stop reason. Fork skips are partial.
-- For Vera failures, confirm the binary is on `PATH` and embedding keys are
-  present. Do not share an explicit `vera.home` or `REVERA_VERA_HOME` between
-  concurrent repositories.
-- For webhook 401 responses, check signatures, proxy body handling and that
-  `/data/app.json` belongs to this App.
+| Symptom | Cause / check | Action |
+|---|---|---|
+| Server will not start | Data directory ownership, HTTPS public URL, or invalid YAML | Check UID 10001 ownership on `/data`, `REVERA_PUBLIC_URL`, and any existing `revera.yaml` (missing default config is allowed for first setup; invalid is not). |
+| First-time setup returns 401 | Wrong setup URL or non-admin login | Use the exact logged link; rejected sign-in means the login is not an admin or setup finished in another browser. |
+| Connection check returns to setup | Failing investigator, validator, or embedding probe | Check each probe result; signed-in admins can visit `/settings` (**Open settings**) to repair config. All configured connections must pass. |
+| Embedding HTTP 400 | Wrong endpoint, key, or model ID (e.g. reranker used as embedding model) | Fix the embedding model settings, or disable **Use Vera retrieval** under **Repository search** and re-test. |
+| Mentions do nothing | Missing Issues permission, `issue_comment` event, or approval | Verify App permissions/events, installation approval, repository is not `off`, and commenter is owner/member/collaborator. |
+| Auto reviews do not start | Trigger, owner approval, drafts, or skipped authors | Check trigger mode, allowed owners, installation access, draft filter, and skipped authors (installing does not backfill open PRs). |
+| Organization missing | Visibility, installation, or Revera approval pending | Use **Connected accounts → Refresh** and **Manage on GitHub** to adjust repository selection or accept permissions. |
+| `Permission update required` / `Access unavailable` | App permissions changed on GitHub or owner revoked access | Have the installation owner accept the pending permission update under **Manage on GitHub**. |
+| `bwrap: Can't remount readonly on /` | SELinux label or container restriction on sandbox | See [Sandbox runtime and test tools](#sandbox-runtime-and-test-tools). |
+| External URL rejected / HTTP 429 | Not an open public `github.com` PR, or rate limit hit | Use the exact PR URL format; wait for retry delay on 429; use an installation for private repositories. |
+| Partial or failed review | Provider, budget, key name, or fork skip | Open the redacted job log in **Reviews** and inspect stop reason, key names, and endpoints. |
+| Vera retrieval failure | Missing `vera` binary, missing key (for `backend: api`), or shared `vera.home` | Confirm `vera` is on `PATH`, embedding keys are set (for `backend: api`), and never share `vera.home`/`REVERA_VERA_HOME` across concurrent repos. |
+| Webhook 401 | Signature mismatch, proxy body rewrite, or wrong `app.json` | Check webhook secret, reverse-proxy raw body forwarding, and that `/data/app.json` matches this App. |

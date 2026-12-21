@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.14.0
+
+- The Action and container image now install Vera 3.0.0 (was 2.6.0), which retires `sqlite-vec` dual storage in favor of authoritative flat SIMD vector files (index format v3), hardens ORT extraction and wrapper locking, tightens origin-bound credentials and MCP workspace roots, and improves parsing, discovery, indexing, and retrieval reliability. Existing cached indexes rebuild automatically on format mismatch.
+- Updated `rust-embed` to 8.14.0, `webpki-root-certs` to 1.0.12, and `softprops/action-gh-release` to 3.0.6.
+- Dashboard `ConfigDocument.replace()` now clears stashed API embedding tuning; finding deduplication compares unique normalized title tokens cleanly; `scripts/test-verify-release-report.sh` is now executable; and `web/scripts/browser-check.mjs` locates the tuning comment key by name.
+
 ## v0.13.0
 
 - The Action and container install Vera 2.6.0. New dashboard retrieval configurations use Blink Code, a smaller on-device embedding model. Set `vera.backend: blink-code` to switch. Existing `local` and implicit YAML backends keep Potion Code. Switching models rebuilds the index.
@@ -219,7 +225,7 @@
 
 Existing setups keep working without changes. Fix execution and external PR
 tracking are off by default, and no new GitHub permission is needed for
-reviews. See [Upgrading from 0.7.0](docs/server.md#from-070-to-080).
+reviews. See [Older upgrades (0.7.0 to 0.13.0)](docs/server.md#older-upgrades-070-to-0130).
 
 - Connected accounts: the Repositories page lists every installation of your
   GitHub App with its status (allowed, awaiting approval, permission update

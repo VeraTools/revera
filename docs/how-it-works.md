@@ -275,7 +275,7 @@ model in a new conversation or a separate `models.validator` route.
 
 Delegated review uses `models.lead` and `models.workers`, both inheriting the
 investigator when omitted. Planning has read-only repository tools, no web
-access and a six-call tool budget; synthesis has `read_file`.
+access and a six-call tool budget; synthesis has `read_file` (and `read_skill` when repository skills are listed).
 A failed worker creates a coverage gap and makes the run partial. Panel uses
 named `models.scouts` with labels from `panel.focuses`, in order; a single
 scout runs once per label. There is no voting: a claim from one scout still
@@ -283,13 +283,16 @@ goes to validation.
 
 In the [strategy evaluation](evaluation.md#strategy-and-retrieval-comparison-meta-muse-spark-on-every-route),
 multiple lanes did not improve recall and cost more. Panels also produced
-more false positives. Measure a benefit on your own repositories before
-choosing them. Route and budget keys are in the
-[configuration reference](configuration.md#delegated-and-panel).
+more false positives. Those earlier tests used homogeneous or unspecialized
+lanes (unlike the built-in `deep` profile's five playbook-skill lanes, which
+trade higher request volume and noise risk for broader coverage). Measure a
+benefit on your own repositories before choosing them. Route and budget keys
+are in the [configuration reference](configuration.md#delegated-and-panel).
 
 ## Vera integration
 
-`vera:` configuration becomes the subprocess environment (`backend: api`
+`vera:` configuration becomes the subprocess environment (on-device `local`
+and `blink-code` run without external embedding endpoints; `backend: api`
 sets `VERA_BACKEND=api` plus `EMBEDDING_*`/`RERANKER_*` from the configured
 env names). `.revera/vera-cache.json` records Vera version, backend,
 embedding model, vector dimension and `index_key`, and is rewritten only after a

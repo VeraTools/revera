@@ -55,7 +55,7 @@ the models and prints the publication plan, but posts nothing to GitHub.
 ## Profiles and reports
 
 Add `--profile quick` for a smaller budget or `--profile deep` for a larger
-one. Both keep validation and the configured strategy. User-defined profiles
+one. Both keep validation on; `deep` also switches a baseline review to a five-lane panel. User-defined profiles
 can override them. See [profiles](configuration.md#profiles).
 
 The CLI exits `0` for `complete`, `2` for `partial`, and another code for
@@ -70,7 +70,6 @@ tested patch. See [finding details](how-it-works.md#findings).
 The separate `carried` list contains previously published findings still open
 from earlier reviews, excluding this run's findings. It keeps instructions and
 fix requests available without changing accepted counts or posting them again.
-Reports without this optional field are still supported.
 
 An identical completed review can be reused. Add `--force` to run it again.
 
@@ -81,7 +80,7 @@ Use `--guidance off|review|agents|skills` to override `review.guidance` (default
 Append operator review notes with `--notes-file notes.md`; combined with
 `review.notes`, the limit is 8000 characters. With `--event` (and without
 `--private`, which ignores notes), the notes file must be outside the checkout,
-because the PR controls files inside it. Both investigators and validators
+because the PR controls files inside it (see [event mode trust](configuration.md#event-mode-trust)). Both investigators and validators
 receive the same context. Changing the mode or notes invalidates a stored
 review, but keeps the Vera index warm. Private external reviews ignore notes
 and force guidance off. See [guidance settings](configuration.md#review).

@@ -10,7 +10,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings
 cargo test --locked               # finds Vera on PATH unless REVERA_TEST_VERA is set
 scripts/test-install-revera.sh && scripts/test-install-vera.sh && scripts/test-action-outcome.sh
 scripts/test-verify-release-report.sh  # release-verify report checks (mock GitHub)
-scripts/check-versions.sh          # Cargo.toml and action.yml agree
+scripts/check-versions.sh          # Cargo.toml, action.yml, and Vera pins agree
 scripts/check-docs-hygiene.sh      # tracked text has no routing intermediary names
 eval/test-run-all.sh               # eval runner plan (no API calls)
 eval/test-frozen.sh                # frozen-candidate harness with scripted validators
@@ -61,12 +61,12 @@ otherwise).
 
 ## Releasing
 
-1. Bump `version` in `Cargo.toml` (and `Cargo.lock`) and the
-   `revera-version` default in `action.yml`; `scripts/check-versions.sh`
-   must pass.
+1. Bump `version` in `Cargo.toml` (and `Cargo.lock`), the `revera-version`
+   default in `action.yml` (plus all Vera pins when bumping Vera), and add a
+   `## vX.Y.Z` section to `CHANGELOG.md`; `scripts/check-versions.sh` must pass.
 2. Merge to `main`, then tag the merge commit `vX.Y.Z` and push the tag.
 3. `release.yml` builds static `x86_64` and `aarch64` musl binaries and
-   publishes them with SHA-256 checksums and generated notes. It also pushes
+   publishes them with SHA-256 checksums and notes from `CHANGELOG.md`. It also pushes
    the `ghcr.io/veratools/revera:X.Y.Z` image (amd64 and arm64). It does not
    mark the release Latest, move the `vX` major tag or move the `:0` image.
 4. Prove the published binary on a fixture PR with a known defect:

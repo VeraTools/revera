@@ -54,8 +54,9 @@ For a dashboard and mention commands, use the [self-hosted GitHub App](server.md
    so a PR cannot change the endpoints or credential names its own review uses.
 
 Keep the explicit head checkout: GitHub's default merge ref is not the tree
-Revera reviews. Findings are posted inline when they sit on diff lines;
-other accepted findings go in the managed summary. Later pushes update the
+Revera reviews. Findings are posted inline when they sit on diff lines and
+meet `review.inline_min_severity` (default `medium`); other accepted findings
+go in the managed summary. Later pushes update the
 same review state without duplicating still-open findings.
 
 A complete review with accepted or carried findings also has a collapsed **Fix with
@@ -78,7 +79,7 @@ through `env:` using the names in your configuration.
 | `publish` | `comment` | `dry-run` prints the plan without posting |
 | `fail-on` | `failed` | `failed`, `partial` or `never` |
 | `revera-version` | pinned to the Action release | Revera binary to install |
-| `vera-version` | `2.6.0` | Vera binary to install; skipped when retrieval is off |
+| `vera-version` | `3.0.0` | Vera binary to install; skipped when retrieval is off |
 | `github-token` | `${{ github.token }}` | Token for PR data and comments |
 | `cache` | `true` | Cache the Vera index between runs |
 
@@ -90,8 +91,8 @@ with:
   fail-on: partial
 ```
 
-Built-in Quick and Deep scale from your configured budget without changing
-validation or strategy. A custom profile named `quick` or `deep` replaces that
+Built-in Quick and Deep scale from your configured budget while keeping
+validation on; Deep also switches a baseline review to a five-lane panel. A custom profile named `quick` or `deep` replaces that
 built-in; other custom names leave both built-ins available. See
 [profile settings](configuration.md#profiles) and
 [strategy behavior](how-it-works.md#strategies).
@@ -131,7 +132,7 @@ The checkout above also works on push: the empty PR head expression falls
 back to the pushed commit. Later PRs into `main` restore that index.
 
 `schedule` and `workflow_dispatch` also index the checked-out commit. These
-runs need embedding credentials and any variables referenced by the config.
+runs need embedding credentials (for `backend: api`) and any variables referenced by the config.
 They report `complete` or `failed`, with no findings or report. With Vera
 disabled, indexing does nothing. Other events are rejected.
 

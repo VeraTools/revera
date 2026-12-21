@@ -53,7 +53,7 @@ if [[ "$self_review" != "$vera_version" ]]; then
   echo "Vera version mismatch: .github/revera-self-review.yaml=$self_review action.yml=$vera_version" >&2
   mismatch=1
 fi
-for doc in docs/configuration.md docs/action.md; do
+for doc in docs/action.md; do
   if ! grep -qF "| \`vera-version\` | \`$vera_version\` |" "$doc"; then
     echo "Vera version mismatch: $doc does not list vera-version $vera_version" >&2
     mismatch=1

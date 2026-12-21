@@ -15,39 +15,8 @@ in `settings.json`, not YAML review settings.
 
 Setup guides: [GitHub App](server.md), [Action](action.md), [local CLI](cli.md).
 
-## Reviewer playbook
-
-Every review embeds `playbook/reviewer.md` and twelve defect-class skills:
-`logic`, `contracts`, `state`, `errors`, `concurrency`, `security`, `filesystem`,
-`subprocess`, `resources`, `config`, `tests` and `docs`. This playbook is separate
-from repository guidance, which remains off by default.
-
-Use `revera review --playbook-dir <DIR>` to load trusted operator overrides.
-The directory may contain `reviewer.md` and `skills/<name>.md`. A built-in name
-replaces that class; a new name adds one. In event mode the directory must be
-outside the checkout after resolving both paths, including for `--private`
-reviews. Operator-chosen symlinks in the root path are allowed. Private reviews
-may use operator playbooks even though repository guidance is disabled.
-
-Each skill has front matter followed by Markdown:
-
-```markdown
----
-name: logic
-description: Local logic and boundary checks.
-enabled: true
----
-Check concrete inputs at each changed boundary.
-```
-
-`name` must equal the file stem and match `[a-z0-9][a-z0-9-]{0,39}`.
-`description` is required, one line, at most 300 characters. `enabled` defaults
-to `true`; `false` disables a class. Unknown front matter keys are errors.
-Limits are 16 KiB for the reviewer, 8 KiB per skill, 64 KiB of effective
-enabled content and 24 skills including disabled entries. Symlinks inside the directory,
-non-regular files, invalid UTF-8 and unexpected entries are rejected; hidden
-non-Markdown temporary files are ignored. Effective content changes invalidate
-the review fingerprint but keep the Vera index warm.
+**YAML keys:** [`models`](#models) · [`review`](#review) · [`budget`](#budget) · [`vera`](#vera) · [`web_search`](#web_search) · [`github`](#github) · [`profiles`](#profiles)
+**Playbook, trust & interfaces:** [Reviewer playbook](#reviewer-playbook) · [Event mode trust](#event-mode-trust) · [Command line](#command-line) · [Action inputs](#action-inputs)
 
 The smallest valid file is one investigator route:
 
@@ -260,7 +229,7 @@ Hard limits. Breaching one ends the affected stage and marks the run
 
 The defaults allow longer investigations, including on larger repositories.
 Earlier evaluations used smaller budgets; their timeouts do not describe the
-current defaults. See the [large-repository results](evaluation.md#e3-current-engine-end-to-end)
+current defaults. See the [large-repository results](evaluation.md#e3-v04-engine-end-to-end)
 before tuning a budget; more time does not guarantee completion.
 In the App, **Settings → Budgets** previews the Quick and Deep limits produced
 by these values. Custom profiles are labelled instead of showing built-in limits.
@@ -314,6 +283,16 @@ keyword-only or unreranked results, for example
 Credential-bearing paths (`.env*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, …)
 are always excluded from indexing, lexical tools, `read_file` and the diff
 shown to models; excluded changed files are listed as coverage gaps.
+
+On-device option (no embedding endpoint or API key needed; `local` is the YAML
+default for Potion Code):
+
+```yaml
+vera:
+  backend: blink-code
+```
+
+Hosted API option (OpenAI-compatible embeddings plus optional reranker):
 
 ```yaml
 vera:
@@ -395,6 +374,40 @@ counts, errors and latency by `exa_free`/`exa_keyed`; reports store neither raw
 queries nor retrieved pages. Nonsecret settings affect the review fingerprint,
 never the Vera index. In the Action, merge the opt-in into the base config first;
 an optional key can be passed as `EXA_API_KEY: ${{ secrets.EXA_API_KEY }}`.
+
+## Reviewer playbook
+
+Every review embeds `playbook/reviewer.md` and twelve defect-class skills:
+`logic`, `contracts`, `state`, `errors`, `concurrency`, `security`, `filesystem`,
+`subprocess`, `resources`, `config`, `tests` and `docs`. This playbook is separate
+from repository guidance, which remains off by default.
+
+Use `revera review --playbook-dir <DIR>` to load trusted operator overrides.
+The directory may contain `reviewer.md` and `skills/<name>.md`. A built-in name
+replaces that class; a new name adds one. In event mode the directory must be
+outside the checkout after resolving both paths, including for `--private`
+reviews. Operator-chosen symlinks in the root path are allowed. Private reviews
+may use operator playbooks even though repository guidance is disabled.
+
+Each skill has front matter followed by Markdown:
+
+```markdown
+---
+name: logic
+description: Local logic and boundary checks.
+enabled: true
+---
+Check concrete inputs at each changed boundary.
+```
+
+`name` must equal the file stem and match `[a-z0-9][a-z0-9-]{0,39}`.
+`description` is required, one line, at most 300 characters. `enabled` defaults
+to `true`; `false` disables a class. Unknown front matter keys are errors.
+Limits are 16 KiB for the reviewer, 8 KiB per skill, 64 KiB of effective
+enabled content and 24 skills including disabled entries. Symlinks inside the directory,
+non-regular files, invalid UTF-8 and unexpected entries are rejected; hidden
+non-Markdown temporary files are ignored. Effective content changes invalidate
+the review fingerprint but keep the Vera index warm.
 
 ## Event mode trust
 
@@ -519,27 +532,5 @@ and effective configuration was `complete`.
 
 ## Action inputs
 
-See the [Action guide](action.md) for workflow setup, outputs, fork handling
-and version pinning.
-
-| input | default | notes |
-|---|---|---|
-| `config` | `revera.yaml` | |
-| `profile` | — | |
-| `strategy` | — | |
-| `publish` | `comment` | `dry-run` to only print the plan |
-| `fail-on` | `failed` | `failed` · `partial` · `never` |
-| `revera-version` | pinned to the Action release | Revera binary to install |
-| `vera-version` | `2.6.0` | Vera binary to install (skipped when Vera is disabled) |
-| `github-token` | `${{ github.token }}` | |
-| `cache` | `true` | cache the `.vera` index between runs |
-
-Outputs: `status` (`complete` / `partial` / `failed`), `findings` (accepted
-count), `report-path`.
-
-The event decides what the Action does: `pull_request` and
-`pull_request_target` run a review; `push`, `schedule` and
-`workflow_dispatch` only build or refresh the Vera index and cache it (see
-[Warm index for new pull requests](#warm-index-for-new-pull-requests));
-other events fail. Index runs report `complete` or `failed`, with no
-findings and no report.
+See the [Action guide](action.md#inputs) for the canonical table of inputs,
+outputs, event triggers, fork handling, and version pinning.

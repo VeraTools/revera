@@ -1,6 +1,6 @@
 [package]
 name = "revera"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 description = "Provider-agnostic AI code review for GitHub pull requests, with independent validation and optional repository-aware retrieval."
 license = "MIT"
@@ -37,7 +37,7 @@ axum = "0.8.9"
 hmac = "0.13.0"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
 nix = { version = "0.32", features = ["signal", "process"] }
-rust-embed = { version = "8.13.0", features = ["debug-embed"] }
+rust-embed = { version = "8.14.0", features = ["debug-embed"] }
 mime_guess = "2.0.5"
 getrandom = "0.4.3"
 
