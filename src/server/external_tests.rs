@@ -432,6 +432,12 @@ async fn external_rate_limits_back_off_and_persist() {
         (429, Some("120"), false, ""),
         (403, None, true, ""),
         (403, None, false, r#"{"message":"API rate limit exceeded"}"#),
+        (
+            403,
+            None,
+            false,
+            r#"{"message":"You have triggered an abuse detection mechanism."}"#,
+        ),
     ] {
         let mock = MockServer::start().await;
         no_writes(&mock).await;
@@ -470,30 +476,33 @@ async fn external_rate_limits_back_off_and_persist() {
         }
         assert!(external::Store::load(data.path()).unwrap().retry_at > crate::timeutil::now_unix());
     }
-    // A non-rate-limit 403 (e.g. DMCA takedown) maps to per-repo 422 without global lockout.
-    let mock = MockServer::start().await;
-    no_writes(&mock).await;
-    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
-    Mock::given(method("GET"))
-        .respond_with(
-            ResponseTemplate::new(403)
-                .set_body_json(json!({"message": "Repository access blocked"})),
+    // A non-rate-limit 403 (e.g. DMCA takedown or an abuse-report restriction)
+    // maps to per-repo 422 without global lockout.
+    for message in [
+        "Repository access blocked",
+        "Repository access disabled due to abuse reports",
+    ] {
+        let mock = MockServer::start().await;
+        no_writes(&mock).await;
+        let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(403).set_body_json(json!({"message": message})))
+            .expect(1)
+            .mount(&mock)
+            .await;
+        let error = external::submit(
+            &server,
+            "https://github.com/community/project/pull/7",
+            dashboard::Mode::Standard,
+            "manual",
         )
-        .expect(1)
-        .mount(&mock)
-        .await;
-    let error = external::submit(
-        &server,
-        "https://github.com/community/project/pull/7",
-        dashboard::Mode::Standard,
-        "manual",
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.status, 422);
-    assert!(error.retry_after.is_none());
-    assert_eq!(server.external.lock().await.retry_at, 0);
-    assert_eq!(external::Store::load(data.path()).unwrap().retry_at, 0);
+        .await
+        .unwrap_err();
+        assert_eq!(error.status, 422, "{message}");
+        assert!(error.retry_after.is_none());
+        assert_eq!(server.external.lock().await.retry_at, 0);
+        assert_eq!(external::Store::load(data.path()).unwrap().retry_at, 0);
+    }
 }
 
 fn tracked(number: u64) -> external::Tracked {

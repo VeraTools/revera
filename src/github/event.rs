@@ -67,10 +67,17 @@ pub fn parse(path: &Path) -> Result<PrEvent> {
         .filter(|&n| n > 0)
         .context("event payload missing valid PR number")?;
     // A deleted fork sends `pull_request.head.repo: null`; treat as empty so
-    // `is_fork()` remains true instead of crashing event parsing.
-    let head_repo_full_name = str_at(&v, "pull_request.head.repo.full_name")
-        .unwrap_or_default()
-        .to_string();
+    // `is_fork()` remains true. Any other missing or malformed head repo is
+    // an invalid payload.
+    let head_repo_full_name = if v["pull_request"]["head"]["repo"].is_null()
+        && v["pull_request"]["head"]
+            .as_object()
+            .is_some_and(|h| h.contains_key("repo"))
+    {
+        String::new()
+    } else {
+        str_at(&v, "pull_request.head.repo.full_name")?.to_string()
+    };
     Ok(PrEvent {
         repo_full_name,
         number,

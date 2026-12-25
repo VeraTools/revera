@@ -497,6 +497,7 @@ async fn query_screen_and_bad_ids_reject_injected_leaks_without_network() {
     }
     assert!(screen_query("tokio 1.48 select cancellation safety documentation").is_ok());
     assert!(screen_query("tokio-tungstenite-native-tls contract").is_ok());
+    assert!(screen_query("qzvmxeldgrbk-qzvmxeldgrbk").is_err());
     assert!(screen_query("@scope/package 2.0 contract").is_ok());
     assert!(screen_query("person@example.org private API").is_err());
     assert!(screen_query("aBcDeFgHiJkLmNoPqRsTuVwXyZaBcDeF").is_err());

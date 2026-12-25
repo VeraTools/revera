@@ -591,3 +591,42 @@ async fn review_returns_real_queued_id_for_forced_same_head_and_rejects_failed_a
     assert_eq!(response.status(), 409);
     task.abort();
 }
+
+#[test]
+fn stale_close_webhooks_never_hide_newer_reopens_and_listings_keep_later_reopens() {
+    let current = job("head");
+    let repo = current.repo.clone();
+    let event = |action: &str, updated: &str| {
+        let mut pull = open_pull(7, "head");
+        pull["updated_at"] = json!(updated);
+        if action == "closed" {
+            pull["state"] = json!("closed");
+        }
+        json!({"action": action, "number": 7, "repository": repository(), "installation": {"id": 9}, "pull_request": pull})
+    };
+    let mut cache = super::super::pulls::Cache::default();
+    cache.listing(&repo, &[]);
+    cache.webhook(&event("reopened", "2026-10-02T00:00:00Z"));
+    assert!(cache.current(&current));
+    // A delayed close from before the reopen is ignored.
+    cache.webhook(&event("closed", "2026-10-01T00:00:00Z"));
+    assert!(cache.current(&current));
+    // Newer closes and later reopens still apply.
+    cache.webhook(&event("closed", "2026-10-03T00:00:00Z"));
+    assert!(!cache.current(&current));
+    cache.webhook(&event("closed", "2026-10-02T12:00:00Z"));
+    cache.webhook(&event("reopened", "2026-10-04T00:00:00Z"));
+    assert!(cache.current(&current));
+    // A close observed during a listing yields to a strictly newer listed reopen…
+    let generation = cache.generation(repo.id);
+    cache.webhook(&event("closed", "2026-10-05T00:00:00Z"));
+    let mut listed = open_pull(7, "head");
+    listed["updated_at"] = json!("2026-10-06T00:00:00Z");
+    cache.listing_since(&repo, &[listed.clone()], generation);
+    assert!(cache.current(&current));
+    // …but not to a listing that predates it.
+    let generation = cache.generation(repo.id);
+    cache.webhook(&event("closed", "2026-10-07T00:00:00Z"));
+    cache.listing_since(&repo, &[listed], generation);
+    assert!(!cache.current(&current));
+}

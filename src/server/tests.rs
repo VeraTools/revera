@@ -2779,6 +2779,20 @@ async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_no
 
 #[tokio::test]
 async fn reconcile_keeps_known_repository_with_malformed_listing_only_for_its_owner() {
+    // Second listing: the account was renamed between the two API reads.
+    for listing in [
+        json!([{"id": 1, "full_name": 5}, {"id": 3}, {"id": 4}]),
+        json!([
+            {"id": 1, "full_name": "renamed/repo", "default_branch": "main"},
+            {"id": 3, "full_name": "renamed/other", "default_branch": "main"},
+            {"id": 4, "full_name": "renamed/new", "default_branch": "main"}
+        ]),
+    ] {
+        reconcile_unusable_listing(listing).await;
+    }
+}
+
+async fn reconcile_unusable_listing(listing: Value) {
     let mock = MockServer::start().await;
     let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
     {
@@ -2812,12 +2826,9 @@ async fn reconcile_keeps_known_repository_with_malformed_listing_only_for_its_ow
         .respond_with(ResponseTemplate::new(201).set_body_json(json!({"token": "t"})))
         .mount(&mock)
         .await;
-    // Both known IDs are still listed, but neither payload parses.
     Mock::given(method("GET"))
         .and(path("/installation/repositories"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(
-            json!({"repositories": [{"id": 1, "full_name": 5}, {"id": 3}, {"id": 4}]}),
-        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"repositories": listing})))
         .mount(&mock)
         .await;
     reconcile::once(&server).await.unwrap();

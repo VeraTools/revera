@@ -509,6 +509,45 @@ pub(super) async fn evict_unapproved(server: &Server, app: &super::app::App) -> 
     Ok(())
 }
 
+/// GitHub still lists this repository ID but its entry is unusable. A known
+/// repository of the same installation and account keeps its last inventory
+/// entry instead of being removed; anything else is dropped.
+async fn keep_listed(
+    server: &Server,
+    previous: &Repo,
+    installation: u64,
+    account: &Account,
+    inventory: &mut BTreeMap<String, super::dashboard::RepoInfo>,
+) {
+    if previous.installation != Some(installation)
+        || !previous
+            .full_name
+            .split('/')
+            .next()
+            .is_some_and(|owner| owner.eq_ignore_ascii_case(&account.login))
+    {
+        return;
+    }
+    let existing = server
+        .dashboard
+        .lock()
+        .await
+        .repos
+        .get(&previous.full_name)
+        .filter(|info| info.repo.id == previous.id)
+        .cloned();
+    inventory.insert(
+        previous.full_name.clone(),
+        existing.unwrap_or_else(|| super::dashboard::RepoInfo {
+            repo: previous.clone(),
+            private: false,
+            html_url: format!("https://github.com/{}", previous.full_name),
+            has_override: false,
+            open_prs: None,
+        }),
+    );
+}
+
 pub(super) async fn once_locked(server: &Server) -> Result<()> {
     let Some(app) = server.setup.lock().await.app.clone() else {
         return Ok(());
@@ -633,39 +672,12 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
                         "reconcile skipping malformed repo payload: {}",
                         crate::redact::diagnostic(&format!("{error:#}"))
                     );
-                    // GitHub still lists this ID, so a known repository of this
-                    // installation and account keeps its last inventory entry
-                    // instead of being removed; anything else is dropped.
-                    let Some(previous) =
+                    if let Some(previous) =
                         value["id"].as_u64().and_then(|repo_id| known.get(&repo_id))
-                    else {
-                        continue;
-                    };
-                    if previous.installation != Some(id)
-                        || !previous.full_name.split('/').next().is_some_and(|owner| {
-                            owner.eq_ignore_ascii_case(&installation.account.login)
-                        })
                     {
-                        continue;
+                        keep_listed(server, previous, id, &installation.account, &mut inventory)
+                            .await;
                     }
-                    let existing = server
-                        .dashboard
-                        .lock()
-                        .await
-                        .repos
-                        .get(&previous.full_name)
-                        .filter(|info| info.repo.id == previous.id)
-                        .cloned();
-                    inventory.insert(
-                        previous.full_name.clone(),
-                        existing.unwrap_or_else(|| super::dashboard::RepoInfo {
-                            repo: previous.clone(),
-                            private: false,
-                            html_url: format!("https://github.com/{}", previous.full_name),
-                            has_override: false,
-                            open_prs: None,
-                        }),
-                    );
                     continue;
                 }
             };
@@ -680,6 +692,11 @@ pub(super) async fn once_locked(server: &Server) -> Result<()> {
                     repo.full_name,
                     installation.account.login
                 );
+                // An account rename can land between the two API reads. Retain
+                // the entry until the next pass reads matching metadata.
+                if let Some(previous) = known.get(&repo.id) {
+                    keep_listed(server, previous, id, &installation.account, &mut inventory).await;
+                }
                 continue;
             }
             let repo_result: Result<super::dashboard::RepoInfo> = async {

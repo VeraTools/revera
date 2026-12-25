@@ -197,7 +197,10 @@ async fn index(repo: PathBuf, config: Option<PathBuf>, profile: Option<String>) 
         }
         // trust before credentials, as in review: no key is resolved for a
         // reserved variable name or a malformed endpoint
-        cfg.check_trust(true)?;
+        let managed = std::env::var_os("REVERA_SERVER_JOB").is_some()
+            || std::env::var_os("GITHUB_ACTIONS").is_some()
+            || std::env::var_os("CI").is_some();
+        cfg.check_trust(managed)?;
         let repo = crate::git::repo_root(&repo);
         let vera = crate::vera::VeraClient::from_config(&cfg.vera, &repo)?;
         vera.configure().await?;
@@ -692,7 +695,11 @@ async fn review(a: ReviewArgs) -> i32 {
             } else {
                 crate::state::ReviewState::default()
             };
-            if let Err(err) = seeded_state.save(&repo) {
+            // execute_external clears checkout state and restores only the
+            // controller's per-PR snapshot after checking out the exact head.
+            // A CLI checkout or a newly materialized tree has no such guarantee.
+            let restored = a.private && server_isolated_vera_home() && current == e.head_sha;
+            if !restored && let Err(err) = seeded_state.save(&repo) {
                 eprintln!(
                     "error: cannot seed PR state: {}",
                     crate::redact::diagnostic(&format!("{err:#}"))

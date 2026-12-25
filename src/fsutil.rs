@@ -120,33 +120,48 @@ pub fn write_repo_file(root: &Path, rel: &Path, bytes: &[u8]) -> Result<()> {
     write_atomic_in(&dir, name, bytes)
 }
 
+enum Physical {
+    /// The path enters `root`; the remainder relative to it, with the
+    /// unresolved tail re-applied so `write_repo_file` checks it.
+    Inside(PathBuf),
+    Outside(PathBuf),
+}
+
 /// Physically resolve an absolute parent path component-by-component so
 /// `symlink/..` resolves to the parent of the symlink target (matching OS path
-/// semantics) rather than collapsing `..` lexically.
-fn resolve_physical(path: &Path) -> Result<PathBuf> {
+/// semantics) rather than collapsing `..` lexically. Every existing prefix is
+/// canonicalized as soon as it is reached, so a missing tail is re-applied
+/// under the real target of any symlinked ancestor; once the resolved prefix
+/// is inside `canon_root`, the rest is handed back for in-repo checks.
+fn resolve_physical(path: &Path, canon_root: &Path) -> Result<Physical> {
+    let comps: Vec<_> = path.components().collect();
     let mut cur = PathBuf::new();
-    for comp in path.components() {
+    for (i, comp) in comps.iter().enumerate() {
         match comp {
-            std::path::Component::CurDir => {}
+            std::path::Component::CurDir => continue,
             std::path::Component::ParentDir => {
-                if cur.exists() {
-                    cur = cur
-                        .canonicalize()
-                        .with_context(|| format!("resolve {}", cur.display()))?;
-                }
                 cur.pop();
             }
             other => {
                 cur.push(other.as_os_str());
+                if cur.exists() {
+                    cur = cur
+                        .canonicalize()
+                        .with_context(|| format!("resolve {}", cur.display()))?;
+                } else if std::fs::symlink_metadata(&cur).is_ok() {
+                    bail!("refusing dangling symlink {}", cur.display());
+                }
             }
         }
+        if let Ok(rel) = cur.strip_prefix(canon_root) {
+            let mut rel = rel.to_path_buf();
+            for c in &comps[i + 1..] {
+                rel.push(c.as_os_str());
+            }
+            return Ok(Physical::Inside(rel));
+        }
     }
-    if cur.exists() {
-        cur = cur
-            .canonicalize()
-            .with_context(|| format!("resolve {}", cur.display()))?;
-    }
-    Ok(cur)
+    Ok(Physical::Outside(cur))
 }
 
 /// Write a caller-chosen output path (`--out`). Relative paths, and
@@ -168,13 +183,10 @@ pub fn write_output(root: &Path, out: &Path, bytes: &[u8]) -> Result<()> {
                 return write_repo_file(r, rel, bytes);
             }
         }
-        let resolved_parent = resolve_physical(raw_parent)?;
-        let resolved_out = resolved_parent.join(name);
-        for r in [root, canon_root.as_path()] {
-            if let Ok(rel) = resolved_out.strip_prefix(r) {
-                return write_repo_file(r, rel, bytes);
-            }
-        }
+        let resolved_parent = match resolve_physical(raw_parent, &canon_root)? {
+            Physical::Inside(rel) => return write_repo_file(&canon_root, &rel.join(name), bytes),
+            Physical::Outside(p) => p,
+        };
         std::fs::create_dir_all(&resolved_parent)
             .with_context(|| format!("create {}", resolved_parent.display()))?;
         return write_atomic_in(&resolved_parent, name, bytes);

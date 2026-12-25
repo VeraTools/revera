@@ -482,6 +482,9 @@ pub async fn run_agent_checked(
                     }
                     continue;
                 }
+                // Fail closed once the retry is spent: the submission may
+                // describe edits that were never executed, so it is not
+                // accepted, and a wrap-up turn would invite the same claim.
                 return Ok(AgentRun {
                     final_call: None,
                     transcript_len: messages.len(),

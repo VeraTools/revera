@@ -139,12 +139,15 @@ pub async fn validate_candidates(
 
     // `buffer_unordered` polls the iterator lazily as concurrency slots free up,
     // avoiding upfront task allocation while creating clients in candidate order
-    // (preserving deterministic scripted validator matching).
+    // (preserving deterministic scripted validator matching). Every candidate is
+    // queued now, so `queue_ms` includes the wait for a slot; the budget is
+    // still taken from the time each lane actually starts.
+    let queued_at = std::time::Instant::now();
     let lane_futs =
         candidate_items
             .into_iter()
             .map(|(i, cand, cand_id, excerpt, checklist, cache_key)| {
-                let queued_at = std::time::Instant::now();
+                let created_at = std::time::Instant::now();
                 let over_budget = ledger.request_count() >= max_req;
                 let pre_budget = if over_budget {
                     None
@@ -152,7 +155,7 @@ pub async fn validate_candidates(
                     validator_budget_at(
                         budget_cfg.agent_max_tool_calls,
                         budget_cfg.agent_max_seconds,
-                        queued_at,
+                        created_at,
                         deadline,
                     )
                 };

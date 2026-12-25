@@ -1410,3 +1410,61 @@ async fn sandbox_isolation_limits_and_test_runner() {
         Some(0)
     );
 }
+
+#[test]
+fn nested_ci_definitions_need_workflow_approval_and_secret_removal_is_allowed() {
+    let policy = policy::Policy::default();
+    for path in [
+        "deploy/appveyor.yml",
+        "deploy/.appveyor.yml",
+        "svc/.drone.yml",
+        "svc/.woodpecker.yml",
+        "svc/.woodpecker/build.yml",
+        "app/bitbucket-pipelines.yml",
+        ".forgejo/workflows/ci.yml",
+    ] {
+        let mut f = change();
+        f.path = path.into();
+        assert!(
+            policy::check(&patch(f.clone()), &policy)
+                .errors
+                .iter()
+                .any(|e| e.rule == "workflow"),
+            "{path}"
+        );
+        let allowed = policy::Policy {
+            allow_workflow_changes: true,
+            ..policy::Policy::default()
+        };
+        assert!(policy::check(&patch(f), &allowed).allowed(), "{path}");
+    }
+    // Removing a hardcoded credential is the fix, not a leak.
+    let mut f = change();
+    f.old_content = Some(format!("token = \"ghp_{}\"\n", "A".repeat(40)));
+    f.new_content = Some("token = os.environ[\"TOKEN\"]\n".into());
+    assert!(policy::check(&patch(f), &policy).allowed());
+}
+
+#[tokio::test]
+async fn sandbox_io_dir_is_checked_physically_before_any_write() {
+    let t = temp();
+    let tree = t.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    // A symlinked parent resolves into the tree even though the lexical path is outside.
+    let alias = t.path().join("alias");
+    std::os::unix::fs::symlink(&tree, &alias).unwrap();
+    let io = alias.join("io");
+    let cfg = scripted_config(t.path(), json!([]), "fixer");
+    let result = run_in_sandbox(
+        &std::env::current_exe().unwrap(),
+        &cfg,
+        &request(),
+        &tree,
+        &io,
+        Stage::Generate,
+        sandbox::Limits::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert!(!tree.join("io").exists());
+}

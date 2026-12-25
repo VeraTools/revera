@@ -55,26 +55,24 @@
   function setNumber(field: string, value: number) {
     if (Number.isFinite(value)) config.set([...path, field], value);
   }
-  function originOf(url: string) {
-    try {
-      return new URL(url).origin;
-    } catch {
-      return '';
-    }
+  // A cleared or invalid number is not saved, so show the stored value again.
+  function resyncNumber(input: HTMLInputElement, field: string, fallback: number) {
+    if (!Number.isFinite(input.valueAsNumber))
+      input.value = String(config.get([...path, field], fallback));
   }
-  function commitBaseUrl(value: string) {
-    const previousKey = keyName;
-    config.set([...path, 'base_url'], value);
-    // Switching the validator to a different endpoint origin must not silently reuse
-    // the investigator's API key against another host.
-    if (role === 'validator' && !retrieval) {
-      const invOrigin = originOf(config.get(['models', 'investigator', 'base_url'], ''));
-      const valOrigin = originOf(value);
-      const invKey = config.get(['models', 'investigator', 'api_key_env'], 'REVERA_MODEL_API_KEY');
-      if (invOrigin && valOrigin && invOrigin !== valOrigin && previousKey === invKey) {
-        config.set([...path, 'api_key_env'], 'REVERA_VALIDATOR_API_KEY');
-      }
-    }
+  const isolated = $derived(
+    !retrieval && !routePath && ['validator', 'fixer', 'fix_verifier'].includes(role),
+  );
+  // Origin before the current endpoint or protocol edit; inputs write on every keystroke.
+  let originBeforeEdit: string | undefined;
+  function beginEdit() {
+    if (isolated && originBeforeEdit === undefined)
+      originBeforeEdit = config.routeOrigin(['models', role]);
+  }
+  function isolateKey() {
+    const before = originBeforeEdit;
+    originBeforeEdit = undefined;
+    if (isolated && before !== undefined) config.isolateRouteKey(role, before);
   }
 </script>
 
@@ -86,7 +84,11 @@
         id={`${id}-protocol`}
         value={protocol}
         options={protocols}
-        onchange={(value) => config.set([...path, 'protocol'], value)}
+        onchange={(value) => {
+          beginEdit();
+          config.set([...path, 'protocol'], value);
+          isolateKey();
+        }}
       />
       {#if compact}<small>Match the API format supported by your endpoint.</small>{/if}
     </div>
@@ -123,8 +125,11 @@
         id={`${id}-endpoint`}
         type="url"
         value={config.get([...path, 'base_url'], '')}
-        oninput={(event) => config.set([...path, 'base_url'], event.currentTarget.value)}
-        onchange={(event) => commitBaseUrl(event.currentTarget.value)}
+        oninput={(event) => {
+          beginEdit();
+          config.set([...path, 'base_url'], event.currentTarget.value);
+        }}
+        onchange={isolateKey}
         placeholder="https://api.example.com/v1"
       />
       {#if compact || retrieval}<small>Use HTTPS. Local endpoints can use HTTP.</small>{/if}
@@ -161,6 +166,7 @@
         min="1"
         value={config.get([...path, 'max_output_tokens'], 16000)}
         oninput={(event) => setNumber('max_output_tokens', event.currentTarget.valueAsNumber)}
+        onchange={(event) => resyncNumber(event.currentTarget, 'max_output_tokens', 16000)}
       />
     </div>
     <div class="field">
@@ -172,6 +178,7 @@
         max="3600"
         value={config.get([...path, 'timeout_secs'], 300)}
         oninput={(event) => setNumber('timeout_secs', event.currentTarget.valueAsNumber)}
+        onchange={(event) => resyncNumber(event.currentTarget, 'timeout_secs', 300)}
       />
       <small>Agent and review deadlines still apply.</small>
     </div>
@@ -184,6 +191,7 @@
         step="0.1"
         value={config.get([...path, 'temperature'], 0.2)}
         oninput={(event) => setNumber('temperature', event.currentTarget.valueAsNumber)}
+        onchange={(event) => resyncNumber(event.currentTarget, 'temperature', 0.2)}
       />
     </div>
   {/if}

@@ -577,6 +577,8 @@ export interface FixDetail {
   delivery: FixCapability[];
   actions: Record<FixAction, boolean>;
   reasons: Partial<Record<FixAction, string>>;
+  /** Policy and request allow automatic draft-PR publication; absent on older servers. */
+  auto_publish_draft_pr?: boolean;
 }
 export interface FixPlan {
   job: JobSummary;

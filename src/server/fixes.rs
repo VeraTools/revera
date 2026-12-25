@@ -1421,6 +1421,9 @@ async fn detail(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome
             .is_some_and(|(_, pr)| fresh(pr, &e.record.head_sha, base.as_deref()).is_ok());
     let state = e.record.state.as_str();
     let regen = regenerable(&e.record);
+    // Before confirmation a live capability probe may be unavailable. The
+    // user needs to know what the policy permits if later checks succeed.
+    let automatic = automatic_draft_allowed(&policy(&s, &e.record.repo).await, &e);
     let mut record = e.record.clone();
     if let Some(sha) = patch_sha256(&s, &record)
         && let Some(obj) = record.patch.as_mut().and_then(Value::as_object_mut)
@@ -1428,7 +1431,7 @@ async fn detail(State(s): State<Arc<Server>>, Path(id): Path<String>) -> Outcome
         obj.entry("sha256").or_insert_with(|| json!(sha));
     }
     Ok(Json(
-        json!({"fix":record,"patch":patch,"delivery":delivery,"actions":{"confirm":state=="awaiting_confirmation","approve":approve,"regenerate":regen,"cancel":matches!(state,"awaiting_confirmation"|"queued"|"generating"|"validating"),"discard":matches!(state,"ready"|"failed"|"validation_failed"|"unsupported"|"stale"|"publish_failed"|"cancelled")},"reasons":{"approve":if approve{""}else{"Needs a ready patch, fresh open PR, and an available write destination"},"regenerate":if regen{""}else{"Attempt limit reached or this state cannot regenerate"}}}),
+        json!({"fix":record,"patch":patch,"delivery":delivery,"auto_publish_draft_pr":automatic,"actions":{"confirm":state=="awaiting_confirmation","approve":approve,"regenerate":regen,"cancel":matches!(state,"awaiting_confirmation"|"queued"|"generating"|"validating"),"discard":matches!(state,"ready"|"failed"|"validation_failed"|"unsupported"|"stale"|"publish_failed"|"cancelled")},"reasons":{"approve":if approve{""}else{"Needs a ready patch, fresh open PR, and an available write destination"},"regenerate":if regen{""}else{"Attempt limit reached or this state cannot regenerate"}}}),
     ))
 }
 fn read_patch(s: &Server, id: &str) -> Result<String> {

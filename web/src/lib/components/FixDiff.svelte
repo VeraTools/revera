@@ -16,6 +16,8 @@
   );
   const totalLines = $derived(blocks.reduce((sum, block) => sum + block.lines.length, 0));
   const collapseExtra = $derived(blocks.length > 6 || totalLines > 1500);
+  // Closed files render no line spans; large patches build only what is opened.
+  let toggled = $state<Record<string, boolean>>({});
 </script>
 
 <section class="section" aria-label="Patch diff">
@@ -23,9 +25,13 @@
     <h2>Changes <span class="helper">{files.length} files</span></h2>
     <span class="helper">Unified diff · reviewed SHA</span>
   </div>
-  {#each blocks as block, blockIndex (`${blockIndex}:${block.path}`)}<details
+  {#each blocks as block, blockIndex (`${blockIndex}:${block.path}`)}
+    {const key = $derived(`${blockIndex}:${block.path}`)}
+    {const open = $derived(toggled[key] ?? (!collapseExtra || blockIndex === 0))}
+    <details
       class="diff-file"
-      open={!collapseExtra || blockIndex === 0}
+      {open}
+      ontoggle={(event) => (toggled[key] = event.currentTarget.open)}
     >
       <summary
         ><span class="mono">{block.path}</span>{#if block.file}<span class="file-stats"
@@ -34,13 +40,14 @@
             <span class="removed">−{block.file.deletions}</span></span
           >{/if}</summary
       >
-      <pre aria-label={`Diff for ${block.path}`}>{#each block.lines as line, index (index)}<span
-            class={{
-              add: block.hunk >= 0 && index > block.hunk && line.startsWith('+'),
-              remove: block.hunk >= 0 && index > block.hunk && line.startsWith('-'),
-              hunk: line.startsWith('@@'),
-            }}>{line || ' '}{'\n'}</span
-          >{/each}</pre>
+      {#if open}<pre
+          aria-label={`Diff for ${block.path}`}>{#each block.lines as line, index (index)}<span
+              class={{
+                add: block.hunk >= 0 && index > block.hunk && line.startsWith('+'),
+                remove: block.hunk >= 0 && index > block.hunk && line.startsWith('-'),
+                hunk: line.startsWith('@@'),
+              }}>{line || ' '}{'\n'}</span
+            >{/each}</pre>{/if}
     </details>{/each}
 </section>
 

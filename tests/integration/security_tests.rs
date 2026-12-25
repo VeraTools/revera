@@ -422,6 +422,31 @@ fn repo_writes_refuse_symlinks_and_traversal() {
     let ok = root.path().join("real/out.md");
     fsutil::write_output(root.path(), &ok, b"y").unwrap();
     assert_eq!(std::fs::read_to_string(&ok).unwrap(), "y");
+
+    // An external symlink into the checkout followed by a missing tail still
+    // gets the in-repo checks: the symlinked `reports` ancestor is refused,
+    // and a plain missing tail lands inside the checkout.
+    let entry = tempfile::tempdir().unwrap();
+    symlink(root.path(), entry.path().join("repo")).unwrap();
+    let via_link = entry.path().join("repo/reports/new/out.md");
+    assert!(fsutil::write_output(root.path(), &via_link, b"x").is_err());
+    assert!(!outside.path().join("new").exists());
+    let via_missing = entry.path().join("repo/fresh/deeper/out.md");
+    fsutil::write_output(root.path(), &via_missing, b"z").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("fresh/deeper/out.md")).unwrap(),
+        "z"
+    );
+    // A dangling symlink ancestor is refused rather than created through.
+    symlink(
+        outside.path().join("missing-dir"),
+        entry.path().join("dangling"),
+    )
+    .unwrap();
+    assert!(
+        fsutil::write_output(root.path(), &entry.path().join("dangling/out.md"), b"x").is_err()
+    );
+    assert!(!outside.path().join("missing-dir").exists());
 }
 
 // ---------- git ----------
@@ -671,5 +696,76 @@ fn reranker_endpoint_path_rejects_protocol_relative_and_query() {
             Some(p)
         );
         assert!(c.check_trust(true).is_err(), "{p}");
+    }
+}
+
+// ---------- suggestions ----------
+
+#[test]
+fn checked_suggestion_rejects_every_unsafe_control_range() {
+    use revera::findings::{Finding, Suggestion, checked_suggestion};
+    let f: Finding = serde_json::from_value(serde_json::json!({
+        "defect_key": "guard", "severity": "high", "file": "f.rs", "start_line": 2,
+        "title": "Missing guard", "claim": "The changed path accepts invalid input.",
+        "trigger": "An empty request", "impact": "A panic",
+        "supporting_evidence": [{"path": "f.rs", "start_line": 2, "end_line": 2, "note": "Missing branch"}],
+        "validation_status": "accepted", "validated_fix": "Add a guard", "suggested_fix": "Add a guard"
+    }))
+    .unwrap();
+    let diff = revera::diff::parse_unified(
+        "diff --git a/f.rs b/f.rs\n--- a/f.rs\n+++ b/f.rs\n@@ -1,3 +1,3 @@\n ctx\n-old\n+new\n tail\n",
+    );
+    let head = "ctx\nnew\ntail\n";
+    let with = |replacement: String| Suggestion {
+        start_line: 2,
+        end_line: 2,
+        original: "new\n".into(),
+        replacement,
+    };
+    // Tabs and newlines remain allowed.
+    let ok = with("\tfixed\n".into());
+    assert_eq!(checked_suggestion(&f, &ok, &diff, head), Some(ok));
+    for c in [
+        '\u{0}',
+        '\u{7}',
+        '\u{b}',
+        '\u{c}',
+        '\r',
+        '\u{1b}',
+        '\u{7f}',
+        '\u{85}',
+        '\u{9f}',
+        '\u{61c}',
+        '\u{200b}',
+        '\u{200d}',
+        '\u{200e}',
+        '\u{200f}',
+        '\u{202a}',
+        '\u{202e}',
+        '\u{2060}',
+        '\u{2064}',
+        '\u{2066}',
+        '\u{2069}',
+        '\u{feff}',
+        '\u{e0000}',
+        '\u{e0041}',
+        '\u{e007f}',
+    ] {
+        let s = with(format!("fix{c}ed\n"));
+        assert_eq!(
+            checked_suggestion(&f, &s, &diff, head),
+            None,
+            "U+{:04X} accepted",
+            c as u32
+        );
+    }
+    // Neighbours just outside each range are ordinary text.
+    for c in ['\u{61b}', '\u{2010}', '\u{2065}', '\u{206a}', '\u{e0080}'] {
+        let s = with(format!("fix{c}ed\n"));
+        assert!(
+            checked_suggestion(&f, &s, &diff, head).is_some(),
+            "U+{:04X} rejected",
+            c as u32
+        );
     }
 }

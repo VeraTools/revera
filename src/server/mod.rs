@@ -760,6 +760,7 @@ pub async fn serve(settings: Settings) -> Result<()> {
     let listener = tokio::net::TcpListener::bind(server.settings.listen).await?;
     let recovery = server.clone();
     tokio::spawn(async move {
+        let _guard = recovery.reconcile_lock.lock().await;
         if let Err(error) = recovery.recover_checks().await {
             tracing::warn!(
                 "orphan check recovery: {}",

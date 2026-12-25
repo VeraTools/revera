@@ -802,8 +802,8 @@ pub fn refresh_timing_line(summary: &str, t: &Timing) -> String {
     let Some(line_end) = head[beg..].find('\n').map(|i| beg + i + 1) else {
         return summary.to_string();
     };
-    let is_timing = head[beg..line_end].trim_end().ends_with('_')
-        && (footer.is_none() || head[line_end..].trim().is_empty());
+    let is_timing =
+        head[beg..line_end].trim_end().ends_with('_') && head[line_end..].trim().is_empty();
     if !is_timing {
         return summary.to_string();
     }
@@ -1040,6 +1040,8 @@ mod tests {
         // no timing line -> unchanged
         let plain = "## Revera review\n\nNo findings.\n";
         assert_eq!(refresh_timing_line(plain, &t1), plain);
+        let quoted = "Review\n_Timing: example_\nMore prose\n";
+        assert_eq!(refresh_timing_line(quoted, &t1), quoted);
     }
 
     #[test]

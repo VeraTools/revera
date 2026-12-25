@@ -975,3 +975,163 @@ async fn time_budget_notice_comes_while_a_reply_still_fits() {
     assert_eq!(run.stopped, StopReason::Terminal);
     assert!(run.final_call.is_some());
 }
+
+fn mixed_edit_and_submit() -> ChatMessage {
+    assistant_calls(vec![
+        (
+            "replace_in_file",
+            json!({"path": "a.rs", "old": "a", "new": "b"}),
+        ),
+        ("submit_findings", json!({"findings": [], "coverage": "c"})),
+    ])
+}
+
+fn empty_reply() -> ChatMessage {
+    ChatMessage {
+        role: Role::Assistant,
+        content: None,
+        tool_calls: vec![],
+        tool_call_id: None,
+        name: None,
+        provider_state: None,
+    }
+}
+
+#[tokio::test]
+async fn mixed_edit_and_submit_is_refused_once_then_a_clean_submit_counts() {
+    let rec = Recorder::new(VecDeque::from(vec![
+        mixed_edit_and_submit(),
+        assistant_calls(vec![(
+            "submit_findings",
+            json!({"findings": [], "coverage": "clean"}),
+        )]),
+    ]));
+    let r = run_agent(&rec, "s", "u", &toolbox(), &terminal(), &budget())
+        .await
+        .unwrap();
+    assert_eq!(r.stopped, StopReason::Terminal);
+    assert_eq!(r.final_call.unwrap().arguments["coverage"], "clean");
+    // the refused turn is charged against the tool budget
+    assert_eq!(r.tool_calls, 1);
+    let reqs = rec.requests.lock().unwrap();
+    let answers: Vec<_> = reqs[1]
+        .0
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| {
+            (
+                m.name.clone().unwrap_or_default(),
+                m.content.clone().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(answers.len(), 2, "{answers:?}");
+    assert!(answers.iter().all(|(_, c)| c.contains("not executed")));
+    assert!(
+        answers
+            .iter()
+            .any(|(n, c)| n == "submit_findings" && c.contains("do not combine file edits"))
+    );
+}
+
+#[tokio::test]
+async fn repeated_mixed_edit_and_submit_fails_closed() {
+    let rec = Recorder::new(VecDeque::from(vec![
+        mixed_edit_and_submit(),
+        mixed_edit_and_submit(),
+    ]));
+    let r = run_agent(&rec, "s", "u", &toolbox(), &terminal(), &budget())
+        .await
+        .unwrap();
+    // the edits never ran, so the submission that accompanies them is dropped
+    assert!(r.final_call.is_none());
+    assert_eq!(r.stopped, StopReason::NoTerminalCall);
+    assert_eq!(rec.requests.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn empty_reply_is_nudged_once() {
+    let rec = Recorder::new(VecDeque::from(vec![empty_reply()]));
+    let r = run_agent(&rec, "s", "u", &toolbox(), &terminal(), &budget())
+        .await
+        .unwrap();
+    assert_eq!(r.stopped, StopReason::Terminal);
+    {
+        let reqs = rec.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        let nudge = reqs[1].0.last().unwrap();
+        assert_eq!(nudge.role, Role::User);
+        assert_eq!(
+            nudge.content.as_deref(),
+            Some("Call `submit_findings` to finish.")
+        );
+    }
+
+    let stub = Stub {
+        replies: Mutex::new(VecDeque::from(vec![empty_reply(), empty_reply()])),
+    };
+    let r = run_agent(&stub, "s", "u", &toolbox(), &terminal(), &budget())
+        .await
+        .unwrap();
+    assert_eq!(r.stopped, StopReason::NoTerminalCall);
+    assert!(r.final_call.is_none());
+}
+
+/// One fast and one hanging tool, to exercise the per-call time budget.
+struct FastAndHanging;
+
+#[async_trait::async_trait]
+impl revera::agent::AgentTools for FastAndHanging {
+    fn specs(&self) -> Vec<ToolSpec> {
+        ["fast", "hang"]
+            .into_iter()
+            .map(|name| ToolSpec {
+                name: name.into(),
+                description: name.into(),
+                parameters: json!({"type": "object"}),
+            })
+            .collect()
+    }
+    async fn call(&self, name: &str, _args: serde_json::Value) -> String {
+        if name == "hang" {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+        }
+        format!("{name} done")
+    }
+}
+
+#[tokio::test]
+async fn tool_batch_keeps_finished_results_and_marks_only_the_overdue_call() {
+    let rec = Recorder::new(VecDeque::from(vec![assistant_calls(vec![
+        ("fast", json!({})),
+        ("hang", json!({})),
+    ])]));
+    let b = AgentBudget {
+        max_tool_calls: 5,
+        max_seconds: 2,
+    };
+    let r = run_agent(&rec, "s", "u", &FastAndHanging, &terminal(), &b)
+        .await
+        .unwrap();
+    // the batch timing out requests the wrap-up, which the stub answers
+    assert_eq!(r.stopped, StopReason::Terminal);
+    assert_eq!(r.tool_calls, 2);
+    let reqs = rec.requests.lock().unwrap();
+    let last = reqs.last().unwrap();
+    let result = |id: &str| {
+        last.0
+            .iter()
+            .find(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some(id))
+            .and_then(|m| m.content.clone())
+            .unwrap()
+    };
+    assert_eq!(result("id-fast"), "fast done");
+    assert!(result("id-hang").contains("not executed: time budget"));
+    assert!(last.0.iter().any(|m| {
+        m.role == Role::User
+            && m.content
+                .as_deref()
+                .is_some_and(|c| c.starts_with("Budget exhausted"))
+    }));
+    assert_eq!(last.1, vec!["submit_findings".to_string()]);
+}

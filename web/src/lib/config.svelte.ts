@@ -2,6 +2,10 @@ import { parseDocument, isMap, isScalar, isSeq } from 'yaml';
 import type { Pair } from 'yaml';
 
 export type ConfigPath = (string | number)[];
+const nativeOrigins: Record<string, string> = {
+  anthropic: 'https://api.anthropic.com',
+  gemini: 'https://generativelanguage.googleapis.com',
+};
 export const triggers = [
   { value: 'mention', label: 'Mention' },
   { value: 'auto', label: 'Auto' },
@@ -138,6 +142,35 @@ export class ConfigDocument {
     }
     this.yaml = this.document.toString();
     this.revision++;
+  }
+  // Mirrors the providers: an absent base_url uses the protocol's native host
+  // (src/provider/{anthropic,gemini}.rs); a present one, even empty, is used as is.
+  routeOrigin(route: ConfigPath) {
+    const url = this.get<unknown>([...route, 'base_url'], undefined);
+    if (url === undefined) return nativeOrigins[this.get([...route, 'protocol'], '')] || '';
+    try {
+      return new URL(String(url).trim()).origin;
+    } catch {
+      return '';
+    }
+  }
+  // A route moved to another origin must not keep sending a key that another route
+  // uses for a different host. Edits that keep the origin never change the key.
+  isolateRouteKey(role: string, originBefore: string) {
+    const path = ['models', role];
+    const origin = this.routeOrigin(path);
+    if (!origin || origin === originBefore) return false;
+    const key = this.get([...path, 'api_key_env'], '');
+    const own = `REVERA_${role.toUpperCase()}_API_KEY`;
+    if (!key || key === own) return false;
+    const shared = ['investigator', 'validator', 'fixer', 'fix_verifier'].some(
+      (other) =>
+        other !== role &&
+        this.get(['models', other, 'api_key_env'], '') === key &&
+        this.routeOrigin(['models', other]) !== origin,
+    );
+    if (shared) this.set([...path, 'api_key_env'], own);
+    return shared;
   }
   remove(path: ConfigPath) {
     if (this.errors.length) return;

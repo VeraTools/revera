@@ -2887,5 +2887,13 @@ async fn plan_reports_automatic_draft_publication_only_for_installed_reviews() {
             plan["auto_publish_draft_pr"], !external,
             "external={external}"
         );
+        if !external {
+            let r = request(&s, "dashboard", "admin", &job, None, false)
+                .await
+                .unwrap();
+            assert_eq!(r.state, "awaiting_confirmation");
+            let snapshot = detail(State(s.clone()), Path(r.id)).await.unwrap().0;
+            assert_eq!(snapshot["auto_publish_draft_pr"], true);
+        }
     }
 }

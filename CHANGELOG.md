@@ -2,6 +2,7 @@
 
 ## v0.15.0
 
+- Before upgrading, rename playbook skills named `general`, `other`, `data` or `cross-file`. These names are now reserved.
 - Reviews handle diff lines that look like file headers, validate inline ranges within a single hunk, and preserve recheck identity across GitHub summary updates. Delegated reviews retain usable results when a repair request fails.
 - Model clients reuse connections, bound responses and account for failed or cancelled requests. Vera and sandbox subprocesses receive a narrower environment. Credentials are redacted from logs, state and reports.
 - The App recovers interrupted checks, handles stale pull events, and rechecks fix permissions and test policy before delivery. Dashboard updates preserve unrelated settings and refresh after missed events.

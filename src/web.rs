@@ -266,15 +266,6 @@ impl WebResearch {
                 .map_err(|_| WebError::Deadline)?;
             return self.attempt(current, read, input, validation).await;
         }
-        {
-            let guard = tokio::time::timeout_at(self.deadline.into(), self.backend.lock())
-                .await
-                .map_err(|_| WebError::Deadline)?;
-            if *guard == Backend::Keyed {
-                drop(guard);
-                return self.attempt(Backend::Keyed, read, input, validation).await;
-            }
-        }
         let mut backend = tokio::time::timeout_at(self.deadline.into(), self.backend.lock())
             .await
             .map_err(|_| WebError::Deadline)?;
@@ -587,7 +578,9 @@ fn is_plain_slug_identifier(w: &str) -> bool {
         }
         segments += 1;
     }
-    if segments < 2 {
+    // A single delimiter is common in opaque keys. Only exempt compound
+    // package names with multiple consistently separated words.
+    if segments < 3 || (w.contains('_') && w.contains('-')) {
         return false;
     }
     let mut counts = [0usize; 256];

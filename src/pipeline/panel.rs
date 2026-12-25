@@ -199,12 +199,6 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
                 (lane_index, focus, Some(run), lane_start)
             }
         });
-    struct CompletedScout {
-        lane_index: usize,
-        findings: Vec<Finding>,
-        partial_reasons: Vec<String>,
-        coverage_gaps: Vec<String>,
-    }
     let mut stream =
         futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut completed: Vec<CompletedScout> = vec![];
@@ -289,15 +283,9 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
             coverage_gaps: lane_gaps,
         });
     }
-    // Sort by configured lane index before collapsing so Finding::id() and
-    // report ordering do not depend on async completion races.
-    completed.sort_by_key(|c| c.lane_index);
-    let mut raw: Vec<Finding> = vec![];
-    for c in completed {
-        raw.extend(c.findings);
-        prep.partial_reasons.extend(c.partial_reasons);
-        prep.coverage_gaps.extend(c.coverage_gaps);
-    }
+    let (raw, partial_reasons, coverage_gaps) = merge_lanes(completed);
+    prep.partial_reasons.extend(partial_reasons);
+    prep.coverage_gaps.extend(coverage_gaps);
     if skipped > 0 {
         prep.partial_reasons.push(format!(
             "investigation deadline or run budget exhausted before {skipped} lanes"
@@ -316,6 +304,26 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
 
     let labels: Vec<String> = lanes.iter().map(|(f, _)| format!("scout:{f}")).collect();
     finish(cfg, prep, unique, &labels).await
+}
+
+struct CompletedScout {
+    lane_index: usize,
+    findings: Vec<Finding>,
+    partial_reasons: Vec<String>,
+    coverage_gaps: Vec<String>,
+}
+
+/// Concatenate lane results in configured lane order, so `Finding::id()`
+/// collapsing and report ordering do not depend on async completion races.
+fn merge_lanes(mut completed: Vec<CompletedScout>) -> (Vec<Finding>, Vec<String>, Vec<String>) {
+    completed.sort_by_key(|c| c.lane_index);
+    let (mut findings, mut partials, mut gaps) = (vec![], vec![], vec![]);
+    for c in completed {
+        findings.extend(c.findings);
+        partials.extend(c.partial_reasons);
+        gaps.extend(c.coverage_gaps);
+    }
+    (findings, partials, gaps)
 }
 
 #[cfg(test)]
@@ -377,6 +385,28 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn out_of_order_lane_completions_merge_in_lane_order() {
+        let lane = |lane_index: usize, key: &str| CompletedScout {
+            lane_index,
+            findings: vec![
+                serde_json::from_value(serde_json::json!({
+                    "defect_key": key, "severity": "high", "file": "a.rs", "start_line": 1,
+                    "title": key, "claim": "c", "category": "logic"
+                }))
+                .unwrap(),
+            ],
+            partial_reasons: vec![format!("partial {lane_index}")],
+            coverage_gaps: vec![format!("gap {lane_index}")],
+        };
+        let (findings, partials, gaps) =
+            merge_lanes(vec![lane(2, "c"), lane(0, "a"), lane(1, "b")]);
+        let keys: Vec<_> = findings.iter().map(|f| f.defect_key.as_str()).collect();
+        assert_eq!(keys, ["a", "b", "c"]);
+        assert_eq!(partials, ["partial 0", "partial 1", "partial 2"]);
+        assert_eq!(gaps, ["gap 0", "gap 1", "gap 2"]);
     }
 
     #[test]

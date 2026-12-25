@@ -48,5 +48,31 @@ if CORPORA="bogus" RUN_ALL_DRY_RUN=1 bash "$HERE/run-all.sh" 1 2>/dev/null; then
 fi
 
 echo "run-all.sh planning OK"
+
+# job pool: a failed job reaped while throttling still fails the matrix, every
+# job still runs, and a caller's global VERA_HOME is not adopted
+tmp="$(mktemp -d)"
+trap 'rm -rf "$tmp"' EXIT
+cat > "$tmp/runner.sh" <<'EOF'
+#!/usr/bin/env bash
+printf '%s\n' "$REVERA_VERA_HOME" > "$RUNNER_OUT/$2-$4"
+[ "$2" = "${RUNNER_FAIL:-}" ] && exit 3
+sleep 0.5
+EOF
+pool() { # <fail-corpus> -> rc of run-all
+    rm -rf "$tmp/out"; mkdir "$tmp/out"
+    local rc=0
+    HOME="$tmp/home" VERA_HOME="$tmp/global-vera" RUNNER_OUT="$tmp/out" RUNNER_FAIL="$1" \
+        RUN_ALL_RUNNER="$tmp/runner.sh" CORPORA="crossfile nullpath offbyone lockdrop" \
+        CONFIGS="A-baseline" bash "$HERE/run-all.sh" 1 >/dev/null 2>&1 || rc=$?
+    echo "$rc"
+}
+[ "$(pool "")" = 0 ] || { echo "FAIL: passing matrix reported failure" >&2; exit 1; }
+[ "$(cat "$tmp/out/crossfile-1")" = "$tmp/home/.vera-revera" ] \
+    || { echo "FAIL: run-all adopted the global VERA_HOME" >&2; exit 1; }
+[ "$(pool crossfile)" = 1 ] || { echo "FAIL: early job failure was discarded" >&2; exit 1; }
+[ "$(find "$tmp/out" -type f | wc -l)" -eq 4 ] || { echo "FAIL: not every job ran" >&2; exit 1; }
+[ "$(pool lockdrop)" = 1 ] || { echo "FAIL: last job failure was discarded" >&2; exit 1; }
+echo "run-all.sh job pool OK"
 python3 "$HERE/test_score.py"
 bash "$HERE/prs/test-run.sh"

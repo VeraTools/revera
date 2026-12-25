@@ -50,9 +50,22 @@ export function setSkillEnabled(content: string, enabled: boolean) {
   return content.replace(frontMatter, (header, fields: string) => {
     const newline = header.includes('\r\n') ? '\r\n' : '\n';
     const doc = parseDocument(fields, { uniqueKeys: true, schema: 'failsafe' });
-    doc.delete('enabled');
+    const map = doc.contents;
+    const index = isMap(map)
+      ? map.items.findIndex((pair) => isScalar(pair.key) && pair.key.value === 'enabled')
+      : -1;
     if (!enabled) doc.set('enabled', 'false');
-    const serialized = String(doc).trimEnd().replace(/\r?\n/g, newline);
+    else if (isMap(map) && index >= 0) {
+      // Keep a comment written above `enabled:` by moving it to what follows.
+      const [pair] = map.items.splice(index, 1);
+      const comment = isScalar(pair.key) ? pair.key.commentBefore : undefined;
+      const next = map.items[index]?.key;
+      if (comment && isScalar(next))
+        next.commentBefore = [comment, next.commentBefore].filter(Boolean).join('\n');
+      else if (comment) map.comment = [comment, map.comment].filter(Boolean).join('\n');
+    }
+    // lineWidth 0 keeps long descriptions on one line, as written.
+    const serialized = doc.toString({ lineWidth: 0 }).trimEnd().replace(/\r?\n/g, newline);
     return `---${newline}${serialized}${newline}---${header.endsWith('\n') ? newline : ''}`;
   });
 }

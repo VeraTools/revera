@@ -2,14 +2,17 @@
 # eval/run-all.sh [REPS] — every config x corpus x rep, <=3 lanes parallel.
 # Warm-indexes each corpus once (vera index) so index time is excluded from
 # reported wall time. RUN_ALL_DRY_RUN=1 prints the build/run plan and exits.
-set -uo pipefail
+# Exits non-zero when any run.sh job fails (after every job has finished).
+# Test hook: RUN_ALL_RUNNER replaces run.sh and skips credentials/build/index.
+set -euo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(cd "$HERE/.." && pwd)"
 REPS="${1:-2}"
 
 export PATH="$HOME/.local/bin:$PATH"
-export REVERA_VERA_HOME="${REVERA_VERA_HOME:-${VERA_HOME:-$HOME/.vera-revera}}"
+# Revera's own Vera home; a caller's global VERA_HOME is never adopted
+export REVERA_VERA_HOME="${REVERA_VERA_HOME:-$HOME/.vera-revera}"
 export VERA_HOME="$REVERA_VERA_HOME"
 
 CORPORA="${CORPORA:-crossfile nullpath offbyone lockdrop clean-refactor clean-docs}"
@@ -74,53 +77,77 @@ if [ "${RUN_ALL_DRY_RUN:-0}" = "1" ]; then
     exit 0
 fi
 
-missing=()
-for var in "${needed[@]}"; do
-    [ -n "${!var:-}" ] || missing+=("$var")
-done
-if [ ${#missing[@]} -gt 0 ]; then
-    echo "SKIP: evaluation requires ${missing[*]}" >&2
-    exit 0
-fi
-
-(cd "$ROOT" && cargo build -q)
-
-[ "$build_easy" -eq 1 ] && bash "$HERE/build-corpus.sh"
-[ "$build_hard" -eq 1 ] && bash "$HERE/build-corpus-hard.sh"
-[ "$build_multi" -eq 1 ] && bash "$HERE/build-corpus-multi.sh"
-[ "$build_real" -eq 1 ] && bash "$HERE/real/build-corpus.sh"
-[ "$build_large" -eq 1 ] && bash "$HERE/large/build-corpus.sh"
-
-# warm index once per corpus via revera index (writes .vera + .revera/vera-cache.json);
-# configs with Vera off need no embedding endpoint, so this is optional
-warm_cfg=""
-for cfg in $CONFIGS; do
-    if grep -qE '^vera:' "$HERE/configs/$cfg.yaml" && awk 'BEGIN{found=0} /^vera:/{v=1; next} v && /^[^ ]/{v=0} v && /^[[:space:]]*enabled:[[:space:]]*false/{found=1} END{exit found}' "$HERE/configs/$cfg.yaml"; then
-        warm_cfg="$HERE/configs/$cfg.yaml"
-        break
-    fi
-done
-if [ -n "$warm_cfg" ] && [ -n "${REVERA_EMBEDDING_BASE_URL:-}" ] && [ -n "${REVERA_EMBEDDING_API_KEY:-}" ]; then
-    for c in $CORPORA; do
-        d="$HERE/corpus/$c"
-        git -C "$d" checkout -q head 2>/dev/null || true
-        "${REVERA_BIN:-$ROOT/target/debug/revera}" index --repo "$d" --config "$warm_cfg" >/dev/null 2>&1 || true
+if [ -z "${RUN_ALL_RUNNER:-}" ]; then
+    missing=()
+    for var in "${needed[@]}"; do
+        [ -n "${!var:-}" ] || missing+=("$var")
     done
-elif [ -n "$warm_cfg" ]; then
-    echo "no embedding endpoint: skipping the warm Vera index" >&2
+    if [ ${#missing[@]} -gt 0 ]; then
+        echo "SKIP: evaluation requires ${missing[*]}" >&2
+        exit 0
+    fi
+
+    (cd "$ROOT" && cargo build -q)
+
+    [ "$build_easy" -eq 1 ] && bash "$HERE/build-corpus.sh"
+    [ "$build_hard" -eq 1 ] && bash "$HERE/build-corpus-hard.sh"
+    [ "$build_multi" -eq 1 ] && bash "$HERE/build-corpus-multi.sh"
+    [ "$build_real" -eq 1 ] && bash "$HERE/real/build-corpus.sh"
+    [ "$build_large" -eq 1 ] && bash "$HERE/large/build-corpus.sh"
+
+    # warm index once per corpus via revera index (writes .vera + .revera/vera-cache.json);
+    # configs with Vera off need no embedding endpoint, so this is optional
+    warm_cfg=""
+    for cfg in $CONFIGS; do
+        if grep -qE '^vera:' "$HERE/configs/$cfg.yaml" && awk 'BEGIN{found=0} /^vera:/{v=1; next} v && /^[^ ]/{v=0} v && /^[[:space:]]*enabled:[[:space:]]*false/{found=1} END{exit found}' "$HERE/configs/$cfg.yaml"; then
+            warm_cfg="$HERE/configs/$cfg.yaml"
+            break
+        fi
+    done
+    if [ -n "$warm_cfg" ] && [ -n "${REVERA_EMBEDDING_BASE_URL:-}" ] && [ -n "${REVERA_EMBEDDING_API_KEY:-}" ]; then
+        for c in $CORPORA; do
+            d="$HERE/corpus/$c"
+            git -C "$d" checkout -q head 2>/dev/null || true
+            "${REVERA_BIN:-$ROOT/target/debug/revera}" index --repo "$d" --config "$warm_cfg" >/dev/null 2>&1 || true
+        done
+    elif [ -n "$warm_cfg" ]; then
+        echo "no embedding endpoint: skipping the warm Vera index" >&2
+    fi
 fi
 
-jobs_running() { jobs -rp | wc -l; }
+# Track each job by PID and reap it with `wait PID`, which returns that job's
+# own status on every Bash version; `wait -n` would discard it.
+runner="${RUN_ALL_RUNNER:-$HERE/run.sh}"
+pids=()
+failed=0
+reap() { # reap finished jobs; with "all", wait for every job
+    local keep=() pid
+    for pid in ${pids[@]+"${pids[@]}"}; do
+        if [ "${1:-}" != all ] && kill -0 "$pid" 2>/dev/null; then
+            keep+=("$pid")
+        elif ! wait "$pid"; then
+            failed=1
+        fi
+    done
+    pids=(${keep[@]+"${keep[@]}"})
+}
 
 for cfg in $CONFIGS; do
     for c in $CORPORA; do
         for rep in $(seq 1 "$REPS"); do
-            while [ "$(jobs_running)" -ge 3 ]; do
-                if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then wait -n || true; else sleep 0.2; fi
+            reap
+            while [ "${#pids[@]}" -ge 3 ]; do
+                sleep 0.2
+                reap
             done
-            bash "$HERE/run.sh" "$cfg" "$c" 1 "$rep" &
+            bash "$runner" "$cfg" "$c" 1 "$rep" &
+            pids+=("$!")
         done
     done
 done
-wait
+reap all
+if [ "$failed" -ne 0 ]; then
+    echo "run-all: at least one run failed; results in $HERE/results.jsonl are incomplete" >&2
+    exit 1
+fi
 echo "done; results in $HERE/results.jsonl"

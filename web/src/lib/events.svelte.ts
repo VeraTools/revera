@@ -37,42 +37,66 @@ export function connectEvents() {
       live.connected = false;
     };
   }
-  const source = new EventSource('/api/events');
+  return connectEventSource();
+}
+
+// The browser retries transient drops itself, but stops for good after an HTTP error
+// (for example 401 or a proxy 5xx). Reopen a closed source with capped backoff.
+export function connectEventSource(
+  create: () => EventSource = () => new EventSource('/api/events'),
+  baseDelay = 1000,
+  maxDelay = 30000,
+) {
+  let source: EventSource;
   let disconnected = false;
-  source.onopen = () => {
-    live.connected = true;
-    if (disconnected) {
+  let stopped = false;
+  let delay = baseDelay;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const open = () => {
+    timer = undefined;
+    source = create();
+    source.onopen = () => {
+      live.connected = true;
+      delay = baseDelay;
+      if (disconnected) {
+        live.resync += 1;
+        live.repos += 1;
+      }
+      disconnected = false;
+    };
+    source.onerror = () => {
+      live.connected = false;
+      disconnected = true;
+      if (stopped || timer || source.readyState !== EventSource.CLOSED) return;
+      timer = setTimeout(open, delay);
+      delay = Math.min(delay * 2, maxDelay);
+    };
+    source.addEventListener('job', (event) => {
+      try {
+        live.job = JSON.parse((event as MessageEvent).data) as JobSummary;
+      } catch {
+        /* Ignore malformed events; the next fetch remains authoritative. */
+      }
+    });
+    source.addEventListener('repos', () => {
+      live.repos += 1;
+    });
+    source.addEventListener('fix', (event) => {
+      try {
+        live.fix = JSON.parse((event as MessageEvent).data) as FixSummary;
+      } catch {
+        /* The next fetch remains authoritative. */
+      }
+    });
+    source.addEventListener('resync', () => {
       live.resync += 1;
       live.repos += 1;
-    }
-    disconnected = false;
+    });
   };
-  source.onerror = () => {
-    live.connected = false;
-    disconnected = true;
-  };
-  source.addEventListener('job', (event) => {
-    try {
-      live.job = JSON.parse((event as MessageEvent).data) as JobSummary;
-    } catch {
-      /* Ignore malformed events; the next fetch remains authoritative. */
-    }
-  });
-  source.addEventListener('repos', () => {
-    live.repos += 1;
-  });
-  source.addEventListener('fix', (event) => {
-    try {
-      live.fix = JSON.parse((event as MessageEvent).data) as FixSummary;
-    } catch {
-      /* The next fetch remains authoritative. */
-    }
-  });
-  source.addEventListener('resync', () => {
-    live.resync += 1;
-    live.repos += 1;
-  });
+  open();
   return () => {
+    stopped = true;
+    clearTimeout(timer);
     source.close();
     live.connected = false;
   };

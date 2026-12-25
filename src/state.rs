@@ -36,7 +36,7 @@ pub struct StateFinding {
     pub title: String,
     #[serde(default)]
     pub posted: bool,
-    /// True when reopened from `Resolved`/`Rejected` and awaiting re-posting.
+    /// True when reopened from `Resolved` and awaiting re-posting.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reopened: bool,
     /// defect_key retained so recheck prompts can name the defect.

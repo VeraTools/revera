@@ -52,6 +52,8 @@
   let pulls = $state<PullRequest[]>([]);
   let pullsLoading = $state(false);
   let pullError = $state('');
+  // Review submission errors have no list retry: retrying would reload, not resubmit.
+  let reviewError = $state('');
   let installUrl = $state('');
   let accounts = $state<Installations>();
   let accountBusy = $state(false);
@@ -309,6 +311,7 @@
     reviewMode = '';
     pulls = [];
     pullError = '';
+    reviewError = '';
     dialog = true;
     pullsLoading = true;
     try {
@@ -326,13 +329,14 @@
   async function review(number: number) {
     const targetRepo = selected;
     busy = targetRepo;
+    reviewError = '';
     try {
       const result = await api.review(targetRepo, number, reviewMode || null);
       queuedReviewId = result.id;
       notice.success(`Review queued for ${targetRepo} #${number}.`);
       dialog = false;
     } catch (cause) {
-      pullError = errorMessage(cause);
+      reviewError = errorMessage(cause);
     } finally {
       busy = '';
     }
@@ -657,7 +661,9 @@
       {#if pullError}<Notice
           message={pullError}
           retry={selectedRepo ? () => void choosePull(selectedRepo!) : undefined}
-        />{/if}{#if pullsLoading}<p class="loading">
+        />{/if}{#if reviewError}<Notice message={reviewError} />{/if}{#if pullsLoading}<p
+          class="loading"
+        >
           Loading pull requests…
         </p>{:else}{#each pulls as pull (pull.number)}<button
             class="pull-option"

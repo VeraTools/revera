@@ -99,9 +99,12 @@ impl Finding {
         self.source == "carried" && self.validation_status.is_none()
     }
 
-    /// hex(sha256(file + "\0" + defect_key))[..12]
+    /// Use the same identity as the redacted report and persisted review state.
     pub fn id(&self) -> String {
-        finding_id(&self.file, &self.defect_key)
+        finding_id(
+            &crate::redact::text(&self.file),
+            &crate::redact::text(&self.defect_key),
+        )
     }
 }
 

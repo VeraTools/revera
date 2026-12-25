@@ -255,7 +255,9 @@ async fn read(server: &Server, path: &str, etag: Option<&str>) -> Outcome<Read> 
                 }
             }
             let lower = String::from_utf8_lossy(&body).to_ascii_lowercase();
-            is_rate_limit = lower.contains("rate limit") || lower.contains("abuse");
+            // Secondary limits say "abuse detection"; a bare "abuse" can describe a
+            // per-repository restriction that must not lock out every external PR.
+            is_rate_limit = lower.contains("rate limit") || lower.contains("abuse detection");
         }
         if !is_rate_limit {
             // Non-rate-limit 403 (e.g. DMCA takedown or access restriction) is

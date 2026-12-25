@@ -328,6 +328,48 @@ fn fork_event_detected() {
 }
 
 #[test]
+fn event_head_repo_and_identity_fields_are_validated() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("ev.json");
+    use serde_json::Value;
+    let base: Value = serde_json::from_str(include_str!("../fixtures/pr_event.json")).unwrap();
+    let parse_with = |edit: &dyn Fn(&mut Value)| {
+        let mut v = base.clone();
+        edit(&mut v);
+        std::fs::write(&p, v.to_string()).unwrap();
+        parse_event(&p)
+    };
+    // Deleted fork: explicit null head repo parses as a fork.
+    let e = parse_with(&|v| v["pull_request"]["head"]["repo"] = json!(null)).unwrap();
+    assert!(e.is_fork());
+    assert_eq!(e.head_repo_full_name, "");
+    // Missing or malformed head repo metadata is not a deleted fork.
+    type Edit<'a> = &'a dyn Fn(&mut Value);
+    let edits: [Edit; 12] = [
+        &|v: &mut Value| {
+            v["pull_request"]["head"]
+                .as_object_mut()
+                .unwrap()
+                .remove("repo");
+        },
+        &|v: &mut Value| v["pull_request"]["head"]["repo"] = json!({}),
+        &|v: &mut Value| v["pull_request"]["head"]["repo"]["full_name"] = json!(null),
+        &|v: &mut Value| v["pull_request"]["head"]["repo"]["full_name"] = json!(7),
+        &|v: &mut Value| v["pull_request"]["head"]["repo"] = json!("acme/widgets"),
+        &|v: &mut Value| v["repository"]["full_name"] = json!("acme"),
+        &|v: &mut Value| v["repository"]["full_name"] = json!("acme/../widgets"),
+        &|v: &mut Value| v["repository"]["full_name"] = json!("acme/wid gets"),
+        &|v: &mut Value| v["repository"]["full_name"] = json!("../widgets"),
+        &|v: &mut Value| v["number"] = json!(0),
+        &|v: &mut Value| v["number"] = json!(-1),
+        &|v: &mut Value| v["number"] = json!("42"),
+    ];
+    for (i, edit) in edits.into_iter().enumerate() {
+        assert!(parse_with(edit).is_err(), "case {i}");
+    }
+}
+
+#[test]
 fn unsupported_event_fails() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("ev.json");

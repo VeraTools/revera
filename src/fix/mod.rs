@@ -564,10 +564,23 @@ pub async fn run_in_sandbox_with_env(
     let route = stage.route(cfg);
     check_route(route, &cfg.github.token_env)?;
     let executable = executable.canonicalize()?;
+    let invalid_io =
+        || Error::Invalid("I/O directory must be fresh, absolute and outside the tree".into());
     if io_dir.exists() || !io_dir.is_absolute() || io_dir.starts_with(tree) {
-        return Err(Error::Invalid(
-            "I/O directory must be fresh, absolute and outside the tree".into(),
-        ));
+        return Err(invalid_io());
+    }
+    if std::fs::symlink_metadata(tree)?.file_type().is_symlink() {
+        return Err(sandbox::Error::Profile("workspace tree must not be a symlink".into()).into());
+    }
+    let tree_canon = tree.canonicalize()?;
+    // Compare physical locations before any write: a symlinked parent must not
+    // place the secret-bearing config inside the tree, nor the tree inside it.
+    let (Some(parent), Some(name)) = (io_dir.parent(), io_dir.file_name()) else {
+        return Err(invalid_io());
+    };
+    let io_planned = parent.canonicalize()?.join(name);
+    if io_planned.starts_with(&tree_canon) || tree_canon.starts_with(&io_planned) {
+        return Err(invalid_io());
     }
     let status = sandbox::probe().await;
     if !status.available {
@@ -575,12 +588,13 @@ pub async fn run_in_sandbox_with_env(
     }
     std::fs::create_dir(io_dir)?;
     let io_dir_canon = io_dir.canonicalize()?;
+    if io_dir_canon != io_planned {
+        // The parent changed after the check; never write secrets there.
+        let _ = std::fs::remove_dir(io_dir);
+        return Err(invalid_io());
+    }
     let out = io_dir_canon.join("out");
     std::fs::create_dir(&out)?;
-    if std::fs::symlink_metadata(tree)?.file_type().is_symlink() {
-        return Err(sandbox::Error::Profile("workspace tree must not be a symlink".into()).into());
-    }
-    let tree_canon = tree.canonicalize()?;
     let mut env = Vec::new();
     for r in route.routes() {
         if !r.protocol.is_http() {

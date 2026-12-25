@@ -164,8 +164,16 @@ impl Cache {
                             pulls.insert(*number, (**pull).clone());
                         }
                     }
-                    PullChange::Closed { .. } => {
-                        pulls.remove(number);
+                    PullChange::Closed { updated_at } => {
+                        // A listing that shows the PR open and strictly newer
+                        // than the close observed a later reopen.
+                        if pulls.get(number).is_none_or(|listed| {
+                            updated_at.is_empty()
+                                || listed.updated_at.is_empty()
+                                || listed.updated_at <= *updated_at
+                        }) {
+                            pulls.remove(number);
+                        }
                     }
                 }
             }
@@ -209,29 +217,27 @@ impl Cache {
             return;
         };
         let open = action != "closed" && payload["pull_request"]["state"] != "closed";
-        // Ignore strictly older out-of-order open webhooks so stale labeled/edited
-        // deliveries never overwrite a newer head_sha or resurrect a closed PR.
-        if open {
+        // Ignore strictly older out-of-order webhooks: stale labeled/edited
+        // deliveries never overwrite a newer head_sha or resurrect a closed PR,
+        // and a stale close never hides a newer open (for example reopened) PR.
+        if !pull.updated_at.is_empty() {
             if let Some(existing) = self
                 .repos
                 .get(&repo.id)
                 .and_then(|cached| cached.pulls.iter().find(|pr| pr.number == pull.number))
                 && !existing.updated_at.is_empty()
-                && !pull.updated_at.is_empty()
                 && pull.updated_at < existing.updated_at
             {
                 return;
             }
-            if let Some((_, change)) = self.changes.get(&(repo.id, pull.number))
-                && !pull.updated_at.is_empty()
-            {
+            if let Some((_, change)) = self.changes.get(&(repo.id, pull.number)) {
                 let stale = match change {
                     PullChange::Open(changed) => {
                         !changed.updated_at.is_empty() && pull.updated_at < changed.updated_at
                     }
                     PullChange::Closed { updated_at } => {
                         !updated_at.is_empty()
-                            && if action == "reopened" {
+                            && if !open || action == "reopened" {
                                 pull.updated_at < *updated_at
                             } else {
                                 pull.updated_at <= *updated_at

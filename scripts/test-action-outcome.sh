@@ -108,6 +108,25 @@ if ! grep -qx '## Revera review' "$tmp/review-summary"; then
     fails=$((fails + 1))
 fi
 
+# An unwritable step summary warns without echoing its content and keeps the
+# outcome and exit status.
+private="$tmp/private.json"
+printf '%s\n' '{"plan":{"summary_markdown":"PRIVATE-SUMMARY-TEXT"},"findings":[{"validation_status":"accepted"}]}' > "$private"
+mkdir "$tmp/summary-dir"
+for args in "0 $private failed" "0 - failed" "1 $missing never"; do
+    set +e
+    # shellcheck disable=SC2086
+    GITHUB_STEP_SUMMARY="$tmp/summary-dir" GITHUB_OUTPUT="$tmp/out.txt" \
+        "$HERE/action-outcome.sh" $args >"$tmp/stdout" 2>"$tmp/stderr"
+    rc=$?
+    set -e
+    if [ "$rc" != 0 ] || ! grep -q 'warning: could not append' "$tmp/stderr" \
+        || grep -q 'PRIVATE-SUMMARY-TEXT' "$tmp/stderr" "$tmp/stdout"; then
+        echo "FAIL: unwritable summary ($args) -> rc=$rc: $(cat "$tmp/stderr")" >&2
+        fails=$((fails + 1))
+    fi
+done
+
 mkdir "$tmp/checkout"
 cd "$tmp/checkout"
 for path in .revera .vera .revera/vera-cache.json .revera/report.json; do

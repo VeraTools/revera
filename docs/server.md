@@ -477,8 +477,8 @@ test command is recorded as not configured, **not** as a test pass. Ready does
 not mean every finding is fixed. Failed validation can retry with feedback
 within the attempt and request budgets. Open **Fixes** to inspect the diff,
 per-finding verdicts, tests, usage and audit log; regenerate with optional
-guidance while attempts remain, or discard the preview. Publication requires
-the recorded test command to match the current setting; after changing it,
+guidance while attempts remain, or discard the preview. When a test command is
+configured, publication requires a matching test run. After changing the command,
 regenerate to rerun the preview with the new command.
 
 ### Delivery and follow-up
@@ -628,8 +628,9 @@ on the PR. The check is created before Revera downloads the code, so a failed
 download or setup step still fails the check, and its summary gives the reason
 and a link to the review page. Revera also posts a PR comment with the reason,
 the link and the command to try again, unless that run already updated its
-summary comment. A failed review started by a mention also gets a confused
-reaction on the requesting comment. Fetches and blob checkouts from GitHub are
+summary comment. A review requested by a mention gets a confused reaction on
+the requesting comment if it fails or cannot be queued, for example because no
+review configuration is saved yet. Fetches and blob checkouts from GitHub are
 tried up to three times; a clone is retried only when the failed attempt left
 nothing behind.
 
@@ -818,6 +819,7 @@ selects keyed REST. Store keys in the dashboard or server environment, never YAM
 /data/health.json             redacted model probe results
 /data/inventory.json          last successful installation/repository inventory
 /data/session-key             cookie signing key (0600)
+/data/session-epochs.json     per-login session revocations
 /data/bootstrap-admin         first-admin bootstrap marker (0600)
 /data/setup-token             setup token (0600; deleted after setup)
 /data/playbook/               operator reviewer method and skill overrides
@@ -899,6 +901,7 @@ checked before parsing. Setup is token-gated, checks callback state and closes
 when the App is configured.
 
 Sessions use signed, HttpOnly, Secure, SameSite=Lax cookies and last 14 days.
+Signing out revokes all existing sessions for that GitHub login across browsers and devices.
 Dashboard writes also need a CSRF token, which protects against requests from
 another site. Sign out from the avatar menu.
 `/healthz` returns `ok`; repository and review data require an administrator.

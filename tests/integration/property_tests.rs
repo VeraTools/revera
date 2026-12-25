@@ -165,8 +165,11 @@ fn property_parse_unified_never_panics_and_tracks_line_bounds() {
     }
 }
 
+/// `public_text` neutralizes raw HTML and comments for any mix of fragments,
+/// including bidi controls (which it passes through; suggestion bodies are
+/// screened separately by `checked_suggestion`).
 #[test]
-fn property_public_text_strips_unbalanced_controls_and_escapes_html_mentions() {
+fn property_public_text_neutralizes_html_and_comments_for_mixed_input() {
     let mut rng = Rng::new(0x5EED_9B1C_2026);
     let fragments = [
         "plain text",

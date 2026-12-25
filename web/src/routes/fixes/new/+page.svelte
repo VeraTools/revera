@@ -12,6 +12,8 @@
   const maxFindings = 100;
   let existing = $state<FixPlan['existing']>(null);
   let error = $state('');
+  // Only plan-load failures reload the plan; that would discard the current selection.
+  let loadFailed = $state(false);
   let busy = $state(false);
   let selectionBusy = $state(false);
   let revision = 0;
@@ -29,6 +31,7 @@
     plan = undefined;
     existing = null;
     error = '';
+    loadFailed = false;
     try {
       const next = await api.fixPlan(job, ids);
       if (current !== loadGeneration) return;
@@ -37,7 +40,10 @@
       existing = next.existing;
       error = '';
     } catch (cause) {
-      if (current === loadGeneration) error = errorMessage(cause);
+      if (current === loadGeneration) {
+        error = errorMessage(cause);
+        loadFailed = true;
+      }
     }
   }
   $effect(() => {
@@ -47,6 +53,7 @@
       if (job) void load(job, ids ? ids.split(',') : undefined);
       else {
         plan = undefined;
+        loadFailed = false;
         error = 'Open Fix with Revera from a complete review.';
       }
     });
@@ -111,7 +118,7 @@
 </div>
 {#if error}<Notice
     message={error}
-    retry={page.url.searchParams.get('job')
+    retry={loadFailed && page.url.searchParams.get('job')
       ? () =>
           void load(
             page.url.searchParams.get('job')!,

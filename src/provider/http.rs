@@ -304,6 +304,8 @@ pub struct AttemptState {
     /// Per-attempt marker: whether `build()` actually sent reasoning fields.
     /// `None` when `parse()` is invoked directly without `build()` in unit tests.
     pub sent_reasoning: Option<bool>,
+    /// Actual wire mode, independent of changes learned by concurrent calls.
+    pub sent_anthropic_budget: Option<bool>,
     /// After a 400 that rejected the requested effort, cap subsequent
     /// attempts to this level before falling back to dropping reasoning.
     pub reasoning_cap: Option<ReasoningEffort>,
@@ -325,6 +327,7 @@ impl Default for AttemptState {
             sent_provider_state: false,
             sent_temperature: None,
             sent_reasoning: None,
+            sent_anthropic_budget: None,
             reasoning_cap: None,
             thinking_mode_retried: false,
             anthropic_budget_mode: None,
@@ -1201,6 +1204,7 @@ mod tests {
             sent_temperature: Some(true),
             sent_reasoning: Some(true),
             reasoning_cap: Some(ReasoningEffort::Low),
+            sent_anthropic_budget: None,
             thinking_mode_retried: true,
             anthropic_budget_mode: None,
         });

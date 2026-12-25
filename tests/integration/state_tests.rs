@@ -181,9 +181,13 @@ fn state_save_redacts_registered_secrets() {
     assert!(!on_disk.contains(secret), "{on_disk}");
     assert!(!on_disk.contains("revera-st"), "{on_disk}");
     assert!(on_disk.contains("[REDACTED]"), "{on_disk}");
-    let reloaded = ReviewState::load(dir.path()).unwrap().unwrap();
+    let mut reloaded = ReviewState::load(dir.path()).unwrap().unwrap();
     assert_eq!(
         reloaded.findings[0].to_finding().id(),
         reloaded.findings[0].id
     );
+    reloaded.mark_posted(&[f.id()]);
+    reloaded.upsert(&f, FindingState::Open);
+    assert_eq!(reloaded.findings.len(), 1);
+    assert!(reloaded.has_posted(&f.id()));
 }

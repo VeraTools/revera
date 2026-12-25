@@ -109,7 +109,13 @@ a {
   color: inherit;
   text-decoration: none;
 }
+/* Former Tailwind preflight: unclassed buttons (text links, segmented filters) carry no native chrome. */
 button {
+  margin: 0;
+  padding: 0;
+  border: 0 solid;
+  background: transparent;
+  color: inherit;
   cursor: pointer;
 }
 button:disabled {

@@ -10,6 +10,7 @@ trap cleanup EXIT
 
 timeout 180s python3 - "$HERE/verify-release-report.py" "$tmp" <<'PY'
 import base64
+import gzip
 import hashlib
 import http.server
 import json
@@ -69,11 +70,27 @@ class ApiHandler(http.server.BaseHTTPRequestHandler):
         mode = scenario["name"]
         if parsed.path == f"/repos/{REPO}/issues/comments/{SUMMARY_ID}":
             reviewed_head = "d" * 40 if mode == "wrong-state-head" else HEAD
-            state = base64.b64encode(
-                json.dumps({"reviewed_head": reviewed_head, "reviewed_base": BASE}).encode()
-            ).decode()
+
+            def marker(head, pad=0, compress=False):
+                raw = json.dumps(
+                    {"reviewed_head": head, "reviewed_base": BASE, "pad": "x" * pad}
+                ).encode()
+                if compress:
+                    raw = gzip.compress(raw)
+                return f"<!-- revera-state:{base64.b64encode(raw).decode()} -->"
+
+            if mode == "gzip-state":
+                state = marker(HEAD, compress=True)
+            elif mode == "oversized-gzip-state":
+                state = marker(HEAD, pad=4 * 1024 * 1024, compress=True)
+            elif mode == "last-state-marker-wins":
+                state = marker("d" * 40) + "\n" + marker(HEAD)
+            elif mode == "earlier-state-marker-ignored":
+                state = marker(HEAD) + "\n" + marker("d" * 40)
+            else:
+                state = marker(reviewed_head)
             author = "wrong-user" if mode == "wrong-comment-author" else AUTHOR
-            body = f"<!-- revera-summary -->\n## Revera review\n<!-- revera-state:{state} -->"
+            body = f"<!-- revera-summary -->\n## Revera review\n{state}"
             return json_response(
                 self,
                 {"id": SUMMARY_ID, "body": body, "user": {"login": author}},
@@ -453,6 +470,20 @@ try:
     expect_fail(
         "wrong-state-head",
         "state does not reference the expected head",
+    )
+
+    # state blob decoding: gzip payloads, the 4 MiB bound, and the last marker
+    expect_pass("gzip-state")
+    expect_fail("oversized-gzip-state", "oversized review state")
+    expect_pass("last-state-marker-wins")
+    expect_fail("earlier-state-marker-ignored", "state does not reference the expected head")
+
+    no_review = report(1)
+    del no_review["publication"]["review_id"]
+    expect_fail(
+        "run-one-without-review-id",
+        "does not match run 1 review_id",
+        first=no_review,
     )
 
     rerank = ["--require-rerank"]

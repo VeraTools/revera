@@ -106,6 +106,8 @@ scores, cases = frozen.score([finding, dup],
 assert scores["unsafe_fix_published"] == 1, scores
 assert scores["true_accepted"] == 1 and scores["true_below_threshold"] == 0, scores
 assert scores["high_impact_missed"] == 0 and len(cases) == 1, (scores, cases)
+scores, _ = frozen.score([dup, dup], {"div-zero": {"label": "true", "high_impact": True}}, "low", {})
+assert scores["deduplicated"] == 2 and scores["high_impact_missed"] == 1, scores
 PY
 
 # clean candidate sets need no validator model or session

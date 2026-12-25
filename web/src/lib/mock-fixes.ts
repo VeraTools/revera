@@ -297,6 +297,11 @@ function detail(f: FixRecord): FixDetail {
     patch: f.patch ? patch : '',
     delivery,
     actions,
+    // Mirrors automatic_draft_allowed: policy and request only, not live capabilities.
+    auto_publish_draft_pr:
+      f.repo_source === 'installed' &&
+      !policy.require_approval &&
+      (overrides[f.repo]?.delivery ?? policy.delivery) === 'draft_pr',
     reasons: {
       ...(!actions.approve
         ? {
@@ -429,6 +434,7 @@ export function mockFixRequest(url: URL, method: string, body: unknown, ctx: Con
         consent_required: !execution,
         confirm_required: policy.confirm,
         auto_publish_draft_pr:
+          !external &&
           !policy.require_approval &&
           (overrides[job.repo]?.delivery ?? policy.delivery) === 'draft_pr',
         sandbox,

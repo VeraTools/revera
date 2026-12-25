@@ -91,7 +91,10 @@
   async function logout() {
     try {
       await api.logout();
-      session = await api.session();
+      // Discard session loads that started before sign-out.
+      const current = ++loadGeneration;
+      const next = await api.session();
+      if (current === loadGeneration) session = next;
       await goto('/');
     } catch (cause) {
       error = errorMessage(cause);

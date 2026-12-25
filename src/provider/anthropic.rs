@@ -311,7 +311,10 @@ impl ProtocolAdapter for AnthropicAdapter {
         }
         attempt.sent_reasoning = Some(thinking_on);
         if thinking_on {
-            match self.effective_thinking_mode(attempt) {
+            let mode = self.effective_thinking_mode(attempt);
+            // Another request can change the client preference before parse().
+            attempt.sent_anthropic_budget = Some(mode == ThinkingMode::Budget);
+            match mode {
                 ThinkingMode::Adaptive => {
                     body["thinking"] = json!({"type": "adaptive"});
                     body["output_config"] = json!({"effort": self.sent_effort(attempt)});
@@ -367,6 +370,9 @@ impl ProtocolAdapter for AnthropicAdapter {
             && !attempt.drop_reasoning
             && !attempt.thinking_mode_retried
             && let Some(rejected) = rejected_thinking_mode(body)
+            && attempt
+                .sent_anthropic_budget
+                .is_none_or(|sent_budget| sent_budget == (rejected == ThinkingMode::Budget))
         {
             let target = match rejected {
                 ThinkingMode::Adaptive => ThinkingMode::Budget,
@@ -550,12 +556,13 @@ mod tests {
     #[test]
     fn a_request_built_before_a_concurrent_switch_retries_in_the_learned_mode() {
         let adapter = adapter("max");
+        let mut attempt = AttemptState::default();
+        adapter.build(&[], &[], &mut attempt).unwrap();
         // Another call already learned that this model needs a budget.
         adapter
             .learned_thinking_mode
             .set(ThinkingMode::Budget)
             .unwrap();
-        let mut attempt = AttemptState::default();
         let parsed = adapter.parse(
             400,
             "adaptive thinking is not supported on this model",
@@ -564,6 +571,14 @@ mod tests {
         assert!(matches!(parsed, Parse::RetrySameSlot(_)));
         assert!(!attempt.drop_reasoning);
         assert_eq!(attempt.reasoning_cap, None);
+        let mut fresh = AttemptState::default();
+        adapter.build(&[], &[], &mut fresh).unwrap();
+        adapter.parse(
+            400,
+            "adaptive thinking is not supported on this model",
+            &mut fresh,
+        );
+        assert!(!fresh.thinking_mode_retried);
     }
 
     #[test]

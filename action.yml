@@ -101,8 +101,8 @@ runs:
           if key=$(revera "${args[@]}"); then
             echo "value=$key" >> "$GITHUB_OUTPUT"
           else
-            echo "revera: cache-key failed; skipping Vera install and cache restore" >&2
-            echo "value=disabled" >> "$GITHUB_OUTPUT"
+            echo "revera: cache-key failed; cannot determine retrieval configuration" >&2
+            echo "failed=true" >> "$GITHUB_OUTPUT"
           fi
         else
           # older revera without `cache-key`: fall back to hashing the config
@@ -112,7 +112,7 @@ runs:
     # `vera.enabled: false` (key = disabled) runs lexical-only and must not
     # depend on a Vera release download.
     - name: Install vera
-      if: steps.key.outputs.value != 'disabled'
+      if: steps.key.outputs.failed != 'true' && steps.key.outputs.value != 'disabled'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -123,7 +123,7 @@ runs:
         "$ACTION_PATH/scripts/install-vera.sh" "$VERA_VERSION" "$RUNNER_TEMP/bin"
 
     - name: Restore .vera index cache
-      if: inputs.cache == 'true' && steps.key.outputs.value != 'disabled'
+      if: inputs.cache == 'true' && steps.key.outputs.failed != 'true' && steps.key.outputs.value != 'disabled'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
@@ -143,6 +143,7 @@ runs:
         PROFILE: ${{ inputs.profile }}
         STRATEGY: ${{ inputs.strategy }}
         PUBLISH: ${{ inputs.publish }}
+        KEY_FAILED: ${{ steps.key.outputs.failed }}
         MODE: ${{ steps.mode.outputs.mode }}
       run: |
         if [ -L .revera/report.json ] || { [ -e .revera/report.json ] && [ ! -f .revera/report.json ]; }; then
@@ -152,6 +153,11 @@ runs:
           exit 0
         fi
         rm -f .revera/report.json
+        if [ "$KEY_FAILED" = true ]; then
+          echo "code=1" >> "$GITHUB_OUTPUT"
+          echo "index-ok=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         # Rust replaces metadata atomically. Compare file identity without
         # reading a potentially large or non-regular file from the checkout.
         cache_stamp() { stat -c '%d:%i:%y' .revera/vera-cache.json 2>/dev/null || true; }

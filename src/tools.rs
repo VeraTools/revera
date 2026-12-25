@@ -1045,6 +1045,44 @@ fn is_tracked_path_or_dir(s: &str, files: &HashSet<String>, dirs: &HashSet<&str>
     files.contains(s) || dirs.contains(s)
 }
 
+/// Whether string field `key: value` of an overview object names an excluded
+/// or untracked path. Label-like fields (language, kind, …) are kept even
+/// when their value resembles a filename, e.g. `"language": "Node.js"`.
+fn overview_value_is_hidden_path(
+    key: &str,
+    value: &str,
+    tracked: Option<&HashSet<String>>,
+    tracked_dirs: &HashSet<&str>,
+    is_excluded: impl Fn(&str) -> bool,
+) -> bool {
+    let path_key = matches!(
+        key,
+        "path" | "file" | "file_path" | "dir" | "directory" | "largest" | "entry_point"
+    );
+    let label_key = matches!(
+        key,
+        "language"
+            | "symbol_type"
+            | "name"
+            | "kind"
+            | "type"
+            | "label"
+            | "title"
+            | "description"
+            | "index_size_human"
+    );
+    if label_key && !value.contains('/') && !value.starts_with('.') {
+        return false;
+    }
+    if is_excluded(value) {
+        return true;
+    }
+    tracked.is_some_and(|files| {
+        (path_key || looks_like_overview_path(value))
+            && !is_tracked_path_or_dir(value.trim_end_matches('/'), files, tracked_dirs)
+    })
+}
+
 fn filter_overview_inner(
     v: &mut Value,
     tracked: Option<&HashSet<String>>,
@@ -1063,6 +1101,24 @@ fn filter_overview_inner(
                         .or_else(|| obj.get("file").and_then(Value::as_str));
                     if let Some(p) = path
                         && (is_excluded(p) || tracked.is_some_and(|files| !files.contains(p)))
+                    {
+                        return false;
+                    }
+                    // Directory entries (e.g. Vera's `top_directories`) must
+                    // name a tracked directory prefix or file.
+                    let dir = obj
+                        .get("directory")
+                        .and_then(Value::as_str)
+                        .or_else(|| obj.get("dir").and_then(Value::as_str));
+                    if let Some(d) = dir
+                        && (is_excluded(d)
+                            || tracked.is_some_and(|files| {
+                                !is_tracked_path_or_dir(
+                                    d.trim_end_matches('/'),
+                                    files,
+                                    tracked_dirs,
+                                )
+                            }))
                     {
                         return false;
                     }
@@ -1089,10 +1145,17 @@ fn filter_overview_inner(
                 {
                     return false;
                 }
+                if let Some(sv) = val.as_str()
+                    && overview_value_is_hidden_path(k, sv, tracked, tracked_dirs, is_excluded)
+                {
+                    return false;
+                }
                 let child_path_context = matches!(
                     k.as_str(),
                     "files"
                         | "paths"
+                        | "directories"
+                        | "top_directories"
                         | "entry_points"
                         | "entries"
                         | "top_files"
@@ -1293,6 +1356,58 @@ JSON
         assert_eq!(overview["files"], json!(["src/lib.rs", "Cargo.toml"]));
         assert_eq!(overview["by_file"], json!({"src/lib.rs": 10}));
         assert_eq!(overview["extra"], json!({"count": 4}));
+
+        // Vera's overview shape: bare directory entries and string path values
+        // are filtered, while labels and non-path fields survive.
+        let mut overview = json!({
+            "file_count": 3,
+            "index_size_human": "1.2 MB",
+            "languages": [{"language": "Rust", "files": 1}, {"language": "Node.js", "files": 1}],
+            "top_directories": [
+                {"directory": "src", "files": 1},
+                {"directory": "untracked_dir", "files": 2},
+                {"directory": "secrets", "files": 1}
+            ],
+            "directories": ["src", "untracked_dir"],
+            "hotspots": [{"file_path": "src/lib.rs", "chunks": 3}, {"file_path": "gone.rs", "chunks": 9}],
+            "summary": {
+                "largest": ".env",
+                "newest": "untracked.rs",
+                "home": "src",
+                "main": "src/lib.rs",
+                "language": "Node.js",
+                "note": "plain words",
+                "count": 2
+            }
+        });
+        filter_overview(&mut overview, Some(&tracked), |p| {
+            p == ".env" || p == "secrets"
+        });
+        assert_eq!(overview["file_count"], json!(3));
+        assert_eq!(overview["index_size_human"], json!("1.2 MB"));
+        assert_eq!(
+            overview["languages"],
+            json!([{"language": "Rust", "files": 1}, {"language": "Node.js", "files": 1}])
+        );
+        assert_eq!(
+            overview["top_directories"],
+            json!([{"directory": "src", "files": 1}])
+        );
+        assert_eq!(overview["directories"], json!(["src"]));
+        assert_eq!(
+            overview["hotspots"],
+            json!([{"file_path": "src/lib.rs", "chunks": 3}])
+        );
+        assert_eq!(
+            overview["summary"],
+            json!({
+                "home": "src",
+                "main": "src/lib.rs",
+                "language": "Node.js",
+                "note": "plain words",
+                "count": 2
+            })
+        );
     }
 
     #[cfg(unix)]

@@ -17,7 +17,8 @@
   let note = $state('');
   let once = $state(false);
   let executionEnabled = $state(false);
-  let autoPublishDraftPr = $state(false);
+  // undefined: unknown (older server and settings unavailable); never promise no write then.
+  let autoPublishDraftPr = $state<boolean | undefined>();
   let generation = 0;
   const liveFix = $derived(live.fix);
   let seenLiveFix = live.fix;
@@ -45,7 +46,7 @@
     if (detail?.fix.id !== id) {
       detail = undefined;
       executionEnabled = false;
-      autoPublishDraftPr = false;
+      autoPublishDraftPr = undefined;
       delivery = 'patch';
       once = false;
       note = '';
@@ -56,16 +57,21 @@
       const result = await api.fix(id);
       if (current !== generation) return;
       detail = result;
+      // The server decides from policy and request, not from live write capabilities,
+      // which may be unavailable before generation.
+      const reported = typeof result.auto_publish_draft_pr === 'boolean';
+      autoPublishDraftPr = reported ? result.auto_publish_draft_pr : undefined;
       if (result.actions.confirm) {
         const settings = await api.fixSettings();
         if (current !== generation) return;
         const repoOverride = settings.repos[result.fix.repo];
         executionEnabled = repoOverride?.execution ?? settings.fixes.execution;
         const effectiveDelivery = repoOverride?.delivery ?? settings.fixes.delivery;
-        autoPublishDraftPr =
-          !settings.fixes.require_approval &&
-          effectiveDelivery === 'draft_pr' &&
-          result.delivery.some((cap) => cap.mode === 'draft_pr' && cap.available);
+        if (!reported)
+          autoPublishDraftPr =
+            result.fix.repo_source === 'installed' &&
+            !settings.fixes.require_approval &&
+            effectiveDelivery === 'draft_pr';
       }
       error = '';
     } catch (cause) {
@@ -377,8 +383,10 @@
           <h3>Confirm generation</h3>
           <p class="helper">
             {autoPublishDraftPr
-              ? 'Automatic draft pull request delivery is enabled for this repository: a ready preview will publish as a draft PR without further approval.'
-              : 'This starts sandboxed model work, not a GitHub write.'}
+              ? 'Automatic draft pull request delivery is enabled for this repository: a ready preview may publish as a draft PR without further approval.'
+              : autoPublishDraftPr === false
+                ? 'This starts sandboxed model work, not a GitHub write.'
+                : 'This starts sandboxed model work. Depending on fix settings, a ready preview may publish as a draft PR without further approval.'}
           </p>
           {#if !executionEnabled}<label class="once-consent"
               ><input type="checkbox" bind:checked={once} /> Allow generation for this run only</label

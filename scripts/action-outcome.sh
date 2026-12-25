@@ -50,8 +50,10 @@ try:
         try:
             with open(summary_path, "a", encoding="utf-8") as sf:
                 sf.write(rep["plan"]["summary_markdown"] + "\n")
-        except OSError:
-            pass
+        except OSError as e:
+            # never echo the summary itself; the exit status is unchanged
+            reason = e.strerror or type(e).__name__
+            sys.stderr.write(f"revera: warning: could not append the review summary to GITHUB_STEP_SUMMARY: {reason}\n")
     print(len(accepted))
 except Exception as e:
     sys.stderr.write(f"revera: cannot read report: {e}\n")
@@ -76,11 +78,18 @@ out=${GITHUB_OUTPUT:-/dev/null}
   echo "findings=$findings"
 } >> "$out"
 
+# A summary that cannot be written is a warning, never a different exit.
+summary() {
+  # shellcheck disable=SC2059 # callers pass the format string
+  if ! printf "$@" 2>/dev/null >> "$GITHUB_STEP_SUMMARY"; then
+    echo "revera: warning: could not append the status summary to GITHUB_STEP_SUMMARY" >&2
+  fi
+}
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   if [ "$report" = - ]; then
-    printf '## Revera index\n\n**Status: %s** — revera exited %s; see the step log.\n' "$status" "$code" >> "$GITHUB_STEP_SUMMARY"
+    summary '## Revera index\n\n**Status: %s** — revera exited %s; see the step log.\n' "$status" "$code"
   elif [ -z "$report_out" ]; then
-    printf '## Revera review\n\n**Status: failed** — revera exited %s before writing a report; see the step log.\n' "$code" >> "$GITHUB_STEP_SUMMARY"
+    summary '## Revera review\n\n**Status: failed** — revera exited %s before writing a report; see the step log.\n' "$code"
   fi
 fi
 
