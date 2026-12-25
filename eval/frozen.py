@@ -268,7 +268,7 @@ def main():
     a.out = os.path.abspath(a.out)
     intent = []
     if a.title:
-        intent += ["--title", a.title]
+        intent += [f"--title={a.title}"]
     if a.body_file:
         intent += ["--body-file", os.path.abspath(a.body_file)]
     src = os.path.realpath(a.repo)
