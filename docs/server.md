@@ -868,12 +868,24 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### From 0.14.0 to 0.15.0
+
+Two settings may need an edit first:
+
+- Playbook skills can no longer be named `general`, `other`, `data` or
+  `cross-file`. Rename any that are.
+- `${VAR}` now expands only in string values. Write literal values for boolean
+  and number settings such as `vera.enabled` and `budget.retries`.
+
+The image ships Vera 3.0.1. If your YAML sets `vera.version` explicitly, update
+it to `"3.0.1"`.
+
 ### From 0.13.0 to 0.14.0
 
-No change is required. The image ships Vera 3.0.1, which uses index format v3
+No change is required. The image ships Vera 3.0.0, which uses index format v3
 (flat vector files instead of `sqlite-vec`). Existing Vera indexes rebuild
 automatically on format mismatch during the next review or index job. If your
-YAML sets `vera.version` explicitly, update it to `"3.0.1"`.
+YAML sets `vera.version` explicitly, update it to `"3.0.0"`.
 
 ### Older upgrades (0.7.0 to 0.13.0)
 
