@@ -272,8 +272,8 @@ embedding request discards the whole index, and the next run starts over.
 Revera runs Vera with its own `VERA_HOME` (`vera.home`, else
 `$REVERA_VERA_HOME`, else `$XDG_CACHE_HOME/revera/vera-home`, else
 `~/.cache/revera/vera-home`). Configs loaded from a PR's base commit cannot
-override the Vera home. Private reviews and App jobs also ignore `vera.home`
-so their caches stay isolated. Revera strips ambient
+override the Vera home. Private reviews and App jobs also ignore `vera.home`,
+and App jobs use a separate home per repository. Revera strips ambient
 `VERA_*`/`EMBEDDING_MODEL_*`/`RERANKER_MODEL_*` variables from the child,
 and applies the reranker with `vera config set retrieval.*`; with no
 reranker configured, reranking is explicitly disabled. The report's

@@ -62,7 +62,7 @@ EOF
 pool() { # <fail-corpus> -> rc of run-all
     rm -rf "$tmp/out"; mkdir "$tmp/out"
     local rc=0
-    HOME="$tmp/home" VERA_HOME="$tmp/global-vera" RUNNER_OUT="$tmp/out" RUNNER_FAIL="$1" \
+    env -u REVERA_VERA_HOME HOME="$tmp/home" VERA_HOME="$tmp/global-vera" RUNNER_OUT="$tmp/out" RUNNER_FAIL="$1" \
         RUN_ALL_RUNNER="$tmp/runner.sh" CORPORA="crossfile nullpath offbyone lockdrop" \
         CONFIGS="A-baseline" bash "$HERE/run-all.sh" 1 >/dev/null 2>&1 || rc=$?
     echo "$rc"

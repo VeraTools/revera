@@ -870,10 +870,10 @@ Vera release (the CLI does not enforce it during review).
 
 ### From 0.13.0 to 0.14.0
 
-No change is required. The image ships Vera 3.0.0, which uses index format v3
+No change is required. The image ships Vera 3.0.1, which uses index format v3
 (flat vector files instead of `sqlite-vec`). Existing Vera indexes rebuild
 automatically on format mismatch during the next review or index job. If your
-YAML sets `vera.version` explicitly, update it to `"3.0.0"`.
+YAML sets `vera.version` explicitly, update it to `"3.0.1"`.
 
 ### Older upgrades (0.7.0 to 0.13.0)
 
