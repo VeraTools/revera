@@ -868,6 +868,13 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### From 0.15.0 to 0.16.0
+
+No change is required. Validators now make at most 12 tool calls each. To keep
+the earlier limit, set `budget.validator_max_tool_calls` to the value of
+`budget.agent_max_tool_calls`. The first review of an open pull request after
+the upgrade is a fresh one.
+
 ### From 0.14.0 to 0.15.0
 
 Two settings may need an edit first:
