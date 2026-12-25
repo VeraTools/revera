@@ -85,12 +85,14 @@ fn neutralize_intent_tags(s: &str) -> String {
 const CITED_CONTEXT: u32 = 40;
 /// Cited ranges sent up front, the finding's own location included.
 const CITED_RANGES: usize = 4;
+/// Time allowed for reading them; a slow read falls back to the agent's tools.
+const CITED_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Current head code at the locations the candidate cites, so the validator
 /// does not spend turns fetching them. It is read through the toolbox, which
 /// applies the content exclusions; the candidate's own notes are not evidence.
 async fn cited_code(tb: &ToolBox, cand: &Finding) -> String {
-    let mut ranges: Vec<(String, u32, u32)> = Vec::new();
+    let mut ranges: Vec<(String, u32, u32, u32)> = Vec::new();
     let own = (cand.file.clone(), cand.start_line, cand.end_line);
     let cited = cand.supporting_evidence.iter().map(|e| {
         (
@@ -112,15 +114,26 @@ async fn cited_code(tb: &ToolBox, cand: &Finding) -> String {
             r.1 = r.1.min(lo);
             r.2 = r.2.max(hi);
         } else if ranges.len() < CITED_RANGES {
-            ranges.push((path, lo, hi));
+            ranges.push((path, lo, hi, start));
         }
     }
     let mut out = String::from(
-        "\n\nCode at the cited locations (read from the PR head for you; no need to read these lines again):",
+        "\n\nCode at the cited locations (read from the PR head for you; no need to read these lines again unless an excerpt is truncated or failed):",
     );
-    for (path, lo, hi) in ranges {
-        let args = serde_json::json!({"path": path, "start_line": lo, "end_line": hi});
-        let text = tb.call("read_file", args).await;
+    for (path, mut lo, hi, cited) in ranges {
+        let read = |from: u32| {
+            let args = serde_json::json!({"path": path, "start_line": from, "end_line": hi});
+            tb.call("read_file", args)
+        };
+        let mut text = read(lo).await;
+        // Long leading context can use up the output limit before the cited line.
+        let shown = |t: &str| t.lines().any(|l| l.starts_with(&format!("{cited}| ")));
+        if cited > lo && !shown(&text) {
+            let from_cited = read(cited).await;
+            if shown(&from_cited) {
+                (lo, text) = (cited, from_cited);
+            }
+        }
         out.push_str(&format!("\n\n{path}:{lo}-{hi}\n{text}"));
     }
     out
@@ -287,7 +300,9 @@ pub async fn validate_candidates(
                     let user = if recheck {
                         user
                     } else {
-                        format!("{user}{}", cited_code(&tb, &cand).await)
+                        let limit = deadline.min(std::time::Instant::now() + CITED_TIMEOUT);
+                        let code = tokio::time::timeout_at(limit.into(), cited_code(&tb, &cand));
+                        format!("{user}{}", code.await.unwrap_or_default())
                     };
                     let run = match tokio::time::timeout_at(
                         deadline.into(),
@@ -674,5 +689,26 @@ mod tests {
         assert!(text.contains("a.rs:260-340"), "{text}");
         assert_eq!(text.matches("line-120\n").count(), 1, "{text}");
         assert!(!text.contains("line-200\n") && !text.contains("private-value"));
+    }
+
+    #[tokio::test]
+    async fn cited_code_keeps_the_cited_line_when_context_is_truncated() {
+        use crate::{diff::DiffSet, findings::Finding, tools::ToolBox, vera::VeraClient};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let body: String = (1..=200)
+            .map(|n| format!("line-{n} {}\n", "x".repeat(200)))
+            .collect();
+        std::fs::write(root.join("a.rs"), body).unwrap();
+        let vera = Arc::new(VeraClient::disabled(&root));
+        let tb = ToolBox::new(root, Arc::new(DiffSet::default()), vera, 2_000);
+        let cand: Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "low", "file": "a.rs", "start_line": 100,
+            "title": "t", "claim": "c", "trigger": "t", "impact": "i"
+        }))
+        .unwrap();
+        let text = super::cited_code(&tb, &cand).await;
+        assert!(text.contains("a.rs:100-140") && text.contains("100| line-100 "));
     }
 }
