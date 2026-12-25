@@ -221,7 +221,8 @@ Hard limits. Breaching one ends the affected stage and marks the run
 
 | key | default | notes |
 |---|---|---|
-| `agent_max_tool_calls` | `50` | per agent (investigator, validator, scout, worker) |
+| `agent_max_tool_calls` | `50` | per agent (investigator, recheck, scout, worker) |
+| `validator_max_tool_calls` | `12` | per validator, and never more than `agent_max_tool_calls`; a validator that runs out without decisive evidence reports `uncertain` |
 | `agent_max_seconds` | `900` | per agent wall clock |
 | `run_max_requests` | `300` | model-provider HTTP attempts across the whole run, retries included; web evidence has separate shared limits |
 | `run_max_seconds` | `1800` | run deadline; provider calls, tools and Vera subprocesses are bounded by the remaining time, with a reserve for validation and the report |
@@ -499,7 +500,7 @@ rather than the panel default of 30. Explicit panel limits always win.
 | `review.max_diff_bytes` | Unchanged | At least `400000`, keeping a higher configured value |
 | `review.max_findings` | Unchanged | At least `20`, keeping a higher configured value |
 
-With the default budget, quick allows 25 tool calls, 450 seconds per agent
+Neither profile changes `budget.validator_max_tool_calls`. With the default budget, quick allows 25 tool calls, 450 seconds per agent
 and 900 seconds per run, with the request limit unchanged at 300. Deep allows
 50 tool calls, 900 seconds per agent, 3000 seconds per run and 900 requests.
 The 3000-second deep limit leaves room before server jobs stop at 55 minutes.

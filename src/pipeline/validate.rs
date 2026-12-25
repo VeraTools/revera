@@ -81,6 +81,51 @@ fn neutralize_intent_tags(s: &str) -> String {
         .into_owned()
 }
 
+/// Lines read around each cited range.
+const CITED_CONTEXT: u32 = 40;
+/// Cited ranges sent up front, the finding's own location included.
+const CITED_RANGES: usize = 4;
+
+/// Current head code at the locations the candidate cites, so the validator
+/// does not spend turns fetching them. It is read through the toolbox, which
+/// applies the content exclusions; the candidate's own notes are not evidence.
+async fn cited_code(tb: &ToolBox, cand: &Finding) -> String {
+    let mut ranges: Vec<(String, u32, u32)> = Vec::new();
+    let own = (cand.file.clone(), cand.start_line, cand.end_line);
+    let cited = cand.supporting_evidence.iter().map(|e| {
+        (
+            e.path.clone(),
+            e.start_line,
+            Some(e.end_line.max(e.start_line)),
+        )
+    });
+    for (path, start, end) in std::iter::once(own).chain(cited) {
+        let lo = start.saturating_sub(CITED_CONTEXT).max(1);
+        let hi = end
+            .unwrap_or(start)
+            .clamp(start, start.saturating_add(80))
+            .saturating_add(CITED_CONTEXT);
+        if let Some(r) = ranges
+            .iter_mut()
+            .find(|r| r.0 == path && lo <= r.2.saturating_add(1) && r.1 <= hi.saturating_add(1))
+        {
+            r.1 = r.1.min(lo);
+            r.2 = r.2.max(hi);
+        } else if ranges.len() < CITED_RANGES {
+            ranges.push((path, lo, hi));
+        }
+    }
+    let mut out = String::from(
+        "\n\nCode at the cited locations (read from the PR head for you; no need to read these lines again):",
+    );
+    for (path, lo, hi) in ranges {
+        let args = serde_json::json!({"path": path, "start_line": lo, "end_line": hi});
+        let text = tb.call("read_file", args).await;
+        out.push_str(&format!("\n\n{path}:{lo}-{hi}\n{text}"));
+    }
+    out
+}
+
 /// Run one fresh-context validator agent per candidate, bounded by a
 /// concurrency semaphore. Failures mark the candidate uncertain; returns
 /// Some(partial_reason) when any candidate could not be conclusively validated.
@@ -116,6 +161,12 @@ pub async fn validate_candidates(
     let retries = cfg.budget.retries;
     let max_req = cfg.budget.run_max_requests;
     let budget_cfg = cfg.budget.clone();
+    // Rechecks also have to trace later changes, so they keep the full budget.
+    let max_tool_calls = if recheck {
+        budget_cfg.agent_max_tool_calls
+    } else {
+        budget_cfg.validator_tool_calls()
+    };
     let mut excerpts: HashMap<&str, Arc<str>> = HashMap::new();
     for c in candidates.iter() {
         excerpts
@@ -153,7 +204,7 @@ pub async fn validate_candidates(
                     None
                 } else {
                     validator_budget_at(
-                        budget_cfg.agent_max_tool_calls,
+                        max_tool_calls,
                         budget_cfg.agent_max_seconds,
                         created_at,
                         deadline,
@@ -193,7 +244,7 @@ pub async fn validate_candidates(
                     }
                     let Some(agent_budget) = pre_budget.and_then(|_| {
                         validator_budget_at(
-                            budget_cfg.agent_max_tool_calls,
+                            max_tool_calls,
                             budget_cfg.agent_max_seconds,
                             exec_start,
                             deadline,
@@ -233,6 +284,11 @@ pub async fn validate_candidates(
                             serde_json::to_string_pretty(&cand).unwrap_or_default()
                         )
                     } + &checklist;
+                    let user = if recheck {
+                        user
+                    } else {
+                        format!("{user}{}", cited_code(&tb, &cand).await)
+                    };
                     let run = match tokio::time::timeout_at(
                         deadline.into(),
                         run_agent_checked(
@@ -588,5 +644,35 @@ mod tests {
         );
         assert_eq!(approved_fix(&verdict(ValidationStatus::Rejected)), None);
         assert_eq!(approved_fix(&verdict(ValidationStatus::Uncertain)), None);
+    }
+
+    #[tokio::test]
+    async fn cited_code_merges_ranges_and_respects_exclusions() {
+        use crate::{diff::DiffSet, findings::Finding, tools::ToolBox, vera::VeraClient};
+        use std::sync::Arc;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let body: String = (1..=400).map(|n| format!("line-{n}\n")).collect();
+        std::fs::write(root.join("a.rs"), body).unwrap();
+        std::fs::write(root.join(".env"), "private-value").unwrap();
+        let mut vera = VeraClient::disabled(&root);
+        vera.exclude = vec![".env".into()];
+        let tb = ToolBox::new(root, Arc::new(DiffSet::default()), Arc::new(vera), 100_000);
+        let cand: Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "low", "file": "a.rs", "start_line": 100,
+            "title": "t", "claim": "c", "trigger": "t", "impact": "i",
+            "supporting_evidence": [
+                {"path": "a.rs", "start_line": 130, "end_line": 135},
+                {"path": "a.rs", "start_line": 300},
+                {"path": ".env", "start_line": 1},
+                {"path": "gone.rs", "start_line": u32::MAX}
+            ]
+        }))
+        .unwrap();
+        let text = super::cited_code(&tb, &cand).await;
+        assert!(text.contains("a.rs:60-175"), "{text}");
+        assert!(text.contains("a.rs:260-340"), "{text}");
+        assert_eq!(text.matches("line-120\n").count(), 1, "{text}");
+        assert!(!text.contains("line-200\n") && !text.contains("private-value"));
     }
 }
