@@ -105,7 +105,7 @@ pub struct Usage {
 
 /// Cached prompt fraction, or None when the prompt usage is unavailable.
 pub fn cache_hit_rate(cached: u64, prompt: u64) -> Option<f64> {
-    (prompt > 0).then(|| cached as f64 / prompt as f64)
+    (prompt > 0).then_some(cached as f64 / prompt as f64)
 }
 
 #[derive(Debug, Clone)]
