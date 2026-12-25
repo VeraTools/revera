@@ -1,5 +1,11 @@
 # Changelog
 
+## v0.16.0
+
+- Validators receive the code at a finding's cited locations up front and make at most 12 tool calls, set by the new `budget.validator_max_tool_calls`. A validator that runs out without decisive evidence reports `uncertain`. In paired runs, validation used about 40% fewer requests and prompt tokens and took about a quarter less time, with no measurable loss of quality; see [the evaluation](docs/evaluation.md#bounded-validator-2026-12-25). To restore the earlier limit, set it to the value of `budget.agent_max_tool_calls`. Rechecks of earlier findings keep the full budget.
+- Existing reviews are not reused after the upgrade because the validator limit is part of the review fingerprint.
+- `eval/frozen.py` accepts the PR title and description, so replayed validators see the same intent as a normal review.
+
 ## v0.15.0
 
 - Before upgrading, rename playbook skills named `general`, `other`, `data` or `cross-file`. These names are now reserved.

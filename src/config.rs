@@ -108,6 +108,9 @@ fn default_guidance_bytes() -> usize {
 pub struct BudgetConfig {
     #[serde(default = "default_tool_calls")]
     pub agent_max_tool_calls: u32,
+    /// Tool calls per validator; never more than `agent_max_tool_calls`.
+    #[serde(default = "default_validator_tool_calls")]
+    pub validator_max_tool_calls: u32,
     #[serde(default = "default_agent_seconds")]
     pub agent_max_seconds: u64,
     #[serde(default = "default_run_requests")]
@@ -116,6 +119,13 @@ pub struct BudgetConfig {
     pub run_max_seconds: u64,
     #[serde(default = "default_retries")]
     pub retries: u32,
+}
+
+impl BudgetConfig {
+    /// Tool calls one validator may make.
+    pub fn validator_tool_calls(&self) -> u32 {
+        self.validator_max_tool_calls.min(self.agent_max_tool_calls)
+    }
 }
 
 /// Reasoning effort levels; `none` disables and emits no reasoning fields.
@@ -556,6 +566,7 @@ pub struct ReviewOverride {
 #[serde(deny_unknown_fields)]
 pub struct BudgetOverride {
     pub agent_max_tool_calls: Option<u32>,
+    pub validator_max_tool_calls: Option<u32>,
     pub agent_max_seconds: Option<u64>,
     pub run_max_requests: Option<u32>,
     pub run_max_seconds: Option<u64>,
@@ -649,6 +660,10 @@ fn default_run_requests() -> u32 {
 fn default_run_seconds() -> u64 {
     1800
 }
+fn default_validator_tool_calls() -> u32 {
+    12
+}
+
 fn default_retries() -> u32 {
     3
 }
@@ -713,6 +728,7 @@ impl Default for BudgetConfig {
     fn default() -> Self {
         Self {
             agent_max_tool_calls: default_tool_calls(),
+            validator_max_tool_calls: default_validator_tool_calls(),
             agent_max_seconds: default_agent_seconds(),
             run_max_requests: default_run_requests(),
             run_max_seconds: default_run_seconds(),
@@ -1677,6 +1693,7 @@ impl Config {
             "max_diff_bytes": self.review.max_diff_bytes,
             "budget": {
                 "agent_max_tool_calls": self.budget.agent_max_tool_calls,
+                "validator_max_tool_calls": self.budget.validator_tool_calls(),
                 "agent_max_seconds": self.budget.agent_max_seconds,
                 "run_max_requests": self.budget.run_max_requests,
                 "run_max_seconds": self.budget.run_max_seconds,
@@ -1804,6 +1821,9 @@ impl Config {
             if let Some(v) = b.agent_max_tool_calls {
                 self.budget.agent_max_tool_calls = v;
             }
+            if let Some(v) = b.validator_max_tool_calls {
+                self.budget.validator_max_tool_calls = v;
+            }
             if let Some(v) = b.agent_max_seconds {
                 self.budget.agent_max_seconds = v;
             }
@@ -1909,6 +1929,17 @@ vera: {enabled: false}
             "fallback-test",
         )
         .unwrap()
+    }
+
+    #[test]
+    fn validator_tool_calls_never_exceed_the_agent_budget() {
+        let mut budget = super::BudgetConfig::default();
+        assert_eq!(budget.validator_tool_calls(), 12);
+        budget.agent_max_tool_calls = 5;
+        assert_eq!(budget.validator_tool_calls(), 5);
+        budget.agent_max_tool_calls = 50;
+        budget.validator_max_tool_calls = 30;
+        assert_eq!(budget.validator_tool_calls(), 30);
     }
 
     #[test]

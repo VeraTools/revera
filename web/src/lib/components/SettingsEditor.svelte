@@ -308,7 +308,13 @@
       key: 'agent_max_tool_calls',
       label: 'Tool calls per agent',
       value: 50,
-      hint: 'Maximum repository tool calls for each investigator or validator.',
+      hint: 'Maximum repository tool calls for each investigator or recheck.',
+    },
+    {
+      key: 'validator_max_tool_calls',
+      label: 'Tool calls per validator',
+      value: 12,
+      hint: 'Maximum repository tool calls for each finding check.',
     },
     {
       key: 'agent_max_seconds',

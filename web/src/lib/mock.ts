@@ -378,6 +378,7 @@ review:
 
 budget:
   agent_max_tool_calls: 50
+  validator_max_tool_calls: 12
   agent_max_seconds: 900
   run_max_requests: 300
   run_max_seconds: 1800

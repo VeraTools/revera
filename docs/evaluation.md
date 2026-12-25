@@ -446,6 +446,58 @@ Some look real on inspection (rich's new
 unlabelled. With two reps, differences of two or three defects are
 within run-to-run spread.
 
+## Bounded validator (2026-12-25)
+
+v0.16.0 gives each validator the code at the finding's cited locations, a
+prompt that works from the claim to the code, and at most 12 tool calls
+(previously 50). Both arms used the same models and `vera.enabled: false`;
+every validator was still a fresh agent per finding.
+
+**Frozen candidates.** 49 held-out commits with 96 candidates from a Claude
+Haiku 5.5 investigator, replayed twice per arm with Claude Haiku 5.5 at
+`xhigh`:
+
+| | v0.15.0 | Bounded |
+|---|---|---|
+| Validation time per review, mean | 61 s | 42 s |
+| Requests per candidate | 5.4 | 3.1 |
+| Prompt tokens per candidate | 76K | 40K |
+| Completion tokens per candidate | 10.4K | 7.7K |
+| Known defects accepted | 86/90 | 84/90 |
+| Known false claims accepted | 1/4 | 2/4 |
+| Accepted on clean commits | 28/36 | 28/36 |
+| Verdicts that changed between repetitions | 8/96 | 4/96 |
+
+The arms disagreed with each other on 3 to 5 of 96 verdicts, no more than
+v0.15.0 disagreed with itself. Lower effort was faster but worse: over the
+34 commits run once, `high` and `medium` each accepted a known false claim
+and rejected one and two known defects respectively, so `xhigh` stays
+recommended.
+
+**End to end.** 12 commits with known defects and 6 clean ones, one
+interleaved run per arm, GPT-6.2 Sol `high` as investigator and Claude Haiku
+5.5 `xhigh` as validator. All 36 runs completed. Means are per review:
+
+| | v0.15.0 | Bounded |
+|---|---|---|
+| Total time | 216 s | 197 s |
+| Validation time | 94 s | 71 s |
+| Validator requests | 25 | 15 |
+| Validator prompt tokens | 399K | 246K |
+| Validator completion tokens | 53K | 43K |
+| Commits with a known defect accepted | 9/12 | 10/12 |
+| Inline comments on clean commits | 5 | 5 |
+| Uncertain verdicts | 2 | 1 |
+
+Commit counts were read by hand, because the scorer's keywords missed one
+correct report in the bounded arm. Both arms missed the same two commits
+because the investigator never proposed the known defect.
+
+Limits: only two known false claims were in the frozen set, so it says little
+about false accepts. The end-to-end comparison is a single run per arm, and
+each arm's investigator proposed its own candidates. The cost saving is
+small, because the investigator accounts for most of the spend.
+
 ## Opt-in web search
 
 One paired run on five synthetic public cases used GLM `glm-5.3` as investigator

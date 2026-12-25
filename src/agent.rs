@@ -200,6 +200,8 @@ pub async fn run_agent_checked(
         .is_some()
     {
         " Include every finding you already have, and list each changed area you did not finish checking in `not_checked`."
+    } else if terminal_tool.name == "submit_verdict" {
+        " Submit `accepted` or `rejected` only if the code you already read settles it; otherwise submit `uncertain` and name the missing check."
     } else {
         ""
     };
