@@ -185,6 +185,39 @@ export async function checkFixes({ open, choose, edit, savedConfig }) {
     const chunks = [];
     for await (const chunk of stream) chunks.push(chunk);
     assert.ok(Buffer.concat(chunks).toString().includes('diff --git a/src/search/results.test.ts'));
+    // The mock must reject unbound or stale approvals as the server does.
+    const rejected = await page.evaluate(async () => {
+      const { api } = await window.importDashboard('/src/lib/api.ts');
+      const { fix } = await api.fix('fix-ready');
+      const sha = fix.patch.sha256;
+      const out = [];
+      for (const body of [
+        { delivery: 'draft_pr' },
+        { delivery: 'draft_pr', attempt: fix.attempt },
+        { delivery: 'draft_pr', attempt: fix.attempt, patch_sha256: '' },
+        { delivery: 'draft_pr', attempt: fix.attempt + 1, patch_sha256: sha },
+        { delivery: 'draft_pr', attempt: fix.attempt, patch_sha256: 'b'.repeat(64) },
+      ]) {
+        try {
+          await api.fixAction('fix-ready', 'approve', body);
+          out.push('accepted');
+        } catch (error) {
+          out.push(error.message);
+        }
+      }
+      return { out, state: (await api.fix('fix-ready')).fix.state };
+    });
+    assert.deepEqual(
+      rejected.out.map((message) => message.split(';')[0]),
+      [
+        'approval must include the reviewed attempt and patch digest',
+        'approval must include the reviewed attempt and patch digest',
+        'approval must include the reviewed attempt and patch digest',
+        'fix attempt changed since preview was loaded',
+        'patch digest changed since preview was loaded',
+      ],
+    );
+    assert.equal(rejected.state, 'ready', 'Rejected approvals must not publish');
     const approve = page.getByRole('button', { name: 'Approve & publish', exact: true });
     assert.equal(await approve.isEnabled(), false, 'Patch download is not a write destination');
     assert.equal(
@@ -239,6 +272,44 @@ export async function checkFixes({ open, choose, edit, savedConfig }) {
       true,
       'Diff and capability reasons fit mobile',
     );
+    await context.close();
+  }
+  {
+    // A planned delivery (no URL yet) is not a published change. It arrives through
+    // a resync only, so this also covers resync consumption on the fix detail page.
+    const { context, page } = await open('/fixes/fix-readonly');
+    await page.locator('.detail-header').getByText('Ready', { exact: true }).waitFor();
+    await page.waitForFunction(async () => {
+      const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+      return live.connected;
+    });
+    const planned = {
+      mode: 'draft_pr',
+      branch: 'revera/fix-c0ffee000000',
+      commit: 'c0ffee'.padEnd(40, '0'),
+      pr: 0,
+      url: '',
+      error: '',
+    };
+    await page.evaluate(async (planned) => {
+      const mock = await window.importDashboard('/src/lib/mock.ts');
+      mock.setMockFixDelivery('fix-readonly', 'publishing', planned, false);
+      mock.emitMockResync();
+    }, planned);
+    await page.getByRole('heading', { name: 'Publication in progress', exact: true }).waitFor();
+    await page.getByText('revera/fix-c0ffee000000 · c0ffee000000', { exact: true }).waitFor();
+    assert.equal(await page.getByRole('heading', { name: 'Published change' }).count(), 0);
+    assert.equal(await page.getByRole('link', { name: /^Open (draft|published)/ }).count(), 0);
+    await page.evaluate(async (planned) => {
+      const mock = await window.importDashboard('/src/lib/mock.ts');
+      mock.setMockFixDelivery('fix-readonly', 'publish_failed', {
+        ...planned,
+        error: 'GitHub rejected the branch update.',
+      });
+    }, planned);
+    await page.getByRole('heading', { name: 'Publication incomplete', exact: true }).waitFor();
+    await page.getByText('GitHub rejected the branch update.', { exact: true }).first().waitFor();
+    assert.equal(await page.getByRole('link', { name: /^Open (draft|published)/ }).count(), 0);
     await context.close();
   }
   {

@@ -195,6 +195,10 @@ jobs:
             echo "run $run exit code: $code"
             if [ "$run" = 1 ]; then
               echo "REVIEW_EXIT_1=$code" >> "$GITHUB_ENV"
+              if [ "$code" -ne 0 ]; then
+                echo "::error::release verification run 1 failed (exit $code); skipping run 2"
+                exit 1
+              fi
             else
               echo "REVIEW_EXIT_2=$code" >> "$GITHUB_ENV"
             fi
@@ -228,7 +232,7 @@ jobs:
           RERANKER_MODEL_BASE_URL="$rerank_url" \
           RERANKER_MODEL_ID=$(value .vera.reranker.model) \
           RERANKER_MODEL_API_KEY="$rerank_key" \
-            vera search "${EXPECT_TERMS//[,|]/ }" --json --rerank-status --limit 3 \
+            vera search --json --rerank-status --limit 3 -- "${EXPECT_TERMS//[,|]/ }" \
             > "$RUNNER_TEMP/probe-out.json" 2> "$RUNNER_TEMP/probe-err.txt" \
             || echo "::warning::rerank probe failed; the proof needs a vera_search call in run 1"
           # Vera reports a keyword-only (BM25) fallback on stderr only

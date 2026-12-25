@@ -17,10 +17,15 @@ def is_tp(f, defect):
         return False
     line_min = max(1, defect["line_min"] - 3)
     line_max = defect["line_max"] + 3
-    if line_min <= (f.get("start_line") or 0) <= line_max:
+    start = f.get("start_line") or 0
+    end = f.get("end_line") or start
+    if not (start <= line_max and end >= line_min):
+        return False
+    keywords = defect.get("keywords") or []
+    if not keywords:
         return True
     text = (f.get("title", "") + " " + f.get("claim", "")).lower()
-    return any(re.search(re.escape(k.lower()), text) for k in defect["keywords"])
+    return any(re.search(re.escape(k.lower()), text) for k in keywords)
 
 
 DROP_STAGE = {
@@ -33,18 +38,36 @@ DROP_STAGE = {
 def miss_stage(r, defect):
     """Where a missed defect was lost: the validator verdict of a matching
     candidate, an accepted finding that the matching gave to another defect,
-    the pre-validation drop reason recorded in stats.funnel, or never_proposed
-    when no candidate matched at all. Reports without stats.funnel (engines
-    that do not record pre-validation drops) cannot tell a candidate that was
-    never proposed from one dropped before validation: those are
-    unattributed."""
+    a finding collapsed by post-validation deduplication, the pre-validation
+    drop reason recorded in stats.funnel, or never_proposed when no candidate
+    matched at all. Reports without stats.funnel (engines that do not record
+    pre-validation drops) cannot tell a candidate that was never proposed from
+    one dropped before validation: those are unattributed."""
+    candidate_only = (r.get("stats") or {}).get("validation") == "disabled"
     for f in r.get("findings", []):
         st = f.get("validation_status")
         if st in ("rejected", "uncertain") and is_tp(f, defect):
             return st
     for f in r.get("findings", []):
-        if f.get("validation_status") == "accepted" and is_tp(f, defect):
+        if (
+            (
+                f.get("validation_status") == "accepted"
+                or (candidate_only and f.get("validation_status") is None)
+            )
+            and not f.get("duplicate_of")
+            and is_tp(f, defect)
+        ):
             return "matched_other_defect"
+    for f in r.get("findings", []):
+        if (
+            (
+                f.get("validation_status") == "accepted"
+                or (candidate_only and f.get("validation_status") is None)
+            )
+            and f.get("duplicate_of")
+            and is_tp(f, defect)
+        ):
+            return "deduplicated"
     funnel = (r.get("stats") or {}).get("funnel")
     for d in (funnel or {}).get("dropped", []):
         if is_tp(
@@ -111,7 +134,16 @@ def main():
     r = json.load(open(report_path))
     truth = json.load(open(truth_path))
 
-    accepted = [f for f in r.get("findings", []) if f.get("validation_status") == "accepted"]
+    candidate_only = (r.get("stats") or {}).get("validation") == "disabled"
+    accepted = [
+        f
+        for f in r.get("findings", [])
+        if not f.get("duplicate_of")
+        and (
+            f.get("validation_status") == "accepted"
+            or (candidate_only and f.get("validation_status") is None)
+        )
+    ]
     matches = match_findings(accepted, truth["defects"])
     tp = len(matches)
     fn = len(truth["defects"]) - tp
@@ -119,33 +151,50 @@ def main():
 
     # Real defects outside the planted set: same file, overlapping lines
     # when a window is given, and a defect-specific keyword hit.
-    # They count as neither TP nor FP, and are reported as extra_valid.
-    def also_valid(f):
+    # Match 1-to-1 so duplicate FPs cannot all be forgiven by one entry.
+    def matches_also(f, entry):
         text = (f.get("title", "") + " " + f.get("claim", "")).lower()
-        return any(
-            f.get("file") == a["file"]
+        return (
+            f.get("file") == entry["file"]
             and (
-                not a.get("lines")
+                not entry.get("lines")
                 or (
-                    (f.get("start_line") or 0) <= a["lines"][1]
-                    and (f.get("end_line") or f.get("start_line") or 0) >= a["lines"][0]
+                    (f.get("start_line") or 0) <= entry["lines"][1]
+                    and (f.get("end_line") or f.get("start_line") or 0) >= entry["lines"][0]
                 )
             )
-            and any(k.lower() in text for k in a["keywords"])
-            for a in truth.get("also_valid", [])
+            and any(k.lower() in text for k in entry["keywords"])
         )
 
+    def match_also_valid(candidates, entries):
+        adj = [[i for i, f in enumerate(candidates) if matches_also(f, e)] for e in entries]
+        owner = {}
+
+        def augment(ei, seen):
+            for i in adj[ei]:
+                if i in seen:
+                    continue
+                seen.add(i)
+                if i not in owner or augment(owner[i], seen):
+                    owner[i] = ei
+                    return True
+            return False
+
+        for ei in range(len(entries)):
+            augment(ei, set())
+        return set(owner.keys())
+
+    also_entries = truth.get("also_valid", [])
     unmatched = [f for i, f in enumerate(accepted) if i not in matches.values()]
-    extra_valid = sum(1 for f in unmatched if also_valid(f))
+    extra_valid = len(match_also_valid(unmatched, also_entries))
     fp -= extra_valid
     # Match independently: a summary finding must not consume a defect that
     # an actual inline comment also found, nor inherit its collocated anchor.
     inline = inline_findings(accepted, r.get("plan", {}).get("inline", []))
     inline_matches = match_findings(inline, truth["defects"])
     tp_inline = len(inline_matches)
-    fp_inline = sum(
-        1 for i, f in enumerate(inline) if i not in inline_matches.values() and not also_valid(f)
-    )
+    unmatched_inline = [f for i, f in enumerate(inline) if i not in inline_matches.values()]
+    fp_inline = len(unmatched_inline) - len(match_also_valid(unmatched_inline, also_entries))
     miss_stages = [miss_stage(r, d) for di, d in enumerate(truth["defects"]) if di not in matches]
     tp_high = sum(
         1 for i in matches.values() if accepted[i].get("severity") in ("high", "critical")

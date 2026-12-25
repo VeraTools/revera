@@ -8,8 +8,10 @@ ROOT="$(cd "$HERE/.." && pwd)"
 FIX="${1:-/tmp/revera-fixtures}"
 export FIXTURE_SCRIPTS="$HERE/scripts"
 export PATH="$HOME/.local/bin:$PATH"
-VERA_HOME="${VERA_HOME:-$HOME/.vera-revera}"
-export VERA_HOME
+# Revera's own Vera home; a caller's global VERA_HOME is never adopted
+REVERA_VERA_HOME="${REVERA_VERA_HOME:-$HOME/.vera-revera}"
+export REVERA_VERA_HOME
+export VERA_HOME="$REVERA_VERA_HOME"
 
 if [ -z "${REVERA_EMBEDDING_BASE_URL:-}" ] || [ -z "${REVERA_EMBEDDING_API_KEY:-}" ]; then
     echo "SKIP: REVERA_EMBEDDING_BASE_URL and REVERA_EMBEDDING_API_KEY are required; fixture needs Vera API mode" >&2

@@ -89,7 +89,7 @@ fn oid(s: &str) -> Result<(), Error> {
         Err(Error::Invalid("full SHA required".into()))
     }
 }
-fn branch_check(s: &str) -> Result<(), Error> {
+pub fn branch_check(s: &str) -> Result<(), Error> {
     if s.is_empty()
         || s.len() > 200
         || !s
@@ -143,6 +143,10 @@ pub async fn create_commit(
             || f.binary
             || f.size > super::policy::MAX_FILE_BYTES as u64
             || !matches!(f.new_mode.or(f.old_mode), Some(0o100644 | 0o100755))
+            || f.old_mode
+                .is_some_and(|m| !matches!(m, 0o100644 | 0o100755))
+            || f.new_mode
+                .is_some_and(|m| !matches!(m, 0o100644 | 0o100755))
             || (f.new_mode == Some(0o100755) && f.old_mode != Some(0o100755))
         {
             return Err(Error::Invalid("unsafe file change".into()));

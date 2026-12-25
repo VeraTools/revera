@@ -297,6 +297,47 @@ fn skills_front_matter_discovery_policy_and_caps_are_shared() {
     );
 }
 
+#[test]
+fn long_skill_names_are_bounded_without_collisions() {
+    use revera::guidance::{parse_skill, select_skills};
+    let shared = "é".repeat(130);
+    let a = parse_skill(
+        ".agents/skills/a/SKILL.md",
+        &format!("---\nname: {shared}-alpha\n---"),
+    );
+    let b = parse_skill(
+        ".agents/skills/b/SKILL.md",
+        &format!("---\nname: {shared}-beta\n---"),
+    );
+    // Same long name under a lower-precedence root still deduplicates.
+    let dup = parse_skill(
+        ".claude/skills/c/SKILL.md",
+        &format!("---\nname: {shared}-alpha\n---"),
+    );
+    assert_eq!(a.name.chars().count(), 120);
+    assert_eq!(b.name.chars().count(), 120);
+    assert_ne!(a.name, b.name);
+    assert_eq!(a.name, dup.name);
+    assert!(a.name.starts_with(&"é".repeat(111)));
+    let exact = "n".repeat(120);
+    assert_eq!(
+        parse_skill(
+            ".agents/skills/e/SKILL.md",
+            &format!("---\nname: {exact}\n---")
+        )
+        .name,
+        exact
+    );
+    let (selected, omitted) = select_skills(vec![dup, b.clone(), a.clone()]);
+    assert_eq!(omitted, 0);
+    let mut paths: Vec<_> = selected.iter().map(|s| s.path.as_str()).collect();
+    paths.sort();
+    assert_eq!(
+        paths,
+        [".agents/skills/a/SKILL.md", ".agents/skills/b/SKILL.md"]
+    );
+}
+
 #[tokio::test]
 async fn skills_discovery_and_read_skill_use_base_and_reject_escapes() {
     use revera::{diff::DiffSet, tools::ToolBox, vera::VeraClient};

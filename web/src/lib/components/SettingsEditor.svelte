@@ -2,7 +2,7 @@
   import { Tabs } from 'bits-ui';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { beforeNavigate } from '$app/navigation';
+  import { afterNavigate, beforeNavigate, goto } from '$app/navigation';
   import { Save, Check } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { ConfigDocument, backends, triggers, modes } from '#lib/config.svelte';
@@ -10,7 +10,7 @@
   import type {
     Settings,
     Secret,
-    ServerSettings,
+    ServerSettingsUpdate,
     Role,
     TestResult,
     Trigger,
@@ -62,7 +62,8 @@
   ] as const;
   let tab = $state('models');
   let config = $state<ConfigDocument>();
-  let server = $state<ServerSettings>();
+  let server = $state<ServerSettingsUpdate>();
+  let envAllowedOwners = $state<string[]>([]);
   let fixSettings = $state<FixSettingsData>();
   let savedFixes = $state('');
   let fixFormValid = $state(true);
@@ -95,13 +96,41 @@
   );
   const reviewNotesTooLong = $derived(reviewNotesCount > maxNotesCharacters);
   const reviewGuidance = $derived(config?.get(['review', 'guidance'], 'off'));
+  function pickServerUpdate(data: Settings['server']): ServerSettingsUpdate {
+    return {
+      admins: [...data.admins],
+      allowed_owners: [...data.allowed_owners],
+      default_trigger: data.default_trigger,
+      default_mode: data.default_mode,
+      review_drafts: data.review_drafts,
+      index_on_push: data.index_on_push,
+      skip_authors: [...data.skip_authors],
+    };
+  }
   function hydrate(data: Settings) {
     config = new ConfigDocument(data.yaml);
     separateValidator = config.has(['models', 'validator']);
-    server = data.server;
+    const editable = pickServerUpdate(data.server);
+    server = editable;
+    envAllowedOwners = data.env_allowed_owners ?? [];
     secrets = data.secrets;
     savedYaml = data.yaml;
-    savedServer = JSON.stringify(data.server);
+    savedServer = JSON.stringify(editable);
+  }
+  function readTab() {
+    const url = typeof window !== 'undefined' ? new URL(window.location.href) : page.url;
+    const requested = url.searchParams.get('tab');
+    tab = requested && tabs.some((item) => item.toLowerCase() === requested) ? requested : 'models';
+  }
+  function selectTab(value: string) {
+    tab = value;
+    if (value === 'models') separateValidator = !validatorInherits;
+    const url = new URL(window.location.href);
+    if (value === 'models') url.searchParams.delete('tab');
+    else url.searchParams.set('tab', value);
+    if (url.href !== window.location.href) {
+      void goto(url, { state: {}, shallow: true, replace: true });
+    }
   }
   async function load() {
     try {
@@ -117,16 +146,21 @@
     }
   }
   onMount(() => {
-    const requested = page.url.searchParams.get('tab');
-    if (requested && tabs.some((item) => item.toLowerCase() === requested)) tab = requested;
+    readTab();
     void load();
     void api
-      .overview()
-      .then((data) => (appSlug = data.app.slug))
+      .session()
+      .then((data) => {
+        if (data.app_slug) appSlug = data.app_slug;
+      })
       .catch(() => {});
   });
-  beforeNavigate(({ cancel }) => {
-    if (dirty && !window.confirm('Discard your unsaved settings?')) cancel();
+  afterNavigate(({ type, shallow }) => {
+    if (type !== 'goto' || !shallow) readTab();
+  });
+  beforeNavigate(({ cancel, willUnload, shallow }) => {
+    if (!willUnload && !shallow && dirty && !window.confirm('Discard your unsaved settings?'))
+      cancel();
   });
   function beforeUnload(event: BeforeUnloadEvent) {
     if (dirty) {
@@ -140,23 +174,36 @@
     error = '';
     message = '';
     let configSaved = false;
+    // Snapshot values before dispatch so any edits typed during save stay dirty.
+    const pendingYaml = config.yaml;
+    const pendingServer = JSON.parse(JSON.stringify(server)) as ServerSettingsUpdate;
+    const pendingServerJson = JSON.stringify(pendingServer);
+    const pendingFixes = fixSettings
+      ? (JSON.parse(JSON.stringify(fixSettings.fixes)) as FixSettingsData['fixes'])
+      : undefined;
+    const pendingFixesJson = pendingFixes ? JSON.stringify(pendingFixes) : '';
+    const saveYaml = pendingYaml !== savedYaml;
+    const saveServer = pendingServerJson !== savedServer;
+    const saveFixes = !!pendingFixes && pendingFixesJson !== savedFixes;
     try {
-      if (yamlDirty) {
-        await api.saveConfig(config.yaml);
-        savedYaml = config.yaml;
+      if (saveYaml) {
+        await api.saveConfig(pendingYaml);
+        savedYaml = pendingYaml;
         tests = {};
         configSaved = true;
       }
-      if (serverDirty) {
-        await api.saveServer(server);
-        savedServer = JSON.stringify(server);
+      if (saveServer) {
+        await api.saveServer(pendingServer);
+        savedServer = pendingServerJson;
       }
-      if (fixesDirty && fixSettings) {
-        await api.saveFixSettings(fixSettings.fixes);
-        savedFixes = JSON.stringify(fixSettings.fixes);
+      if (saveFixes && pendingFixes) {
+        await api.saveFixSettings(pendingFixes);
+        savedFixes = pendingFixesJson;
       }
       if (fixSettings) fixSettings.models = (await api.fixSettings()).models;
-      secrets = (await api.settings()).secrets;
+      const latest = await api.settings();
+      secrets = latest.secrets;
+      envAllowedOwners = latest.env_allowed_owners ?? envAllowedOwners;
       message = 'Settings saved.';
     } catch (cause) {
       const partialSave =
@@ -171,7 +218,7 @@
   function discard() {
     config?.replace(savedYaml);
     separateValidator = config?.has(['models', 'validator']) || false;
-    server = JSON.parse(savedServer) as ServerSettings;
+    server = JSON.parse(savedServer) as ServerSettingsUpdate;
     if (fixSettings) fixSettings.fixes = JSON.parse(savedFixes);
     fixFormValid = true;
     error = '';
@@ -317,11 +364,7 @@
     kind="success"
   />{/if}
 {#if config && server}
-  <Tabs.Root
-    bind:value={tab}
-    onValueChange={(value) => {
-      if (value === 'models') separateValidator = !validatorInherits;
-    }}
+  <Tabs.Root value={tab} onValueChange={selectTab}
     ><Tabs.List class="tabs-list" aria-label="Settings sections"
       >{#each tabs as item}<Tabs.Trigger
           class="tab-trigger"
@@ -339,7 +382,7 @@
             Embedding and reranker models are on the <button
               type="button"
               class="text-link"
-              onclick={() => (tab = 'retrieval')}>Retrieval tab</button
+              onclick={() => selectTab('retrieval')}>Retrieval tab</button
             >.
           </p>
         </div>
@@ -596,7 +639,7 @@
             id="skip-authors"
             rows="3"
             value={server.skip_authors.join('\n')}
-            onchange={(event) => (server!.skip_authors = list(event.currentTarget.value))}
+            oninput={(event) => (server!.skip_authors = list(event.currentTarget.value))}
           ></textarea><small
             >One GitHub login per line. These authors are skipped only for automatic reviews.</small
           >
@@ -738,7 +781,7 @@
               id="admins"
               rows="5"
               value={server.admins.join('\n')}
-              onchange={(event) => (server!.admins = list(event.currentTarget.value))}
+              oninput={(event) => (server!.admins = list(event.currentTarget.value))}
             ></textarea><small
               >GitHub logins, one per line. Keep your own login to retain access.</small
             >
@@ -748,11 +791,13 @@
               id="owners"
               rows="5"
               value={server.allowed_owners.join('\n')}
-              onchange={(event) => (server!.allowed_owners = list(event.currentTarget.value))}
+              oninput={(event) => (server!.allowed_owners = list(event.currentTarget.value))}
             ></textarea><small
               >GitHub user or organization logins, one per line. Environment owners are merged in by
-              the server.</small
-            >
+              the server without being written here.</small
+            >{#if envAllowedOwners.length}<small
+                >From server environment: <code>{envAllowedOwners.join(', ')}</code></small
+              >{/if}
           </div>
         </div>
       </section></Tabs.Content

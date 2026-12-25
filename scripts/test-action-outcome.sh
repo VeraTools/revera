@@ -11,6 +11,7 @@ good="$tmp/good.json"
 cat > "$good" <<'EOF'
 {"status":"complete","plan":{"summary_markdown":"## Revera review\n"},"findings":[
   {"validation_status":"accepted"},
+  {"validation_status":"accepted","duplicate_of":"0123456789ab"},
   {"validation_status":"rejected"},
   {"validation_status":"accepted"}
 ]}
@@ -76,6 +77,11 @@ run 2 "$corrupt" never;  expect "2/corrupt" 0 failed 0 ""
 shapeless="$tmp/shapeless.json"
 echo '{"findings": "nope"}' > "$shapeless"
 run 0 "$shapeless" failed; expect "0/shapeless" 1 failed 0 ""
+nonobj="$tmp/nonobj.json"
+printf '%s\n' '{"findings": [null], "plan": {"summary_markdown": "## Revera review\n"}}' > "$nonobj"
+run 0 "$nonobj" failed; expect "0/non-object-finding" 1 failed 0 ""
+mkdir "$tmp/dir-report.json"
+run 0 "$tmp/dir-report.json" failed; expect "0/dir-report" 1 failed 0 ""
 
 # Index runs have no report, never findings, and only exit 0 is complete.
 run 0 - failed;  expect "index/0/failed" 0 complete 0 ""
@@ -93,9 +99,37 @@ if ! grep -q 'Status: complete' "$tmp/summary" || grep -q 'Status: failed' "$tmp
     fails=$((fails + 1))
 fi
 
+# Complete reviews append the plan's summary_markdown to GITHUB_STEP_SUMMARY.
+: > "$tmp/review-summary"
+GITHUB_STEP_SUMMARY="$tmp/review-summary" GITHUB_OUTPUT="$tmp/out.txt" \
+    "$HERE/action-outcome.sh" 0 "$good" failed >/dev/null
+if ! grep -qx '## Revera review' "$tmp/review-summary"; then
+    echo "FAIL: complete review summary_markdown not appended" >&2
+    fails=$((fails + 1))
+fi
+
+# An unwritable step summary warns without echoing its content and keeps the
+# outcome and exit status.
+private="$tmp/private.json"
+printf '%s\n' '{"plan":{"summary_markdown":"PRIVATE-SUMMARY-TEXT"},"findings":[{"validation_status":"accepted"}]}' > "$private"
+mkdir "$tmp/summary-dir"
+for args in "0 $private failed" "0 - failed" "1 $missing never"; do
+    set +e
+    # shellcheck disable=SC2086
+    GITHUB_STEP_SUMMARY="$tmp/summary-dir" GITHUB_OUTPUT="$tmp/out.txt" \
+        "$HERE/action-outcome.sh" $args >"$tmp/stdout" 2>"$tmp/stderr"
+    rc=$?
+    set -e
+    if [ "$rc" != 0 ] || ! grep -q 'warning: could not append' "$tmp/stderr" \
+        || grep -q 'PRIVATE-SUMMARY-TEXT' "$tmp/stderr" "$tmp/stdout"; then
+        echo "FAIL: unwritable summary ($args) -> rc=$rc: $(cat "$tmp/stderr")" >&2
+        fails=$((fails + 1))
+    fi
+done
+
 mkdir "$tmp/checkout"
 cd "$tmp/checkout"
-for path in .revera .vera .revera/vera-cache.json; do
+for path in .revera .vera .revera/vera-cache.json .revera/report.json; do
     mkdir -p "$(dirname "$path")"
     ln -s "$tmp/missing" "$path"
     if "$HERE/action-mode.sh" pull_request >/dev/null 2>&1; then

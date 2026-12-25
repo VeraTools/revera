@@ -271,7 +271,9 @@ embedding request discards the whole index, and the next run starts over.
 
 Revera runs Vera with its own `VERA_HOME` (`vera.home`, else
 `$REVERA_VERA_HOME`, else `$XDG_CACHE_HOME/revera/vera-home`, else
-`~/.cache/revera/vera-home`), strips ambient
+`~/.cache/revera/vera-home`). Configs loaded from a PR's base commit cannot
+override the Vera home. Private reviews and App jobs also ignore `vera.home`,
+and App jobs use a separate home per repository. Revera strips ambient
 `VERA_*`/`EMBEDDING_MODEL_*`/`RERANKER_MODEL_*` variables from the child,
 and applies the reranker with `vera config set retrieval.*`; with no
 reranker configured, reranking is explicitly disabled. The report's
@@ -400,7 +402,9 @@ enabled: true
 Check concrete inputs at each changed boundary.
 ```
 
-`name` must equal the file stem and match `[a-z0-9][a-z0-9-]{0,39}`.
+`name` must equal the file stem, match `[a-z0-9][a-z0-9-]{0,39}`, and must not
+be one of the reserved focus/category names (`general`, `other`, `data`,
+`cross-file`).
 `description` is required, one line, at most 300 characters. `enabled` defaults
 to `true`; `false` disables a class. Unknown front matter keys are errors.
 Limits are 16 KiB for the reviewer, 8 KiB per skill, 64 KiB of effective
@@ -428,8 +432,10 @@ the App's [Review PR URL dialog](server.md#external-public-pr-reviews) for that.
 Index runs (`revera index`, and the Action on push, schedule or manual
 events) read the config from the checked-out commit: they have no pull
 request, so the code being indexed is already on a branch the repository's
-writers control. They apply the same credential-name and endpoint checks
-before resolving any key, and never review or publish. `pull_request_target`
+writers control. They validate credential names before resolving any key and
+never review or publish. App and CI indexing use event-mode endpoint and
+executable checks. Standalone indexing follows local review rules, including
+support for HTTP endpoints on a trusted network. `pull_request_target`
 runs restore the base branch's index but never save one, because their
 cache scope is the base branch's and their tree is the PR head.
 

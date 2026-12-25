@@ -341,3 +341,28 @@ async fn malformed_created_pr_retains_branch_for_reconciliation() {
         );
     }
 }
+
+#[tokio::test]
+async fn create_commit_rejects_symlink_old_mode_with_regular_new_mode() {
+    let s = MockServer::start().await;
+    let api = GitHubApi::with_base(&s.uri(), "installation-token-test");
+    let changes = vec![FileChange {
+        path: "link.txt".into(),
+        status: Status::Modified,
+        old_mode: Some(0o120000),
+        new_mode: Some(0o100644),
+        binary: false,
+        additions: 1,
+        deletions: 1,
+        size: 5,
+        old_content: Some("/etc/passwd".into()),
+        new_content: Some("safe\n".into()),
+    }];
+    assert_eq!(
+        create_commit(&api, &repo(), &sha('a'), &changes, "Replace symlink")
+            .await
+            .unwrap_err(),
+        Error::Invalid("unsafe file change".into())
+    );
+    assert!(s.received_requests().await.unwrap().is_empty());
+}

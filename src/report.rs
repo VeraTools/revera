@@ -218,6 +218,7 @@ impl CarriedFinding {
             evidence: self.evidence.clone(),
             status: crate::state::FindingState::Open,
             posted: true,
+            reopened: false,
         };
         Finding {
             source: "carried".into(),
@@ -265,6 +266,7 @@ pub fn surfaced_ids(report: &RunReport) -> Vec<String> {
 /// without a Markdown parser when recovering publication state.
 pub fn public_text(t: &str) -> String {
     let t = crate::redact::text(t).replace("<!--", "<!\u{200b}--");
+    let t = t.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = String::new();
     let mut rest = t.as_str();
     let mut line_start = true;
@@ -272,11 +274,14 @@ pub fn public_text(t: &str) -> String {
         if line_start {
             let indent = rest.len() - rest.trim_start_matches(' ').len();
             let after = &rest[indent..];
-            if indent <= 3 && (after.starts_with("```") || after.starts_with("~~~")) {
-                out.push_str(&rest[..indent]);
+            // Neutralize both top-level and blockquote-prefixed fences (`> ``` `).
+            let quote_prefix = after.trim_start_matches(['>', ' ']);
+            let quote_len = after.len() - quote_prefix.len();
+            if indent <= 3 && (quote_prefix.starts_with("```") || quote_prefix.starts_with("~~~")) {
+                out.push_str(&rest[..indent + quote_len]);
                 out.push('\\');
-                out.push_str(&after[..1]);
-                rest = &after[1..];
+                out.push_str(&quote_prefix[..1]);
+                rest = &quote_prefix[1..];
             }
             line_start = false;
         }
@@ -389,26 +394,75 @@ pub fn finding_body(f: &Finding) -> String {
             .collect();
         b.push_str(&format!("Evidence: {}\n", ev.join(", ")));
     }
-    if let Some(fix) = &f.validated_fix {
+    let remedy_parts = f.validated_fix.as_ref().map(|fix| {
         let fix = crate::redact::text(fix).replace("<!--", "<!\u{200b}--");
         let fence = "`".repeat(3.max(backtick_run(&fix) + 1));
-        b.push_str(&format!(
-            "\nValidator's suggested remedy — not a tested patch:\n{fence}\n{fix}\n{fence}\n"
-        ));
-    }
-    if f.validation_status == Some(ValidationStatus::Accepted)
+        let open = format!("\nValidator's suggested remedy — not a tested patch:\n{fence}\n");
+        let close = format!("\n{fence}\n");
+        (open, fix, close)
+    });
+    let suggestion_block = if f.validation_status == Some(ValidationStatus::Accepted)
         && let Some(s) = &f.suggestion
         && s.start_line == f.start_line
         && s.end_line == f.end_line.unwrap_or(f.start_line)
     {
         let fence = "`".repeat(3.max(backtick_run(&s.replacement) + 1));
-        b.push_str(&format!(
+        Some(format!(
             "\n{fence}suggestion\n{}\n{fence}\n",
             s.replacement.strip_suffix('\n').unwrap_or(&s.replacement)
-        ));
+        ))
+    } else {
+        None
+    };
+    const MAX_FINDING_BODY_CHARS: usize = 60_000;
+    let marker = format!("\n<!-- revera-id:{} -->", f.id());
+    let remedy_len = remedy_parts.as_ref().map_or(0, |(o, body, c)| {
+        o.chars().count() + body.chars().count() + c.chars().count()
+    });
+    let suggestion_len = suggestion_block.as_ref().map_or(0, |s| s.chars().count());
+    let base_len = b.chars().count();
+    let marker_len = marker.chars().count();
+    if base_len + remedy_len + suggestion_len + marker_len <= MAX_FINDING_BODY_CHARS {
+        if let Some((open, body, close)) = remedy_parts {
+            b.push_str(&open);
+            b.push_str(&body);
+            b.push_str(&close);
+        }
+        if let Some(sug) = suggestion_block {
+            b.push_str(&sug);
+        }
+        b.push_str(&marker);
+        return b;
     }
-    b.push_str(&format!("\n<!-- revera-id:{} -->", f.id()));
-    b
+
+    // Truncate without ever cutting through a fenced block or splitting a
+    // verified suggestion replacement in half.
+    let note = "\n\n_[finding body truncated to fit GitHub's comment size limit]_";
+    let budget = MAX_FINDING_BODY_CHARS.saturating_sub(marker_len + note.chars().count());
+    // Keep the verified suggestion whole only when room remains for the finding summary.
+    let kept_suggestion = suggestion_block.filter(|s| s.chars().count() + 200 <= budget);
+    let rem = budget.saturating_sub(kept_suggestion.as_ref().map_or(0, |s| s.chars().count()));
+    let mut out = if base_len <= rem {
+        let mut out = b;
+        if let Some((open, body, close)) = remedy_parts {
+            let room = rem.saturating_sub(base_len);
+            let overhead = open.chars().count() + close.chars().count();
+            if room > overhead + 32 {
+                out.push_str(&open);
+                out.extend(body.chars().take(room - overhead));
+                out.push_str(&close);
+            }
+        }
+        out
+    } else {
+        b.chars().take(rem).collect()
+    };
+    if let Some(sug) = kept_suggestion {
+        out.push_str(&sug);
+    }
+    out.push_str(note);
+    out.push_str(&marker);
+    out
 }
 
 /// Inputs for the human-facing summary.
@@ -446,6 +500,18 @@ fn plural(n: usize, one: &str) -> String {
     } else {
         format!("{n} {one}s")
     }
+}
+
+/// One finding's summary entry (without the list bullet); the publisher
+/// matches it to tell which findings a fitted comment still shows.
+pub fn summary_entry(f: &Finding) -> String {
+    format!(
+        "**[{}]** {}:{} — {}",
+        f.severity,
+        public_code_span(&f.file),
+        f.start_line,
+        public_line(&f.title)
+    )
 }
 
 pub fn summary_markdown(inp: &Summary<'_>) -> String {
@@ -527,13 +593,7 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
         .map(|f| f.id())
         .collect();
     for f in accepted.iter().filter(|f| !outside_ids.contains(&f.id())) {
-        s.push_str(&format!(
-            "- **[{}]** {}:{} — {}\n",
-            f.severity,
-            public_code_span(&f.file),
-            f.start_line,
-            public_line(&f.title)
-        ));
+        s.push_str(&format!("- {}\n", summary_entry(f)));
     }
     if inp.publish_uncertain {
         for f in inp
@@ -541,37 +601,19 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
             .iter()
             .filter(|f| f.validation_status == Some(ValidationStatus::Uncertain))
         {
-            s.push_str(&format!(
-                "- _(unconfirmed)_ **[{}]** {}:{} — {}\n",
-                f.severity,
-                public_code_span(&f.file),
-                f.start_line,
-                public_line(&f.title)
-            ));
+            s.push_str(&format!("- _(unconfirmed)_ {}\n", summary_entry(f)));
         }
     }
     if !inp.outside_diff.is_empty() {
         s.push_str("\n### Findings outside the diff\n\n");
         for f in inp.outside_diff {
-            s.push_str(&format!(
-                "- **[{}]** {}:{} — {}\n",
-                f.severity,
-                public_code_span(&f.file),
-                f.start_line,
-                public_line(&f.title)
-            ));
+            s.push_str(&format!("- {}\n", summary_entry(f)));
         }
     }
     if !inp.lower_severity.is_empty() {
         s.push_str("\n### Lower-severity findings (not posted inline)\n\n");
         for f in inp.lower_severity {
-            s.push_str(&format!(
-                "- **[{}]** {}:{} — {}\n",
-                f.severity,
-                public_code_span(&f.file),
-                f.start_line,
-                public_line(&f.title)
-            ));
+            s.push_str(&format!("- {}\n", summary_entry(f)));
         }
     }
     if !inp.reopened.is_empty() {
@@ -737,21 +779,36 @@ pub fn timing_line(t: &Timing) -> String {
     format!("\n_Timing: {}_\n", seg.join(" \u{b7} "))
 }
 
-/// Replace the `_Timing: ..._` line inside a summary built by
+/// Replace the generated `_Timing: ..._` line of a summary built by
 /// `summary_markdown` with a freshly rendered one (e.g. after the publish
-/// phase was appended). Returns the summary unchanged when no timing line
-/// is present.
+/// phase was appended). Only the line directly before the generated footer
+/// qualifies (before the coding-agent handoff when there is no footer), so
+/// text appended later is never touched. Returns the summary unchanged when
+/// no timing line is present.
 pub fn refresh_timing_line(summary: &str, t: &Timing) -> String {
-    let Some(beg) = summary.find("_Timing:") else {
+    const FOOTER: &str = "\n<sub>revera · strategy ";
+    const HANDOFF: &str = "\n<details><summary>Fix with your coding agent</summary>";
+    let footer = summary.find(FOOTER);
+    let head = &summary[..footer
+        .or_else(|| summary.find(HANDOFF))
+        .unwrap_or(summary.len())];
+    let Some(beg) = head
+        .rfind("\n_Timing: ")
+        .map(|i| i + 1)
+        .or_else(|| head.starts_with("_Timing: ").then_some(0))
+    else {
         return summary.to_string();
     };
-    let line_start = summary[..beg].rfind('\n').map(|i| i + 1).unwrap_or(0);
-    let Some(rel_end) = summary[beg..].find("_\n") else {
+    let Some(line_end) = head[beg..].find('\n').map(|i| beg + i + 1) else {
         return summary.to_string();
     };
-    let line_end = beg + rel_end + 2; // consume the trailing "_\n"
+    let is_timing =
+        head[beg..line_end].trim_end().ends_with('_') && head[line_end..].trim().is_empty();
+    if !is_timing {
+        return summary.to_string();
+    }
     let mut out = String::with_capacity(summary.len());
-    out.push_str(&summary[..line_start]);
+    out.push_str(&summary[..beg]);
     out.push_str(timing_line(t).trim_start_matches('\n'));
     out.push_str(&summary[line_end..]);
     out
@@ -983,5 +1040,33 @@ mod tests {
         // no timing line -> unchanged
         let plain = "## Revera review\n\nNo findings.\n";
         assert_eq!(refresh_timing_line(plain, &t1), plain);
+        let quoted = "Review\n_Timing: example_\nMore prose\n";
+        assert_eq!(refresh_timing_line(quoted, &t1), quoted);
+    }
+
+    #[test]
+    fn refresh_timing_line_leaves_handoff_timing_text_alone() {
+        let t0 = Timing {
+            total_ms: 1000,
+            ..Default::default()
+        };
+        let base = summary_markdown(&Summary {
+            coverage: "line one\n_Timing: from coverage_",
+            status: Some(RunStatus::Complete),
+            strategy: "baseline",
+            timing: Some(&t0),
+            ..Default::default()
+        });
+        let handoff = "\n<details><summary>Fix with your coding agent</summary>\n\n```text\nclaim\n_Timing: injected_\nremedy\n```\n\n</details>\n";
+        let summary = format!("{base}{handoff}");
+        let t1 = Timing {
+            total_ms: 2000,
+            ..Default::default()
+        };
+        let out = refresh_timing_line(&summary, &t1);
+        assert!(out.contains("_Timing: total 2.0s_"), "{out}");
+        assert!(!out.contains("total 1.0s"), "{out}");
+        assert!(out.ends_with(handoff), "{out}");
+        assert!(out.contains("_Timing: from coverage_"), "{out}");
     }
 }

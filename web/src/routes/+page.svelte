@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, untrack } from 'svelte';
   import { CheckCircle2, CircleAlert, GitPullRequest, ArrowRight } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { live } from '#lib/events';
@@ -15,7 +15,9 @@
   let ready = $state(false);
   let error = $state('');
   let mounted = false;
-  let lastEvent: unknown;
+  let generation = 0;
+  let lastEvent: unknown = live.job;
+  let lastResync = live.resync;
   const windowStats = $derived(period === '7d' ? overview?.last_7d : overview?.last_24h);
   const partialHistory = $derived(
     !!overview?.history_since &&
@@ -58,15 +60,21 @@
           ...overview.health.models
             .filter((model) => model.ok !== true)
             .map((model) => model.error || `${model.role} connection needs a test`),
+          ...(overview.health.vera.enabled && !overview.health.vera.version
+            ? ['Vera is unavailable']
+            : []),
         ]
       : [],
   );
   async function load() {
+    const current = ++generation;
     try {
-      overview = await api.overview();
+      const next = await api.overview();
+      if (current !== generation) return;
+      overview = next;
       error = '';
     } catch (cause) {
-      error = errorMessage(cause);
+      if (current === generation) error = errorMessage(cause);
     }
   }
   onMount(() => {
@@ -91,10 +99,12 @@
       }
   });
   $effect(() => {
-    const event = $live.job;
-    if (mounted && event && event !== lastEvent) {
+    const event = live.job;
+    const resync = live.resync;
+    if (mounted && ((event && event !== lastEvent) || resync !== lastResync)) {
       lastEvent = event;
-      void load();
+      lastResync = resync;
+      untrack(() => void load());
     }
   });
 </script>
@@ -125,8 +135,8 @@
           />
         </span>{/each}
       {#if overview.health.vera.enabled}<Status
-          status="complete"
-          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ''}`}
+          status={overview.health.vera.version ? 'complete' : 'failed'}
+          label={`Vera${overview.health.vera.version ? ` ${overview.health.vera.version}` : ' unavailable'}`}
         />{/if}
     </div>
   </div>
@@ -170,8 +180,8 @@
           >{overview.queue.running.length} running · {overview.queue.queued.length} queued</span
         >
       </h2>
-      <span class={['live-label', { offline: !$live.connected }]}
-        >{$live.connected ? 'Live updates' : 'Reconnecting'}</span
+      <span class={['live-label', { offline: !live.connected }]}
+        >{live.connected ? 'Live updates' : 'Reconnecting'}</span
       >
     </div>
     {#if overview.queue.running.length + overview.queue.queued.length}

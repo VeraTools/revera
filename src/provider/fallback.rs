@@ -3,6 +3,7 @@ use super::{
     ChatMessage, Completion, FallbackEvent, FallbackReason, LedgerHandle, ModelClient,
     ProviderError, ToolSpec, UnavailableRoute,
 };
+use std::borrow::Cow;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -105,10 +106,15 @@ impl FallbackClient {
         tools: &[ToolSpec],
         cap: Option<crate::config::ReasoningEffort>,
     ) -> Result<Completion, ProviderError> {
-        let start = self.position.load(Ordering::Acquire);
+        let has_provider_state = messages.iter().any(|m| m.provider_state.is_some());
         let mut failed = None;
         let mut last_error = ProviderError::MissingKey("no available route".into());
-        for (index, (model, client)) in self.routes.iter().enumerate().skip(start) {
+        for (index, (model, client)) in self.routes.iter().enumerate() {
+            // Re-check sticky position every iteration so concurrent tasks
+            // skip routes that a sibling already proved dead.
+            if index < self.position.load(Ordering::Acquire) {
+                continue;
+            }
             let Some(client) = client else {
                 if failed.is_none() {
                     failed = Some((model.clone(), FallbackReason::MissingKey));
@@ -120,18 +126,28 @@ impl FallbackClient {
             }
             // Opaque state is route-owned, not protocol-neutral. Strip state from
             // other routes, including same-protocol models at different endpoints.
-            // All adapters receive the FULL transcript; none resumes server-side state.
-            let replay: Vec<_> = messages
-                .iter()
-                .cloned()
-                .map(|mut message| {
-                    message.provider_state = message.provider_state.and_then(|state| {
-                        (state["revera_route"].as_u64() == Some(index as u64))
-                            .then(|| state["state"].clone())
-                    });
-                    message
-                })
-                .collect();
+            // Borrow messages directly when no message carries provider_state.
+            let replay: Cow<'_, [ChatMessage]> = if !has_provider_state {
+                Cow::Borrowed(messages)
+            } else {
+                Cow::Owned(
+                    messages
+                        .iter()
+                        .cloned()
+                        .map(|mut message| {
+                            message.provider_state =
+                                message.provider_state.and_then(|mut state| {
+                                    if state["revera_route"].as_u64() == Some(index as u64) {
+                                        state.as_object_mut().and_then(|o| o.remove("state"))
+                                    } else {
+                                        None
+                                    }
+                                });
+                            message
+                        })
+                        .collect(),
+                )
+            };
             let result = match cap {
                 Some(cap) => client.complete_capped(&replay, tools, cap).await,
                 None => client.complete(&replay, tools).await,
@@ -139,17 +155,24 @@ impl FallbackClient {
             if !matches!(result, Err(ProviderError::BudgetExhausted))
                 && let Some((from_model, reason)) = &failed
             {
-                self.ledger
-                    .0
-                    .lock()
-                    .unwrap()
-                    .fallback_events
-                    .push(FallbackEvent {
-                        role: crate::redact::text(&self.role).into_owned(),
-                        from_model: crate::redact::text(from_model).into_owned(),
-                        to_model: crate::redact::text(model).into_owned(),
+                let role = crate::redact::text(&self.role).into_owned();
+                let from_model = crate::redact::text(from_model).into_owned();
+                let to_model = crate::redact::text(model).into_owned();
+                let mut run = self.ledger.0.lock().unwrap();
+                let duplicate = run.fallback_events.iter().any(|e| {
+                    e.role == role
+                        && e.from_model == from_model
+                        && e.to_model == to_model
+                        && e.reason == *reason
+                });
+                if !duplicate {
+                    run.fallback_events.push(FallbackEvent {
+                        role,
+                        from_model,
+                        to_model,
                         reason: *reason,
                     });
+                }
             }
             match result {
                 Ok(mut completion) => {

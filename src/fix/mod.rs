@@ -221,8 +221,14 @@ fn check_terminal(v: &Value, stage: Stage, request: &Request) -> Result<(), Stri
     let ids = match stage {
         Stage::Generate => serde_json::from_value::<Submission>(v.clone())
             .map(|s| s.per_finding.into_iter().map(|f| f.id).collect::<Vec<_>>()),
-        Stage::Verify => serde_json::from_value::<Verification>(v.clone())
-            .map(|s| s.per_finding.into_iter().map(|f| f.id).collect::<Vec<_>>()),
+        Stage::Verify => serde_json::from_value::<Verification>(v.clone()).and_then(|s| {
+            if s.per_finding.iter().any(|f| f.rationale.trim().is_empty()) {
+                return Err(serde::de::Error::custom(
+                    "every verdict must include a non-empty rationale",
+                ));
+            }
+            Ok(s.per_finding.into_iter().map(|f| f.id).collect::<Vec<_>>())
+        }),
     }
     .map_err(|e| e.to_string())?;
     let set: std::collections::BTreeSet<_> = ids.iter().cloned().collect();
@@ -275,16 +281,31 @@ pub async fn run_agent(
     tree: &Path,
     stage: Stage,
 ) -> Result<StageResult, Error> {
+    // Strip full file bodies from verification requests before checking the 2 MB cap.
+    let mut request_owned;
+    let request = if stage == Stage::Verify
+        && request.patch.as_ref().is_some_and(|p| {
+            p.files
+                .iter()
+                .any(|f| f.old_content.is_some() || f.new_content.is_some())
+        }) {
+        request_owned = request.clone();
+        if let Some(patch) = request_owned.patch.as_mut() {
+            for f in &mut patch.files {
+                f.old_content = None;
+                f.new_content = None;
+            }
+        }
+        &request_owned
+    } else {
+        request
+    };
     validate_request(request, stage)?;
     let route = stage.route(cfg);
     check_route(route, &cfg.github.token_env)?;
     // The child has a fresh redaction registry: registrations in the server
-    // process do not cross exec. Custom model headers may carry credentials.
-    for r in route.routes() {
-        for value in r.extra_headers.values() {
-            crate::redact::register(value);
-        }
-    }
+    // process do not cross exec. Register credential-bearing custom headers.
+    cfg.register_extra_header_secrets();
     let ledger = LedgerHandle::new();
     let started = Instant::now();
     let spec = terminal(stage);
@@ -321,6 +342,21 @@ async fn run_with_client(
     // Never present investigator-proposed remedies as independent authority.
     for finding in data["findings"].as_array_mut().unwrap() {
         finding.as_object_mut().unwrap().remove("suggested_fix");
+    }
+    // Never send full file bodies to the verifier; unified diff + metadata suffices
+    // and keeps verification requests well below the 2 MB payload limit.
+    if stage == Stage::Verify
+        && let Some(files) = data
+            .get_mut("patch")
+            .and_then(|p| p.get_mut("files"))
+            .and_then(Value::as_array_mut)
+    {
+        for f in files {
+            if let Some(obj) = f.as_object_mut() {
+                obj.remove("old_content");
+                obj.remove("new_content");
+            }
+        }
     }
     data["selected_ids"] = json!(request.findings.iter().map(Finding::id).collect::<Vec<_>>());
     data["carried_ids"] = json!(
@@ -505,21 +541,59 @@ pub async fn run_in_sandbox_with_env(
     limits: sandbox::Limits,
     credential: &(dyn Fn(&str) -> Option<String> + Sync),
 ) -> Result<StageResult, Error> {
+    // Strip full file bodies from verification requests before checking the 2 MB cap.
+    let mut request_owned;
+    let request = if stage == Stage::Verify
+        && request.patch.as_ref().is_some_and(|p| {
+            p.files
+                .iter()
+                .any(|f| f.old_content.is_some() || f.new_content.is_some())
+        }) {
+        request_owned = request.clone();
+        if let Some(patch) = request_owned.patch.as_mut() {
+            for f in &mut patch.files {
+                f.old_content = None;
+                f.new_content = None;
+            }
+        }
+        &request_owned
+    } else {
+        request
+    };
     validate_request(request, stage)?;
     let route = stage.route(cfg);
     check_route(route, &cfg.github.token_env)?;
     let executable = executable.canonicalize()?;
+    let invalid_io =
+        || Error::Invalid("I/O directory must be fresh, absolute and outside the tree".into());
     if io_dir.exists() || !io_dir.is_absolute() || io_dir.starts_with(tree) {
-        return Err(Error::Invalid(
-            "I/O directory must be fresh, absolute and outside the tree".into(),
-        ));
+        return Err(invalid_io());
+    }
+    if std::fs::symlink_metadata(tree)?.file_type().is_symlink() {
+        return Err(sandbox::Error::Profile("workspace tree must not be a symlink".into()).into());
+    }
+    let tree_canon = tree.canonicalize()?;
+    // Compare physical locations before any write: a symlinked parent must not
+    // place the secret-bearing config inside the tree, nor the tree inside it.
+    let (Some(parent), Some(name)) = (io_dir.parent(), io_dir.file_name()) else {
+        return Err(invalid_io());
+    };
+    let io_planned = parent.canonicalize()?.join(name);
+    if io_planned.starts_with(&tree_canon) || tree_canon.starts_with(&io_planned) {
+        return Err(invalid_io());
     }
     let status = sandbox::probe().await;
     if !status.available {
         return Err(sandbox::Error::Unavailable(status.reason.unwrap_or_default()).into());
     }
     std::fs::create_dir(io_dir)?;
-    let out = io_dir.join("out");
+    let io_dir_canon = io_dir.canonicalize()?;
+    if io_dir_canon != io_planned {
+        // The parent changed after the check; never write secrets there.
+        let _ = std::fs::remove_dir(io_dir);
+        return Err(invalid_io());
+    }
+    let out = io_dir_canon.join("out");
     std::fs::create_dir(&out)?;
     let mut env = Vec::new();
     for r in route.routes() {
@@ -536,22 +610,25 @@ pub async fn run_in_sandbox_with_env(
             crate::redact::register(&value);
             env.push((name.clone(), value));
         }
-        for value in r.extra_headers.values() {
-            crate::redact::register(value);
-        }
     }
+    cfg.register_extra_header_secrets();
     let mut input = serde_json::to_value(request).map_err(|e| Error::Invalid(e.to_string()))?;
     crate::redact::json(&mut input);
-    let isolated = json!({"models":{"investigator":route_json(route)},"vera":{"enabled":false},"budget":{"retries":cfg.budget.retries.min(3)}});
-    let config_guard = SecretConfig(io_dir.join("config.json"));
+    let isolated = json!({
+        "models": {"investigator": route_json(route)},
+        "_secret_headers": cfg.selected_header_secrets(route),
+        "vera": {"enabled":false},
+        "budget": {"retries":cfg.budget.retries.min(3)}
+    });
+    let config_guard = SecretConfig(io_dir_canon.join("config.json"));
     crate::fsutil::write_secret_atomic(
-        io_dir,
+        &io_dir_canon,
         "config.json",
         &serde_json::to_vec(&isolated).unwrap(),
     )
     .map_err(|e| Error::Config(e.to_string()))?;
     crate::fsutil::write_secret_atomic(
-        io_dir,
+        &io_dir_canon,
         "request.json",
         &serde_json::to_vec(&input).unwrap(),
     )
@@ -565,17 +642,23 @@ pub async fn run_in_sandbox_with_env(
         net: true,
         binds_ro: vec![
             (executable, "/revera".into()),
-            (io_dir.join("config.json"), "/input/config.json".into()),
-            (io_dir.join("request.json"), "/input/request.json".into()),
+            (
+                io_dir_canon.join("config.json"),
+                "/input/config.json".into(),
+            ),
+            (
+                io_dir_canon.join("request.json"),
+                "/input/request.json".into(),
+            ),
         ],
         binds_rw: vec![(out.clone(), "/output".into())],
         env,
         limits,
     };
     if stage == Stage::Generate {
-        p.binds_rw.push((tree.into(), "/work".into()));
+        p.binds_rw.push((tree_canon, "/work".into()));
     } else {
-        p.binds_ro.push((tree.into(), "/work".into()));
+        p.binds_ro.push((tree_canon, "/work".into()));
     }
     let argv = [
         "/revera",
@@ -669,7 +752,7 @@ pub async fn cli(cmd: FixCommand) -> i32 {
 }
 
 async fn cli_agent(a: AgentArgs, stage: Stage) -> Result<(), Error> {
-    let cfg = Config::load(&a.config).map_err(|e| Error::Config(e.to_string()))?;
+    let cfg = Config::load_literal(&a.config).map_err(|e| Error::Config(e.to_string()))?;
     let bytes = std::fs::read(&a.request)?;
     if bytes.len() > 2 * 1024 * 1024 {
         return Err(Error::Invalid("request exceeds 2 MB".into()));

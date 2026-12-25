@@ -52,6 +52,28 @@
     if (!config.has([...path, 'api_key_env'])) config.set([...path, 'api_key_env'], keyName);
     setKey(keyName);
   }
+  function setNumber(field: string, value: number) {
+    if (Number.isFinite(value)) config.set([...path, field], value);
+  }
+  // A cleared or invalid number is not saved, so show the stored value again.
+  function resyncNumber(input: HTMLInputElement, field: string, fallback: number) {
+    if (!Number.isFinite(input.valueAsNumber))
+      input.value = String(config.get([...path, field], fallback));
+  }
+  const isolated = $derived(
+    !retrieval && !routePath && ['validator', 'fixer', 'fix_verifier'].includes(role),
+  );
+  // Origin before the current endpoint or protocol edit; inputs write on every keystroke.
+  let originBeforeEdit: string | undefined;
+  function beginEdit() {
+    if (isolated && originBeforeEdit === undefined)
+      originBeforeEdit = config.routeOrigin(['models', role]);
+  }
+  function isolateKey() {
+    const before = originBeforeEdit;
+    originBeforeEdit = undefined;
+    if (isolated && before !== undefined) config.isolateRouteKey(role, before);
+  }
 </script>
 
 <div class={['field-grid', { 'compact-fields': compact }]}>
@@ -62,7 +84,11 @@
         id={`${id}-protocol`}
         value={protocol}
         options={protocols}
-        onchange={(value) => config.set([...path, 'protocol'], value)}
+        onchange={(value) => {
+          beginEdit();
+          config.set([...path, 'protocol'], value);
+          isolateKey();
+        }}
       />
       {#if compact}<small>Match the API format supported by your endpoint.</small>{/if}
     </div>
@@ -87,7 +113,7 @@
       <input
         id={`${id}-script`}
         value={config.get([...path, 'script'], '')}
-        onchange={(event) => config.set([...path, 'script'], event.currentTarget.value)}
+        oninput={(event) => config.set([...path, 'script'], event.currentTarget.value)}
         placeholder="fixtures/transcript.json"
       />
       <small>A file on the server, for offline testing.</small>
@@ -99,7 +125,11 @@
         id={`${id}-endpoint`}
         type="url"
         value={config.get([...path, 'base_url'], '')}
-        onchange={(event) => config.set([...path, 'base_url'], event.currentTarget.value)}
+        oninput={(event) => {
+          beginEdit();
+          config.set([...path, 'base_url'], event.currentTarget.value);
+        }}
+        onchange={isolateKey}
         placeholder="https://api.example.com/v1"
       />
       {#if compact || retrieval}<small>Use HTTPS. Local endpoints can use HTTP.</small>{/if}
@@ -111,7 +141,7 @@
       <input
         id={`${id}-name`}
         value={config.get([...path, 'model'], '')}
-        onchange={(event) => config.set([...path, 'model'], event.currentTarget.value)}
+        oninput={(event) => config.set([...path, 'model'], event.currentTarget.value)}
         placeholder="model-name"
         list={`${id}-options`}
       />
@@ -135,8 +165,8 @@
         type="number"
         min="1"
         value={config.get([...path, 'max_output_tokens'], 16000)}
-        onchange={(event) =>
-          config.set([...path, 'max_output_tokens'], event.currentTarget.valueAsNumber)}
+        oninput={(event) => setNumber('max_output_tokens', event.currentTarget.valueAsNumber)}
+        onchange={(event) => resyncNumber(event.currentTarget, 'max_output_tokens', 16000)}
       />
     </div>
     <div class="field">
@@ -147,8 +177,8 @@
         min="10"
         max="3600"
         value={config.get([...path, 'timeout_secs'], 300)}
-        onchange={(event) =>
-          config.set([...path, 'timeout_secs'], event.currentTarget.valueAsNumber)}
+        oninput={(event) => setNumber('timeout_secs', event.currentTarget.valueAsNumber)}
+        onchange={(event) => resyncNumber(event.currentTarget, 'timeout_secs', 300)}
       />
       <small>Agent and review deadlines still apply.</small>
     </div>
@@ -160,8 +190,8 @@
         min="0"
         step="0.1"
         value={config.get([...path, 'temperature'], 0.2)}
-        onchange={(event) =>
-          config.set([...path, 'temperature'], event.currentTarget.valueAsNumber)}
+        oninput={(event) => setNumber('temperature', event.currentTarget.valueAsNumber)}
+        onchange={(event) => resyncNumber(event.currentTarget, 'temperature', 0.2)}
       />
     </div>
   {/if}
@@ -177,7 +207,7 @@
           class="mono"
           value={keyName}
           pattern="[A-Za-z_][A-Za-z0-9_]*"
-          onchange={(event) => config.set([...path, 'api_key_env'], event.currentTarget.value)}
+          oninput={(event) => config.set([...path, 'api_key_env'], event.currentTarget.value)}
         />
       {/if}
       <div class="key-status">

@@ -23,10 +23,10 @@ inputs:
     default: failed
   revera-version:
     description: Revera release version to install
-    default: "0.14.0"
+    default: "0.15.0"
   vera-version:
     description: Vera release version to install
-    default: "3.0.0"
+    default: "3.0.1"
   github-token:
     description: Token used to read PR data and post comments
     default: ${{ github.token }}
@@ -50,8 +50,8 @@ runs:
     - name: Runner check
       shell: bash
       run: |
-        if [ "$RUNNER_OS" != "Linux" ] || [ "$RUNNER_ARCH" != "X64" ]; then
-          echo "revera action supports Linux x86_64 runners only" >&2
+        if [ "$RUNNER_OS" != "Linux" ] || { [ "$RUNNER_ARCH" != "X64" ] && [ "$RUNNER_ARCH" != "ARM64" ]; }; then
+          echo "revera action supports Linux x86_64 and arm64 runners only" >&2
           exit 1
         fi
 
@@ -88,14 +88,22 @@ runs:
         PROFILE: ${{ inputs.profile }}
         MODE: ${{ steps.mode.outputs.mode }}
         FALLBACK_KEY: cfg-${{ hashFiles(inputs.config) }}
+        RAW_REF: ${{ github.event.pull_request.base.ref || github.ref_name }}
       run: |
         set -euo pipefail
+        safe_ref=$(printf '%s' "$RAW_REF" | tr ',\r\n' '---')
+        echo "ref=$safe_ref" >> "$GITHUB_OUTPUT"
         args=(cache-key --config "$CONFIG")
         # Review uses the trusted base config; index uses the checkout config.
         if [ "$MODE" = review ]; then args+=(--event "$GITHUB_EVENT_PATH"); fi
         if [ -n "$PROFILE" ]; then args+=(--profile "$PROFILE"); fi
-        if key=$(revera "${args[@]}" 2>/dev/null); then
-          echo "value=$key" >> "$GITHUB_OUTPUT"
+        if revera cache-key --help >/dev/null 2>&1; then
+          if key=$(revera "${args[@]}"); then
+            echo "value=$key" >> "$GITHUB_OUTPUT"
+          else
+            echo "revera: cache-key failed; cannot determine retrieval configuration" >&2
+            echo "failed=true" >> "$GITHUB_OUTPUT"
+          fi
         else
           # older revera without `cache-key`: fall back to hashing the config
           echo "value=$FALLBACK_KEY" >> "$GITHUB_OUTPUT"
@@ -104,7 +112,7 @@ runs:
     # `vera.enabled: false` (key = disabled) runs lexical-only and must not
     # depend on a Vera release download.
     - name: Install vera
-      if: steps.key.outputs.value != 'disabled'
+      if: steps.key.outputs.failed != 'true' && steps.key.outputs.value != 'disabled'
       shell: bash
       env:
         ACTION_PATH: ${{ github.action_path }}
@@ -115,16 +123,16 @@ runs:
         "$ACTION_PATH/scripts/install-vera.sh" "$VERA_VERSION" "$RUNNER_TEMP/bin"
 
     - name: Restore .vera index cache
-      if: inputs.cache == 'true' && steps.key.outputs.value != 'disabled'
+      if: inputs.cache == 'true' && steps.key.outputs.failed != 'true' && steps.key.outputs.value != 'disabled'
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: |
           .vera
           .revera/vera-cache.json
-        key: revera-vera-${{ runner.os }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-${{ github.event.pull_request.base.ref || github.ref_name }}-${{ github.event.pull_request.head.sha || github.sha }}
+        key: revera-vera-${{ runner.os }}-${{ runner.arch }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-${{ steps.key.outputs.ref }}-${{ github.event.pull_request.head.sha || github.sha }}
         restore-keys: |
-          revera-vera-${{ runner.os }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-${{ github.event.pull_request.base.ref || github.ref_name }}-
-          revera-vera-${{ runner.os }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-
+          revera-vera-${{ runner.os }}-${{ runner.arch }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-${{ steps.key.outputs.ref }}-
+          revera-vera-${{ runner.os }}-${{ runner.arch }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-
 
     - name: Run revera
       id: revera
@@ -135,9 +143,21 @@ runs:
         PROFILE: ${{ inputs.profile }}
         STRATEGY: ${{ inputs.strategy }}
         PUBLISH: ${{ inputs.publish }}
+        KEY_FAILED: ${{ steps.key.outputs.failed }}
         MODE: ${{ steps.mode.outputs.mode }}
       run: |
+        if [ -L .revera/report.json ] || { [ -e .revera/report.json ] && [ ! -f .revera/report.json ]; }; then
+          echo "revera: refusing non-regular path at .revera/report.json" >&2
+          echo "code=1" >> "$GITHUB_OUTPUT"
+          echo "index-ok=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         rm -f .revera/report.json
+        if [ "$KEY_FAILED" = true ]; then
+          echo "code=1" >> "$GITHUB_OUTPUT"
+          echo "index-ok=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
         # Rust replaces metadata atomically. Compare file identity without
         # reading a potentially large or non-regular file from the checkout.
         cache_stamp() { stat -c '%d:%i:%y' .revera/vera-cache.json 2>/dev/null || true; }
@@ -173,7 +193,7 @@ runs:
       run: |
         report=.revera/report.json
         if [ "$MODE" = index ]; then report=-; fi
-        "$ACTION_PATH/scripts/action-outcome.sh" "$CODE" "$report" "$FAIL_ON"
+        "$ACTION_PATH/scripts/action-outcome.sh" "${CODE:-1}" "$report" "$FAIL_ON"
 
     # Save only when this run produced a healthy index; a failed index or a
     # run that never reached Vera must not overwrite/poison the cache.
@@ -186,4 +206,4 @@ runs:
         path: |
           .vera
           .revera/vera-cache.json
-        key: revera-vera-${{ runner.os }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-${{ github.event.pull_request.base.ref || github.ref_name }}-${{ github.event.pull_request.head.sha || github.sha }}
+        key: revera-vera-${{ runner.os }}-${{ runner.arch }}-${{ inputs.vera-version }}-${{ steps.key.outputs.value }}-${{ steps.key.outputs.ref }}-${{ github.event.pull_request.head.sha || github.sha }}

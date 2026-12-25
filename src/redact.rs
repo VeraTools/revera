@@ -139,20 +139,27 @@ impl Matcher {
 
     /// Masks every byte covered by any occurrence of any secret; overlapping
     /// occurrences become a single marker, so no part of either is visible.
-    /// Memory is bounded by the text length, however many occurrences match.
+    /// Overlapping spans are merged incrementally so retained state stays
+    /// bounded by disjoint masked regions rather than raw overlap count.
     fn mask<'a>(&self, s: &'a str) -> Cow<'a, str> {
-        // reach[i]: furthest end of any occurrence starting at byte i (0 = none)
-        let mut reach: Vec<usize> = Vec::new();
-        let mut cover = |start: usize, end: usize| {
-            if reach.is_empty() {
-                reach.resize(s.len(), 0);
-            }
-            reach[start] = reach[start].max(end);
-        };
+        let mut spans: Vec<(usize, usize)> = Vec::new();
         match &self.automaton {
             Some(automaton) => {
+                // `find_overlapping_iter` yields matches in non-decreasing `end`
+                // order, so any previously retained span with `pe > start`
+                // overlaps `(start, end)` and can be merged on the stack.
                 for m in automaton.find_overlapping_iter(s) {
-                    cover(m.start(), m.end());
+                    let mut start = m.start();
+                    let end = m.end();
+                    while let Some(&(ps, pe)) = spans.last() {
+                        if pe > start {
+                            start = start.min(ps);
+                            spans.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                    spans.push((start, end));
                 }
             }
             None => {
@@ -162,43 +169,53 @@ impl Matcher {
                         s.get(from..).and_then(|rest| rest.find(secret.as_str()))
                     {
                         let start = from + found;
-                        cover(start, start + secret.len());
+                        spans.push((start, start + secret.len()));
                         // Next char boundary, so overlapping occurrences are found too.
                         from = start + s[start..].chars().next().map_or(1, char::len_utf8);
+                    }
+                    if spans.len() > 1 {
+                        merge_spans(&mut spans);
                     }
                 }
             }
         }
-        if reach.is_empty() {
+        if spans.is_empty() {
             return Cow::Borrowed(s);
         }
         let mut out = String::with_capacity(s.len());
         let mut copied = 0;
-        let mut start = 0;
-        while start < s.len() {
-            if reach[start] == 0 {
-                start += 1;
-                continue;
-            }
-            let mut end = reach[start];
-            let mut i = start + 1;
-            while i < end {
-                end = end.max(reach[i]);
-                i += 1;
-            }
+        for (start, end) in spans {
             out.push_str(&s[copied..start]);
             out.push_str(REDACTED);
             copied = end;
-            start = end;
         }
         out.push_str(&s[copied..]);
         Cow::Owned(out)
     }
 }
 
+fn merge_spans(spans: &mut Vec<(usize, usize)>) {
+    spans.sort_unstable_by_key(|&(start, _)| start);
+    let mut write = 0;
+    for read in 0..spans.len() {
+        let (start, end) = spans[read];
+        if write > 0 && spans[write - 1].1 > start {
+            spans[write - 1].1 = spans[write - 1].1.max(end);
+        } else {
+            spans[write] = (start, end);
+            write += 1;
+        }
+    }
+    spans.truncate(write);
+}
+
 fn registry() -> &'static RwLock<Registry> {
     static R: OnceLock<RwLock<Registry>> = OnceLock::new();
     R.get_or_init(|| RwLock::new(Registry::default()))
+}
+
+fn read_registry() -> std::sync::RwLockReadGuard<'static, Registry> {
+    registry().read().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn write_registry() -> std::sync::RwLockWriteGuard<'static, Registry> {
@@ -220,23 +237,29 @@ fn matcher() -> Arc<Matcher> {
 }
 
 /// Keep a short-lived credential redacted without retaining it after its use.
-pub struct ScopedSecret(String);
+pub struct ScopedSecret(Option<String>);
 impl ScopedSecret {
     pub fn new(value: &str) -> Self {
-        write_registry().add_scoped(value);
-        Self(value.into())
+        let v = value.trim();
+        if v.len() < MIN_SECRET_LEN {
+            return Self(None);
+        }
+        write_registry().add_scoped(v);
+        Self(Some(v.into()))
     }
 }
 impl Drop for ScopedSecret {
     fn drop(&mut self) {
-        write_registry().remove_scoped(&self.0);
+        if let Some(v) = &self.0 {
+            write_registry().remove_scoped(v);
+        }
     }
 }
 
-fn patterns() -> &'static [Regex] {
-    static P: OnceLock<Vec<Regex>> = OnceLock::new();
+fn pattern_set() -> &'static (regex::RegexSet, Vec<Regex>) {
+    static P: OnceLock<(regex::RegexSet, Vec<Regex>)> = OnceLock::new();
     P.get_or_init(|| {
-        [
+        let raw = [
             // PEM private keys (whole block)
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)",
             // GitHub tokens
@@ -245,16 +268,19 @@ fn patterns() -> &'static [Regex] {
             r"\bsk-(?:ant-|or-v1-|proj-)?[A-Za-z0-9_\-]{20,}\b",
             // AWS access key id
             r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
-            // Google API key
-            r"\bAIza[0-9A-Za-z_\-]{35}\b",
+            // Google API key (may end in `-`, so do not require trailing `\b`)
+            r"\bAIza[0-9A-Za-z_\-]{35}",
             // Slack tokens
             r"\bxox[abposr]-[A-Za-z0-9-]{10,}\b",
             // HTTP bearer credentials
             r"(?i)\bbearer\s+[A-Za-z0-9._~+/\-]{20,}=*",
-        ]
-        .iter()
-        .map(|p| Regex::new(p).expect("valid redaction pattern"))
-        .collect()
+        ];
+        let set = regex::RegexSet::new(raw).expect("valid redaction pattern set");
+        let list = raw
+            .iter()
+            .map(|p| Regex::new(p).expect("valid redaction pattern"))
+            .collect();
+        (set, list)
     })
 }
 
@@ -262,6 +288,9 @@ fn patterns() -> &'static [Regex] {
 pub fn register(value: &str) {
     let v = value.trim();
     if v.len() < MIN_SECRET_LEN {
+        return;
+    }
+    if read_registry().permanent.contains(v) {
         return;
     }
     write_registry().register(v);
@@ -277,34 +306,85 @@ pub fn register_expiring(value: &str, valid_for: Duration) {
         return;
     }
     let now = Instant::now();
-    write_registry().register_until(v, now + valid_for + EXPIRED_GRACE, now);
+    let until = now + valid_for + EXPIRED_GRACE;
+    {
+        let reg = read_registry();
+        if reg.permanent.contains(v)
+            || reg
+                .expiring
+                .get(v)
+                .is_some_and(|existing| *existing >= until)
+        {
+            return;
+        }
+    }
+    write_registry().register_until(v, until, now);
 }
 
 /// Read an environment variable holding a credential and register it.
 pub fn secret_env(name: &str) -> Option<String> {
-    let v = std::env::var(name).ok().filter(|v| !v.trim().is_empty())?;
-    register(&v);
-    Some(v)
+    let v = std::env::var(name).ok()?;
+    let trimmed = v.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    register(trimmed);
+    Some(trimmed.to_string())
 }
 
 /// Mask registered secrets and recognizable credential material.
 pub fn text(s: &str) -> Cow<'_, str> {
     let mut out = matcher().mask(s);
-    for p in patterns() {
-        if p.is_match(&out) {
-            out = Cow::Owned(p.replace_all(&out, REDACTED).into_owned());
+    let (set, list) = pattern_set();
+    let matched = set.matches(&out);
+    if matched.matched_any() {
+        for idx in matched {
+            out = Cow::Owned(list[idx].replace_all(&out, REDACTED).into_owned());
         }
     }
     out
 }
 
 /// Error text from providers and Vera may echo endpoint URLs whose query
-/// values are credentials, in any path or encoding: drop every URL query and
-/// mask the rest. Only for diagnostics, never for model input or output.
+/// values or userinfo are credentials, in any path or encoding: drop every URL
+/// userinfo and query, and mask the rest. Only for diagnostics, never for model
+/// input or output.
 pub fn diagnostic(s: &str) -> String {
-    static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| Regex::new(r#"(https?://[^\s?#"'<>]+)\?[^\s#"'<>]*"#).unwrap());
-    text(&re.replace_all(s, "$1?[query removed]")).into_owned()
+    static USERINFO_RE: OnceLock<Regex> = OnceLock::new();
+    static QUERY_RE: OnceLock<Regex> = OnceLock::new();
+    let userinfo_re = USERINFO_RE
+        .get_or_init(|| Regex::new(r#"(https?://)[^\s/@?#"'<>]+@([^\s?#"'<>]+)"#).unwrap());
+    let query_re = QUERY_RE.get_or_init(|| Regex::new(r#"(https?://[^\s?#"'<>]+)\?"#).unwrap());
+    let stripped_userinfo = userinfo_re.replace_all(s, "$1[credentials-removed]@$2");
+    let stripped_query = strip_url_queries(&stripped_userinfo, query_re);
+    text(&stripped_query).into_owned()
+}
+
+/// Replace every URL query with `?[query removed]`, respecting an enclosing
+/// quote (`'` or `"`) immediately before the URL while still stripping quotes
+/// embedded inside an unquoted or differently-quoted URL query.
+fn strip_url_queries(s: &str, query_re: &Regex) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut cursor = 0;
+    while let Some(m) = query_re.find_at(s, cursor) {
+        out.push_str(&s[cursor..m.end()]);
+        out.push_str("[query removed]");
+        let opener = s.as_bytes()[..m.start()]
+            .last()
+            .copied()
+            .filter(|&b| b == b'\'' || b == b'"');
+        let tail = &s[m.end()..];
+        let end_rel = tail
+            .find(|c: char| {
+                c.is_whitespace()
+                    || matches!(c, '#' | '<' | '>')
+                    || opener.is_some_and(|q| c == q as char)
+            })
+            .unwrap_or(tail.len());
+        cursor = m.end() + end_rel;
+    }
+    out.push_str(&s[cursor..]);
+    out
 }
 
 /// Redact every string inside a JSON value in place.
@@ -329,6 +409,33 @@ mod tests {
         assert!(!out.contains("a(b)c"), "{out}");
         assert!(!out.contains("x=1"), "{out}");
         assert!(out.contains("https://h/v1?[query removed]"), "{out}");
+
+        let quoted_value = super::diagnostic("failed https://api.example/v1?token='secret' end");
+        assert!(!quoted_value.contains("secret"), "{quoted_value}");
+        assert_eq!(
+            quoted_value,
+            "failed https://api.example/v1?[query removed] end"
+        );
+
+        let wrapped =
+            super::diagnostic(r#"{"url":"https://api.example/v1?token='secret'","ok":1}"#);
+        assert!(!wrapped.contains("secret"), "{wrapped}");
+        assert_eq!(
+            wrapped,
+            r#"{"url":"https://api.example/v1?[query removed]","ok":1}"#
+        );
+    }
+
+    #[test]
+    fn diagnostic_strips_url_userinfo_and_google_key_ending_in_hyphen() {
+        let out = super::diagnostic("failed https://alice:topsecret@api.example.com/v1?k=1");
+        assert!(!out.contains("topsecret"), "{out}");
+        assert!(!out.contains("alice"), "{out}");
+        assert!(out.contains("https://[credentials-removed]@api.example.com/v1?[query removed]"));
+
+        let gkey = "AIzaSyA1234567890123456789012345678901-";
+        assert_eq!(gkey.len(), 39);
+        assert_eq!(super::text(&format!("key={gkey} ok")), "key=[REDACTED] ok");
     }
 
     fn masked(registry: &mut super::Registry, s: &str) -> String {

@@ -364,13 +364,15 @@ async fn concurrent_investigators_cannot_consume_validation_search_or_read_capac
         .mount(&rest)
         .await;
     let web = research(&free, &rest, true, false, true);
-    let investigators = futures::future::join_all((0..12).map(|_| web.search(QUERY, false))).await;
+    let investigators =
+        futures_util::future::join_all((0..12).map(|_| web.search(QUERY, false))).await;
     assert_eq!(investigators.iter().filter(|r| r.is_ok()).count(), 2);
-    let validators = futures::future::join_all((0..12).map(|_| web.search(QUERY, true))).await;
+    let validators = futures_util::future::join_all((0..12).map(|_| web.search(QUERY, true))).await;
     assert_eq!(validators.iter().filter(|r| r.is_ok()).count(), 2);
-    let investigators = futures::future::join_all((0..12).map(|_| web.read("r1", false))).await;
+    let investigators =
+        futures_util::future::join_all((0..12).map(|_| web.read("r1", false))).await;
     assert_eq!(investigators.iter().filter(|r| r.is_ok()).count(), 2);
-    let validators = futures::future::join_all((0..12).map(|_| web.read("r1", true))).await;
+    let validators = futures_util::future::join_all((0..12).map(|_| web.read("r1", true))).await;
     assert_eq!(validators.iter().filter(|r| r.is_ok()).count(), 2);
     assert_eq!(web.state.lock().unwrap().urls.len(), 1);
     assert_eq!(web.stats("web_search")["exa_keyed"].calls, 4);
@@ -494,8 +496,12 @@ async fn query_screen_and_bad_ids_reject_injected_leaks_without_network() {
         assert_eq!(web.read(id, false).await.unwrap_err(), WebError::ResultId);
     }
     assert!(screen_query("tokio 1.48 select cancellation safety documentation").is_ok());
+    assert!(screen_query("tokio-tungstenite-native-tls contract").is_ok());
+    assert!(screen_query("qzvmxeldgrbk-qzvmxeldgrbk").is_err());
     assert!(screen_query("@scope/package 2.0 contract").is_ok());
     assert!(screen_query("person@example.org private API").is_err());
+    assert!(screen_query("aBcDeFgHiJkLmNoPqRsTuVwXyZaBcDeF").is_err());
+    assert!(screen_query("qzxjkvbmwpyfghrtdnlcsaeuqz").is_err());
     assert!(free.received_requests().await.unwrap().is_empty());
     assert!(rest.received_requests().await.unwrap().is_empty());
 }
@@ -672,6 +678,7 @@ async fn fresh_validator_independently_retrieves_and_keeps_missing_or_conflictin
             assert!(
                 Command::new("git")
                     .current_dir(repo.path())
+                    .args(["-c", "commit.gpgsign=false"])
                     .args(args)
                     .status()
                     .unwrap()
@@ -798,6 +805,7 @@ async fn untrusted_head_cannot_enable_web_or_select_a_credential() {
         assert!(
             std::process::Command::new("git")
                 .current_dir(repo.path())
+                .args(["-c", "commit.gpgsign=false"])
                 .args(args)
                 .status()
                 .unwrap()

@@ -46,6 +46,6 @@ pub fn page(path: &str) -> Response {
     Response::builder()
         .header(header::CONTENT_TYPE, mime.as_ref())
         .header(header::CACHE_CONTROL, cache)
-        .body(Body::from(file.data.into_owned()))
+        .body(Body::from(file.data))
         .unwrap()
 }

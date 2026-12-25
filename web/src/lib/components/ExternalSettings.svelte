@@ -7,11 +7,16 @@
   let error = $state('');
   let saved = $state(false);
   let busy = $state(false);
+  async function load() {
+    error = '';
+    try {
+      policy = await api.externalPolicy();
+    } catch (cause) {
+      error = errorMessage(cause);
+    }
+  }
   onMount(() => {
-    void api
-      .externalPolicy()
-      .then((value) => (policy = value))
-      .catch((cause) => (error = errorMessage(cause)));
+    void load();
   });
   async function save() {
     if (!policy) return;
@@ -84,5 +89,5 @@
     >
   {/if}
   {#if saved}<p role="status">External settings saved.</p>{/if}
-  {#if error}<Notice message={error} />{/if}
+  {#if error}<Notice message={error} retry={!policy ? load : undefined} />{/if}
 </section>

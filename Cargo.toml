@@ -1,6 +1,6 @@
 [package]
 name = "revera"
-version = "0.14.0"
+version = "0.15.0"
 edition = "2024"
 description = "Provider-agnostic AI code review for GitHub pull requests, with independent validation and optional repository-aware retrieval."
 license = "MIT"
@@ -16,12 +16,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde-saphyr = { version = "2.2", default-features = false, features = ["deserialize"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "sync", "fs", "net", "io-util", "signal"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "gzip"] }
 anyhow = "1"
 thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sha2 = "0.11"
+sha1 = "0.11"
 hex = "0.4"
 webpki-root-certs = "1"
 base64 = "0.23"
@@ -31,12 +32,13 @@ aho-corasick = "1"
 globset = "0.4"
 uuid = { version = "1", features = ["v4"] }
 async-trait = "0.1"
-futures = "0.3"
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "std"] }
 url = "2"
 axum = "0.8.9"
 hmac = "0.13.0"
 jsonwebtoken = { version = "12", features = ["aws_lc_rs"] }
-nix = { version = "0.32", features = ["signal", "process"] }
+nix = { version = "0.32", features = ["signal", "process", "fs"] }
+flate2 = "1"
 rust-embed = { version = "8.14.0", features = ["debug-embed"] }
 mime_guess = "2.0.5"
 getrandom = "0.4.3"
@@ -54,3 +56,7 @@ unsafe_code = "forbid"
 dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
+
+[profile.release]
+lto = "thin"
+strip = "symbols"

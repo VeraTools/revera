@@ -164,6 +164,7 @@ function record(id: string, state: FixState, index: number): FixRecord {
             { path: 'src/search/results.test.ts', status: 'added', additions: 4, deletions: 0 },
           ],
           bytes: patch.length,
+          sha256: 'a'.repeat(64),
           warnings: ['Tests cover the search handler, not the deployment environment.'],
           errors: [],
         }
@@ -278,7 +279,7 @@ function detail(f: FixRecord): FixDetail {
     confirm: f.state === 'awaiting_confirmation',
     approve: f.state === 'ready' && delivery.some((c) => c.mode !== 'patch' && c.available),
     regenerate:
-      ['ready', 'validation_failed', 'failed', 'cancelled'].includes(f.state) &&
+      ['ready', 'validation_failed', 'failed', 'unsupported', 'cancelled'].includes(f.state) &&
       f.attempt < f.max_attempts,
     cancel: ['awaiting_confirmation', 'queued', 'generating', 'validating'].includes(f.state),
     discard: [
@@ -296,6 +297,11 @@ function detail(f: FixRecord): FixDetail {
     patch: f.patch ? patch : '',
     delivery,
     actions,
+    // Mirrors automatic_draft_allowed: policy and request only, not live capabilities.
+    auto_publish_draft_pr:
+      f.repo_source === 'installed' &&
+      !policy.require_approval &&
+      (overrides[f.repo]?.delivery ?? policy.delivery) === 'draft_pr',
     reasons: {
       ...(!actions.approve
         ? {
@@ -328,6 +334,18 @@ export function updateMockFix(
   f.progress = progress;
   f.updated_at = now();
   emit(fixSummary(f));
+}
+export function setMockFixDeliveryRecord(
+  id: string,
+  state: FixState,
+  delivery: FixRecord['delivery'],
+) {
+  const f = records.find((f) => f.id === id);
+  if (!f) throw new Error('Fix request not found.');
+  f.state = state;
+  f.delivery = structuredClone(delivery);
+  f.updated_at = now();
+  return fixSummary(f);
 }
 type Context = {
   jobs: JobSummary[];
@@ -415,6 +433,10 @@ export function mockFixRequest(url: URL, method: string, body: unknown, ctx: Con
         execution_enabled: execution,
         consent_required: !execution,
         confirm_required: policy.confirm,
+        auto_publish_draft_pr:
+          !external &&
+          !policy.require_approval &&
+          (overrides[job.repo]?.delivery ?? policy.delivery) === 'draft_pr',
         sandbox,
         limits: policy.limits,
         estimate: {
@@ -484,6 +506,14 @@ export function mockFixRequest(url: URL, method: string, body: unknown, ctx: Con
         'This action is not available in the current state.',
     );
   if (action === 'approve') {
+    // Mirror the server's stale-approval guard: both revision fields are required.
+    const reload = 'reload and review before approving';
+    if (typeof data?.attempt !== 'number' || !data?.patch_sha256)
+      throw new Error(`approval must include the reviewed attempt and patch digest; ${reload}`);
+    if (data.attempt !== f.attempt)
+      throw new Error(`fix attempt changed since preview was loaded; ${reload}`);
+    if (data.patch_sha256 !== f.patch?.sha256)
+      throw new Error(`patch digest changed since preview was loaded; ${reload}`);
     const cap = current.delivery.find((c) => c.mode === data?.delivery && c.mode !== 'patch');
     if (!cap?.available)
       throw new Error(cap?.reason || 'Choose an available GitHub delivery method.');

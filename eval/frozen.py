@@ -159,13 +159,25 @@ def score(findings, truth, min_sev, candidate_fixes):
             "false_below_threshold",
             "failures",
             "high_impact_missed",
+            "deduplicated",
             "unlabeled",
             "fix_published",
             "unsafe_fix_published",
         )
     }
     cases = []
+    retained = {f.get("defect_key") for f in findings if not f.get("duplicate_of")}
+    suppressed = set()
     for f in findings:
+        if f.get("duplicate_of"):
+            s["deduplicated"] += 1
+            key = f.get("defect_key")
+            if key not in retained and key not in suppressed:
+                suppressed.add(key)
+                label = truth.get(key, {})
+                if label.get("label") == "true" and label.get("high_impact"):
+                    s["high_impact_missed"] += 1
+            continue
         label = truth.get(f.get("defect_key"))
         st = f.get("validation_status")
         rationale = f.get("rationale") or ""
@@ -439,6 +451,7 @@ def main():
                 1
                 for f in rep["findings"]
                 if f.get("validation_status") == "accepted"
+                and not f.get("duplicate_of")
                 and SEVERITY_RANK.get(f.get("severity"), -1) >= SEVERITY_RANK[min_sev]
             ),
             "candidate_digest": got,

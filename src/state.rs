@@ -36,6 +36,9 @@ pub struct StateFinding {
     pub title: String,
     #[serde(default)]
     pub posted: bool,
+    /// True when reopened from `Resolved` and awaiting re-posting.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
     /// defect_key retained so recheck prompts can name the defect.
     #[serde(default)]
     pub defect_key: String,
@@ -79,33 +82,70 @@ fn clip(s: &str) -> String {
     crate::text::truncate_bytes(s, MAX_TEXT)
 }
 
+fn redact_and_clip(s: &str) -> String {
+    clip(&crate::redact::text(s))
+}
+
 impl StateFinding {
     fn from_finding(f: &Finding, status: FindingState) -> Self {
         Self {
             id: f.id(),
-            category: f.category.clone(),
+            category: crate::redact::text(&f.category).into_owned(),
             status,
             file: f.file.clone(),
             start_line: f.start_line,
             end_line: f.end_line,
-            title: f.title.clone(),
+            title: crate::redact::text(&f.title).into_owned(),
             posted: false,
+            reopened: false,
             defect_key: f.defect_key.clone(),
             severity: f.severity,
-            claim: clip(&f.claim),
-            trigger: clip(&f.trigger),
-            impact: clip(&f.impact),
+            claim: redact_and_clip(&f.claim),
+            trigger: redact_and_clip(&f.trigger),
+            impact: redact_and_clip(&f.impact),
             evidence: f
                 .supporting_evidence
                 .iter()
                 .take(MAX_EVIDENCE)
                 .map(|e| {
+                    let path = crate::redact::text(&e.path);
                     if e.note.is_empty() {
-                        format!("{}:{}", e.path, e.start_line)
+                        format!("{path}:{}", e.start_line)
                     } else {
-                        format!("{}:{} {}", e.path, e.start_line, clip(&e.note))
+                        format!("{path}:{} {}", e.start_line, redact_and_clip(&e.note))
                     }
                 })
+                .collect(),
+        }
+    }
+
+    fn redacted(&self) -> Self {
+        let file = crate::redact::text(&self.file).into_owned();
+        let defect_key = crate::redact::text(&self.defect_key).into_owned();
+        let id = if file != self.file || defect_key != self.defect_key {
+            crate::findings::finding_id(&file, &defect_key)
+        } else {
+            self.id.clone()
+        };
+        Self {
+            id,
+            category: crate::redact::text(&self.category).into_owned(),
+            status: self.status,
+            file,
+            start_line: self.start_line,
+            end_line: self.end_line,
+            title: crate::redact::text(&self.title).into_owned(),
+            posted: self.posted,
+            reopened: self.reopened,
+            defect_key,
+            severity: self.severity,
+            claim: redact_and_clip(&self.claim),
+            trigger: redact_and_clip(&self.trigger),
+            impact: redact_and_clip(&self.impact),
+            evidence: self
+                .evidence
+                .iter()
+                .map(|e| crate::redact::text(e).into_owned())
                 .collect(),
         }
     }
@@ -190,8 +230,8 @@ impl ReviewState {
         if !p.exists() {
             return Ok(None);
         }
-        let s = std::fs::read_to_string(&p)?;
-        match serde_json::from_str::<Self>(&s) {
+        let bytes = std::fs::read(&p)?;
+        match serde_json::from_slice::<Self>(&bytes) {
             Ok(st) => Ok(Some(st)),
             Err(e) => {
                 tracing::warn!("ignoring corrupt state {}: {e}", p.display());
@@ -211,12 +251,30 @@ impl ReviewState {
         }
     }
 
+    /// Return a redacted copy of this state. Any finding whose `file` or
+    /// `defect_key` changes under redaction has its `id` updated to match
+    /// `to_finding().id()` so reload + recheck reconciliation stays consistent.
+    pub fn redacted(&self) -> Self {
+        Self {
+            version: self.version,
+            reviewed_head: crate::redact::text(&self.reviewed_head).into_owned(),
+            reviewed_base: crate::redact::text(&self.reviewed_base).into_owned(),
+            patch_id: crate::redact::text(&self.patch_id).into_owned(),
+            review_key: crate::redact::text(&self.review_key).into_owned(),
+            last_status: self.last_status,
+            summary_comment_id: self.summary_comment_id,
+            findings: self.findings.iter().map(StateFinding::redacted).collect(),
+        }
+    }
+
     /// Atomic replacement: readers see either the old or the new file.
     pub fn save(&self, repo_root: &Path) -> Result<()> {
+        let mut value = serde_json::to_value(self.redacted())?;
+        crate::redact::json(&mut value);
         crate::fsutil::write_repo_file(
             repo_root,
             Path::new(".revera/state.json"),
-            serde_json::to_string_pretty(self)?.as_bytes(),
+            serde_json::to_string_pretty(&value)?.as_bytes(),
         )
     }
 
@@ -338,10 +396,27 @@ impl ReviewState {
         }
     }
 
+    /// Apply a recheck verdict to an existing tracked finding, updating status
+    /// and any validator-corrected severity or line bounds while preserving
+    /// its posting history.
+    pub fn apply_recheck(&mut self, rc: &Finding, status: FindingState) {
+        self.apply_recheck_by_id(&rc.id(), rc, status);
+    }
+
+    pub fn apply_recheck_by_id(&mut self, id: &str, rc: &Finding, status: FindingState) {
+        if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
+            f.status = status;
+            f.severity = rc.severity;
+            f.start_line = rc.start_line;
+            f.end_line = rc.end_line;
+        }
+    }
+
     /// Upsert a finding into state. An existing `posted` flag is preserved
     /// while the finding stays open; a resolved/rejected finding that comes
-    /// back open is a reopen and needs publishing again. Returns true when
-    /// the call reopened a previously closed finding.
+    /// back open resets `posted` so it publishes again. Returns true only when
+    /// a previously `Resolved` finding was reopened (never for a previously
+    /// `Rejected` candidate that was never surfaced).
     pub fn upsert(&mut self, f: &Finding, status: FindingState) -> bool {
         if f.duplicate_of.is_some() {
             self.findings.retain(|old| old.id != f.id());
@@ -349,11 +424,14 @@ impl ReviewState {
         }
         let id = f.id();
         if let Some(e) = self.findings.iter_mut().find(|x| x.id == id) {
-            let reopened = matches!(e.status, FindingState::Resolved | FindingState::Rejected)
+            let was_closed = matches!(e.status, FindingState::Resolved | FindingState::Rejected)
                 && matches!(status, FindingState::Open | FindingState::Uncertain);
-            let posted = e.posted && !reopened;
+            let reopened = e.status == FindingState::Resolved
+                && matches!(status, FindingState::Open | FindingState::Uncertain);
+            let posted = e.posted && !was_closed;
             *e = StateFinding {
                 posted,
+                reopened: reopened || (e.reopened && !posted),
                 ..StateFinding::from_finding(f, status)
             };
             return reopened;
@@ -367,6 +445,7 @@ impl ReviewState {
         for f in self.findings.iter_mut() {
             if ids.contains(&f.id) {
                 f.posted = true;
+                f.reopened = false;
             }
         }
     }

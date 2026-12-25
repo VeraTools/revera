@@ -30,20 +30,39 @@ pub fn anchor(
         .into_iter()
         .map(|f| {
             let mut f = f;
-            // drop an invalid end_line: it must be >= start_line and a
-            // head-side diff line; a bad range becomes a single-line comment
+            // GitHub RIGHT-side inline comments require the current head path
+            // (`file.new_path == f.file`) and a single containing hunk.
+            let head_file = diff.file(&f.file).filter(|df| df.new_path == f.file);
+            let hunk_for_start = head_file.and_then(|df| {
+                df.hunks.iter().find(|h| {
+                    h.lines.iter().any(|l| {
+                        l.new_no == Some(f.start_line)
+                            && matches!(
+                                l.kind,
+                                crate::diff::DiffLineKind::Add | crate::diff::DiffLineKind::Ctx
+                            )
+                    })
+                })
+            });
+            // Drop an invalid end_line: it must be >= start_line and reside in
+            // the exact same head-side diff hunk as start_line; otherwise a bad
+            // multi-hunk range becomes a single-line comment.
             if let Some(end) = f.end_line {
                 let ok = end >= f.start_line
-                    && diff
-                        .file(&f.file)
-                        .map(|_| diff.head_side_lines(&f.file).contains(&end))
-                        .unwrap_or(false);
+                    && hunk_for_start.is_some_and(|h| {
+                        h.lines.iter().any(|l| {
+                            l.new_no == Some(end)
+                                && matches!(
+                                    l.kind,
+                                    crate::diff::DiffLineKind::Add | crate::diff::DiffLineKind::Ctx
+                                )
+                        })
+                    });
                 if !ok {
                     f.end_line = None;
                 }
             }
-            let inline_ok = diff.file(&f.file).is_some()
-                && diff.head_side_lines(&f.file).contains(&f.start_line);
+            let inline_ok = hunk_for_start.is_some();
             Anchored {
                 finding: f,
                 placement: if inline_ok {

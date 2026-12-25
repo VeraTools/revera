@@ -121,8 +121,9 @@ pub fn command(body: &str, slug: &str) -> Option<Command> {
             // punctuation ("review this, please.") still works.
             let words: Vec<_> = rest
                 .split_whitespace()
-                .take(102)
                 .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
+                .filter(|word| !word.is_empty())
+                .take(102)
                 .collect();
             let mode = |word: Option<&&str>| match word.copied() {
                 Some("quick") => Some(Mode::Quick),
@@ -254,18 +255,6 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
         )
         .await;
     }
-    server
-        .api
-        .request(
-            reqwest::Method::POST,
-            &format!(
-                "/repos/{}/issues/comments/{}/reactions",
-                request.repo.full_name, request.comment
-            ),
-            &token,
-            Some(json!({"content": "eyes"})),
-        )
-        .await?;
     let pr = server
         .api
         .request(
@@ -294,6 +283,8 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
     let Command::Review(override_mode) = request.command else {
         unreachable!()
     };
+    let repo_for_reaction = request.repo.clone();
+    let comment_id = request.comment;
     let mut job = Job::new(
         request.repo,
         Kind::Review {
@@ -304,8 +295,29 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
         "mention",
     );
     job.mode = override_mode.unwrap_or(mode);
-    job.comment = Some(request.comment);
-    server.enqueue_inner(job, Some(&admission)).await;
+    job.comment = Some(comment_id);
+    if !server.enqueue_inner(job, Some(&admission)).await {
+        confused(server, &repo_for_reaction, comment_id, &token).await;
+        return Ok(());
+    }
+    if let Err(error) = server
+        .api
+        .request(
+            reqwest::Method::POST,
+            &format!(
+                "/repos/{}/issues/comments/{comment_id}/reactions",
+                repo_for_reaction.full_name
+            ),
+            &token,
+            Some(json!({"content": "eyes"})),
+        )
+        .await
+    {
+        tracing::warn!(
+            "acknowledgement reaction: {}",
+            crate::redact::diagnostic(&format!("{error:#}"))
+        );
+    }
     Ok(())
 }
 

@@ -99,9 +99,12 @@ impl Finding {
         self.source == "carried" && self.validation_status.is_none()
     }
 
-    /// hex(sha256(file + "\0" + defect_key))[..12]
+    /// Use the same identity as the redacted report and persisted review state.
     pub fn id(&self) -> String {
-        finding_id(&self.file, &self.defect_key)
+        finding_id(
+            &crate::redact::text(&self.file),
+            &crate::redact::text(&self.defect_key),
+        )
     }
 }
 
@@ -199,6 +202,22 @@ pub fn accepted_counts_json(report: &serde_json::Value) -> AcceptedCounts {
     count_severities(accepted_values(report).map(|f| f["severity"].as_str().unwrap_or("")))
 }
 
+fn has_unsafe_suggestion_char(s: &str) -> bool {
+    s.chars().any(|c| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(
+                c,
+                '\u{202A}'..='\u{202E}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{061C}'
+                    | '\u{FEFF}'
+                    | '\u{E0000}'..='\u{E007F}'
+            )
+    })
+}
+
 /// Fail closed unless this is an exact, small replacement of added RIGHT-side lines.
 pub fn checked_suggestion(
     f: &Finding,
@@ -218,11 +237,11 @@ pub fn checked_suggestion(
         || s.replacement.len() > 2000
         || s.replacement.lines().count() > 20
         || [&s.original, &s.replacement].iter().any(|v| {
-            v.contains(['\0', '\r'])
+            has_unsafe_suggestion_char(v)
                 || v.contains("<!--")
                 || crate::redact::text(v).as_ref() != v.as_str()
         })
-        || crate::tools::glob_set(crate::config::SENSITIVE_GLOBS).is_match(&f.file)
+        || crate::tools::is_sensitive_path(&f.file)
     {
         return None;
     }

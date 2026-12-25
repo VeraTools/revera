@@ -28,7 +28,7 @@ cargo +1.89 check --all-targets --locked   # rust-version in Cargo.toml
 
 Live checks, run when the relevant endpoint and key are available:
 
-- `REVERA_EMBEDDING_BASE_URL=… REVERA_EMBEDDING_API_KEY=… VERA_HOME=$HOME/.vera-revera fixtures/run-fixture.sh`
+- `REVERA_EMBEDDING_BASE_URL=… REVERA_EMBEDDING_API_KEY=… REVERA_VERA_HOME=$HOME/.vera-revera fixtures/run-fixture.sh`
   — scripted models against a real Vera index (break → fix → clean →
   delegated → panel).
 - `REVERA_MODEL_BASE_URL=… REVERA_MODEL_API_KEY=… revera review --repo <path> --base <rev> --config <cfg>`

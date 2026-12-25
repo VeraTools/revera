@@ -9,7 +9,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::get,
 };
-use futures::{StreamExt, stream};
+use futures_util::{StreamExt, stream};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -24,9 +24,21 @@ struct Candidate {
 }
 
 #[derive(Clone)]
+enum RepoConfig {
+    Absent,
+    Oversized,
+    Yaml(String),
+    /// The blob read failed; only the preview needs the config, so file
+    /// lookups still use the snapshot, which is never cached.
+    Failed(String),
+}
+
+#[derive(Clone)]
 struct Snapshot {
     response: Value,
     candidates: BTreeMap<String, Candidate>,
+    /// Base-commit `revera.yaml` status from the default branch tree.
+    repo_config: RepoConfig,
 }
 
 #[derive(Default)]
@@ -56,30 +68,18 @@ pub(super) fn router() -> Router<Arc<Server>> {
         .route("/api/repos/{owner}/{repo}/guidance/file", get(file))
 }
 
-async fn repository(server: &Server, owner: &str, name: &str) -> Result<Repo, Error> {
+async fn repository(server: &Server, owner: &str, name: &str) -> Result<(app::App, Repo), Error> {
     server
-        .dashboard
-        .lock()
+        .installed_repo(owner, name)
         .await
-        .repos
-        .get(&format!("{owner}/{name}"))
-        .filter(|r| r.repo.installation.is_some())
-        .map(|r| r.repo.clone())
-        .ok_or_else(missing)
+        .map_err(|err| Error(err.0, err.1))
 }
 
-async fn token(server: &Server, repo: &Repo) -> Result<String> {
-    let app = server
-        .setup
-        .lock()
-        .await
-        .app
-        .clone()
-        .context("app not configured")?;
+async fn token(server: &Server, app: &app::App, repo: &Repo) -> Result<String> {
     server
         .api
         .installation_token(
-            &app,
+            app,
             repo.installation_id()?,
             Some(repo.id),
             app::Permissions::ReadPulls,
@@ -106,6 +106,29 @@ const MAX_PREVIEW_FILES: usize = 64;
 async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot> {
     let branch: String =
         url::form_urlencoded::byte_serialize(repo.default_branch.as_bytes()).collect();
+    // Check the lightweight commit tree SHA before downloading a full recursive tree.
+    if let Ok(commit) = server
+        .api
+        .request(
+            reqwest::Method::GET,
+            &format!("/repos/{}/commits/{branch}", repo.full_name),
+            token,
+            None,
+        )
+        .await
+        && let Some(tree_sha) = commit["commit"]["tree"]["sha"]
+            .as_str()
+            .filter(|s| crate::git::is_oid(s))
+        && let Some((_, _, cached)) = server
+            .guidance_cache
+            .lock()
+            .await
+            .0
+            .iter()
+            .find(|(id, key, _)| *id == repo.id && key == tree_sha)
+    {
+        return Ok(cached.clone());
+    }
     let tree = server
         .api
         .request(
@@ -128,6 +151,8 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
     }
     let mut guidance_files = BTreeMap::new();
     let mut skill_files = BTreeMap::new();
+    let mut repo_config_blob: Option<Candidate> = None;
+    let mut repo_config_oversized = false;
     for entry in tree["tree"].as_array().context("tree entries missing")? {
         if entry["type"] != "blob" || !matches!(entry["mode"].as_str(), Some("100644" | "100755")) {
             continue;
@@ -142,6 +167,15 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
             sha: sha.into(),
             bytes: entry["size"].as_u64().unwrap_or(0),
         };
+        if path == "revera.yaml" {
+            if candidate.bytes > 1024 * 1024 {
+                repo_config_oversized = true;
+                repo_config_blob = None;
+            } else {
+                repo_config_oversized = false;
+                repo_config_blob = Some(candidate.clone());
+            }
+        }
         if guidance::guidance_kind(path).is_some() {
             guidance_files.insert(path.to_owned(), candidate.clone());
         }
@@ -168,16 +202,37 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
     let unfetched = ordered.len().saturating_sub(guidance::MAX_SKILL_READS);
     ordered.truncate(guidance::MAX_SKILL_READS);
     let skill_files: BTreeMap<_, _> = ordered.into_iter().collect();
+    let any_blob_error = std::sync::atomic::AtomicBool::new(false);
+    // Read the config before the skill blobs, so a preview that cannot use it
+    // has not spent the skill requests first.
+    let repo_config = if repo_config_oversized {
+        RepoConfig::Oversized
+    } else if let Some(cfg_blob) = repo_config_blob {
+        match blob(server, repo, token, &cfg_blob.sha, 1024 * 1024).await {
+            Ok(yaml) => RepoConfig::Yaml(yaml),
+            Err(error) => {
+                any_blob_error.store(true, std::sync::atomic::Ordering::Relaxed);
+                RepoConfig::Failed(crate::redact::diagnostic(&format!("{error:#}")))
+            }
+        }
+    } else {
+        RepoConfig::Absent
+    };
+    let blob_error_flag = &any_blob_error;
     // like the loader, an oversized or unreadable skill keeps its
-    // directory-name entry
+    // directory-name entry, but failed blob reads must not poison the cache
     let parsed: Vec<Skill> = stream::iter(skill_files.clone())
         .map(|(path, file)| async move {
             let text = if file.bytes > guidance::MAX_BLOB_BYTES as u64 {
                 String::new()
             } else {
-                blob(server, repo, token, &file.sha, guidance::FRONT_MATTER_BYTES)
-                    .await
-                    .unwrap_or_default()
+                match blob(server, repo, token, &file.sha, guidance::FRONT_MATTER_BYTES).await {
+                    Ok(text) => text,
+                    Err(_) => {
+                        blob_error_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+                        String::new()
+                    }
+                }
             };
             guidance::parse_skill(&path, &text)
         })
@@ -201,14 +256,17 @@ async fn snapshot(server: &Server, repo: &Repo, token: &str) -> Result<Snapshot>
     let snapshot = Snapshot {
         response,
         candidates,
+        repo_config,
     };
-    let mut cache = server.guidance_cache.lock().await;
-    cache.0.retain(|(id, key, _)| *id != repo.id || key != sha);
-    cache
-        .0
-        .push_back((repo.id, sha.to_owned(), snapshot.clone()));
-    while cache.0.len() > 32 {
-        cache.0.pop_front();
+    if !any_blob_error.load(std::sync::atomic::Ordering::Relaxed) {
+        let mut cache = server.guidance_cache.lock().await;
+        cache.0.retain(|(id, key, _)| *id != repo.id || key != sha);
+        cache
+            .0
+            .push_back((repo.id, sha.to_owned(), snapshot.clone()));
+        while cache.0.len() > 32 {
+            cache.0.pop_front();
+        }
     }
     Ok(snapshot)
 }
@@ -217,14 +275,24 @@ async fn preview(
     State(server): State<Arc<Server>>,
     Path((owner, name)): Path<(String, String)>,
 ) -> Result<Json<Value>, Error> {
-    let repo = repository(&server, &owner, &name).await?;
-    let token = token(&server, &repo).await?;
-    let mut value = snapshot(&server, &repo, &token).await?.response;
+    let (app, repo) = repository(&server, &owner, &name).await?;
+    let token = token(&server, &app, &repo).await?;
+    let snap = snapshot(&server, &repo, &token).await?;
+    let mut value = snap.response;
     value["full_name"] = json!(repo.full_name);
     value["default_branch"] = json!(repo.default_branch);
-    let global = match server.config_yaml()? {
-        Some(yaml) => server.dashboard.lock().await.parse(&yaml)?.review,
-        None => crate::config::ReviewConfig::default(),
+    let global = match &snap.repo_config {
+        RepoConfig::Yaml(repo_yaml) => server.dashboard.lock().await.parse(repo_yaml)?.review,
+        RepoConfig::Oversized => {
+            return Err(anyhow::anyhow!("revera.yaml exceeds 1 MiB limit").into());
+        }
+        RepoConfig::Failed(error) => {
+            return Err(Error(StatusCode::BAD_GATEWAY, error.clone()));
+        }
+        RepoConfig::Absent => match server.config_yaml()? {
+            Some(yaml) => server.dashboard.lock().await.parse(&yaml)?.review,
+            None => crate::config::ReviewConfig::default(),
+        },
     };
     let pref = server
         .dashboard
@@ -260,8 +328,8 @@ async fn file(
     {
         return Err(missing());
     }
-    let repo = repository(&server, &owner, &name).await?;
-    let token = token(&server, &repo).await?;
+    let (app, repo) = repository(&server, &owner, &name).await?;
+    let token = token(&server, &app, &repo).await?;
     let snapshot = snapshot(&server, &repo, &token).await?;
     let candidate = snapshot.candidates.get(&query.path).ok_or_else(missing)?;
     let text = blob(&server, &repo, &token, &candidate.sha, 256 * 1024).await?;

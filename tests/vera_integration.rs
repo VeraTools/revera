@@ -2,6 +2,8 @@
 //! Skipped (with a note) when no `vera` executable is available; set
 //! `REVERA_TEST_VERA` to an executable path to force a specific binary.
 
+#[path = "integration/common.rs"]
+mod common;
 use revera::config::{Config, VeraBackend};
 use revera::vera::{RerankSettings, RerankState, VeraClient};
 use serde_json::{Value, json};
@@ -52,12 +54,7 @@ impl Respond for Rerank {
 }
 
 fn git(dir: &Path, args: &[&str]) {
-    let s = std::process::Command::new("git")
-        .current_dir(dir)
-        .args(args)
-        .output()
-        .unwrap();
-    assert!(s.status.success(), "{}", String::from_utf8_lossy(&s.stderr));
+    crate::common::git(dir, args);
 }
 
 fn fixture_repo() -> tempfile::TempDir {

@@ -13,6 +13,7 @@ fn temp() -> tempfile::TempDir {
 fn git(repo: &Path, args: &[&str]) -> String {
     let o = std::process::Command::new("git")
         .current_dir(repo)
+        .args(["-c", "commit.gpgsign=false"])
         .args(args)
         .output()
         .unwrap();
@@ -193,12 +194,33 @@ fn policy_each_rejection_and_warning() {
         ".github/actions/build/action.yml",
         ".GitHub/Actions/build/action.yml",
         ".GitHub/Workflows/test.yml",
+        ".github/dependabot.yml",
+        ".github/dependabot.yaml",
+        ".github/CODEOWNERS",
+        "CODEOWNERS",
+        "docs/CODEOWNERS",
+        ".gitea/workflows/ci.yml",
+        ".semaphore/semaphore.yml",
+        "buildspec.yml",
+        "infra/buildspec.yaml",
+        ".cirrus.yml",
+        ".cirrus.yaml",
         ".circleci/config.yml",
         ".gitlab-ci.yml",
+        "sub/.gitlab-ci.yml",
+        ".gitlab/ci.yml",
         "azure-pipelines.yml",
+        "deploy/azure-pipelines-prod.yaml",
         "Jenkinsfile",
+        "ci/Jenkinsfile",
+        ".travis.yml",
+        "appveyor.yml",
+        ".drone.yml",
+        ".woodpecker.yml",
         ".buildkite/pipeline.yml",
         "bitbucket-pipelines.yml",
+        "cloudbuild.yaml",
+        "ops/cloudbuild-release.yml",
     ] {
         let mut f = change();
         f.path = p.into();
@@ -359,6 +381,39 @@ async fn raw_export_diff_and_apply_ignore_attributes_filters_hooks_and_agent_git
         .unified
         .replace("-    return a - b", "-    wrong original");
     assert!(ws.apply_check(&corrupt).await.is_err());
+}
+
+#[tokio::test]
+async fn sha256_repository_prepares_diffs_and_apply_checks() {
+    let t = temp();
+    let repo = t.path().join("repo-sha256");
+    std::fs::create_dir(&repo).unwrap();
+    git(&repo, &["init", "-q", "--object-format=sha256"]);
+    std::fs::write(repo.join("bug.py"), "def add(a, b):\n    return a - b\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.com",
+            "commit",
+            "-qm",
+            "base",
+        ],
+    );
+    let sha = git(&repo, &["rev-parse", "HEAD"]);
+    assert_eq!(sha.len(), 64);
+    let ws = workspace::prepare(&repo.join(".git"), &sha, &t.path().join("job-sha256"))
+        .await
+        .unwrap();
+    assert!(ws.diff().await.unwrap().files.is_empty());
+    std::fs::write(ws.tree.join("bug.py"), "def add(a, b):\n    return a + b\n").unwrap();
+    let p = ws.diff().await.unwrap();
+    assert_eq!(p.files.len(), 1);
+    assert!(p.unified.contains("+    return a + b"));
+    ws.apply_check(&p).await.unwrap();
 }
 
 #[cfg(unix)]
@@ -882,6 +937,24 @@ fn sandbox_rejects_symlink_bind_aliases() {
             Err(sandbox::Error::Profile(_))
         ));
     }
+    // Credentials passed through Profile.env must never appear in bwrap argv
+    // while keeping --clearenv intact.
+    let with_secret = sandbox::Profile {
+        env: vec![("OPENAI_API_KEY".into(), "sk-sandbox-argv-secret".into())],
+        ..Default::default()
+    };
+    let cmd = sandbox::command(&status, &with_secret, &["/usr/bin/true".into()]).unwrap();
+    let args: Vec<String> = cmd
+        .as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.iter().any(|a| a == "--clearenv"), "{args:?}");
+    assert!(args.windows(2).any(|w| w == ["--args", "0"]), "{args:?}");
+    assert!(
+        !args.iter().any(|a| a.contains("sk-sandbox-argv-secret")),
+        "{args:?}"
+    );
 }
 
 #[tokio::test]
@@ -982,6 +1055,29 @@ async fn configured_fixer_fallback_reuses_provider_chain_and_ledger() {
     );
     assert_eq!(result.ledger.fallback_events[0].to_model, "mock");
     assert_eq!(result.ledger.by_route[0].role, "fixer");
+}
+
+#[test]
+fn materialized_child_preserves_only_selected_header_secrets() {
+    let t = temp();
+    let secret = "opaque-interpolated-value-78327";
+    let cfg = Config::parse_with_env(r#"
+models:
+  investigator: {protocol: openai-chat, model: a, api_key_env: REVERA_TEST_KEY, base_url: 'https://example.org', extra_headers: {X-Route: '${ROUTE_VALUE}', Accept: 'application/json'}}
+  validator: {protocol: openai-chat, model: b, api_key_env: REVERA_TEST_KEY, base_url: 'https://example.org', extra_headers: {X-Other: '${OTHER_VALUE}'}}
+"#, "test", &|name| Some(if name == "ROUTE_VALUE" {secret} else {"unrelated-credential-78327"}.to_owned())).unwrap();
+    let route = &cfg.models.investigator;
+    let selected = cfg.selected_header_secrets(route);
+    assert_eq!(selected, [secret]);
+    let file = t.path().join("config.json");
+    std::fs::write(
+        &file,
+        json!({"models":{"investigator":route_json(route)},"_secret_headers":selected}).to_string(),
+    )
+    .unwrap();
+    let child = Config::load_literal(&file).unwrap();
+    child.register_extra_header_secrets();
+    assert_eq!(crate::redact::text(secret), "[REDACTED]");
 }
 
 #[tokio::test]
@@ -1102,10 +1198,13 @@ async fn live_generate_diff_test_verify() {
 }
 
 #[tokio::test]
+#[ignore = "requires Linux bubblewrap sandbox (set REVERA_TEST_SANDBOX=1)"]
 async fn sandbox_isolation_limits_and_test_runner() {
-    if std::env::var("REVERA_TEST_SANDBOX").as_deref() != Ok("1") {
-        return;
-    }
+    assert_eq!(
+        std::env::var("REVERA_TEST_SANDBOX").as_deref(),
+        Ok("1"),
+        "set REVERA_TEST_SANDBOX=1 to run bubblewrap sandbox tests"
+    );
     let status = sandbox::probe().await;
     assert!(status.available, "{status:?}");
     let t = temp();
@@ -1310,4 +1409,62 @@ async fn sandbox_isolation_limits_and_test_runner() {
             .code,
         Some(0)
     );
+}
+
+#[test]
+fn nested_ci_definitions_need_workflow_approval_and_secret_removal_is_allowed() {
+    let policy = policy::Policy::default();
+    for path in [
+        "deploy/appveyor.yml",
+        "deploy/.appveyor.yml",
+        "svc/.drone.yml",
+        "svc/.woodpecker.yml",
+        "svc/.woodpecker/build.yml",
+        "app/bitbucket-pipelines.yml",
+        ".forgejo/workflows/ci.yml",
+    ] {
+        let mut f = change();
+        f.path = path.into();
+        assert!(
+            policy::check(&patch(f.clone()), &policy)
+                .errors
+                .iter()
+                .any(|e| e.rule == "workflow"),
+            "{path}"
+        );
+        let allowed = policy::Policy {
+            allow_workflow_changes: true,
+            ..policy::Policy::default()
+        };
+        assert!(policy::check(&patch(f), &allowed).allowed(), "{path}");
+    }
+    // Removing a hardcoded credential is the fix, not a leak.
+    let mut f = change();
+    f.old_content = Some(format!("token = \"ghp_{}\"\n", "A".repeat(40)));
+    f.new_content = Some("token = os.environ[\"TOKEN\"]\n".into());
+    assert!(policy::check(&patch(f), &policy).allowed());
+}
+
+#[tokio::test]
+async fn sandbox_io_dir_is_checked_physically_before_any_write() {
+    let t = temp();
+    let tree = t.path().join("tree");
+    std::fs::create_dir(&tree).unwrap();
+    // A symlinked parent resolves into the tree even though the lexical path is outside.
+    let alias = t.path().join("alias");
+    std::os::unix::fs::symlink(&tree, &alias).unwrap();
+    let io = alias.join("io");
+    let cfg = scripted_config(t.path(), json!([]), "fixer");
+    let result = run_in_sandbox(
+        &std::env::current_exe().unwrap(),
+        &cfg,
+        &request(),
+        &tree,
+        &io,
+        Stage::Generate,
+        sandbox::Limits::default(),
+    )
+    .await;
+    assert!(matches!(result, Err(Error::Invalid(_))));
+    assert!(!tree.join("io").exists());
 }

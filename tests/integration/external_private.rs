@@ -117,6 +117,32 @@ async fn private_cli_reviews_fork_without_any_github_reads_writes_or_repository_
     assert!(!prompt.contains("UNTRUSTED_GUIDANCE_SENTINEL"));
     assert!(prompt.contains("OPERATOR_PLAYBOOK_SENTINEL"));
 
+    // The server restores a private per-PR snapshot outside GitHub. A second
+    // review at the same head must not erase it or call the investigator.
+    let followup = Command::new(env!("CARGO_BIN_EXE_revera"))
+        .current_dir(&repo)
+        .args(["review", "--private", "--event"])
+        .arg(&event)
+        .arg("--config")
+        .arg(&config)
+        .arg("--playbook-dir")
+        .arg(&playbook)
+        .arg("--out")
+        .arg(&out)
+        .env("REVERA_SERVER_JOB", "1")
+        .env("REVERA_VERA_HOME", scratch.path().join("vera-home"))
+        .env("GITHUB_API_URL", mock.uri())
+        .env("REVERA_MODEL_API_KEY", "private-review-model-fixture")
+        .output()
+        .unwrap();
+    assert!(
+        followup.status.success(),
+        "{}",
+        String::from_utf8_lossy(&followup.stderr)
+    );
+    let next: Value = serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+    assert_eq!(next["stats"]["reused"], true);
+
     let bad_playbook = Command::new(env!("CARGO_BIN_EXE_revera"))
         .current_dir(&repo)
         .args(["review", "--private", "--event"])

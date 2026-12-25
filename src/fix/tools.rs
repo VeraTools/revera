@@ -66,19 +66,20 @@ impl FixTools {
             for e in std::fs::read_dir(dir).map_err(|e| e.to_string())? {
                 let e = e.map_err(|e| e.to_string())?;
                 seen += 1;
-                if seen > 20_000 {
-                    return Err("tree exceeds 20000 entries".into());
-                }
-                let full = e.path();
-                let p = full
-                    .strip_prefix(&self.root)
-                    .unwrap()
-                    .to_str()
-                    .ok_or("non UTF-8 path")?;
-                if self.resolve(p).is_err() {
-                    continue;
+                if seen > 100_000 {
+                    return Err("tree exceeds 100000 entries".into());
                 }
                 let kind = e.file_type().map_err(|e| e.to_string())?;
+                if kind.is_symlink() {
+                    continue;
+                }
+                let full = e.path();
+                let Some(p) = full.strip_prefix(&self.root).ok().and_then(|p| p.to_str()) else {
+                    continue;
+                };
+                if !valid_path(p) || sensitive(p) {
+                    continue;
+                }
                 if kind.is_dir() {
                     dirs.push(full);
                 } else if kind.is_file() {
@@ -118,11 +119,10 @@ impl FixTools {
                 {
                     let e = e.map_err(|e| e.to_string())?;
                     let ep = e.path();
-                    let rel = ep
-                        .strip_prefix(&self.root)
-                        .unwrap()
-                        .to_str()
-                        .ok_or("non UTF-8 path")?;
+                    let Some(rel) = ep.strip_prefix(&self.root).ok().and_then(|p| p.to_str())
+                    else {
+                        continue;
+                    };
                     if self.resolve(rel).is_ok() {
                         names.push(rel.to_string());
                     }

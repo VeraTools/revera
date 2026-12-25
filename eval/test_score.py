@@ -34,11 +34,14 @@ def comment(f, **fields):
     }
 
 
-def score_report(findings, comments, truth):
+def score_report(findings, comments, truth, stats=None):
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "report.json"
         truth_path = Path(tmp) / "truth.json"
-        report.write_text(json.dumps({"findings": findings, "plan": {"inline": comments}}))
+        payload = {"findings": findings, "plan": {"inline": comments}}
+        if stats is not None:
+            payload["stats"] = stats
+        report.write_text(json.dumps(payload))
         truth_path.write_text(json.dumps(truth))
         return json.loads(
             subprocess.check_output(
@@ -83,16 +86,31 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(inline_findings([explicit], [comment(explicit)]), [explicit])
 
     def test_matching_uses_augmenting_paths(self):
-        flexible, narrow = finding("both", line=80), finding("first", line=80)
+        flexible, narrow = finding("both", line=5), finding("first", line=5)
         defects = [
-            {"file": "src/a.rs", "line_min": 1, "line_max": 1, "keywords": ["both", "first"]},
-            {"file": "src/a.rs", "line_min": 10, "line_max": 10, "keywords": ["both"]},
+            {"file": "src/a.rs", "line_min": 4, "line_max": 6, "keywords": ["both", "first"]},
+            {"file": "src/a.rs", "line_min": 4, "line_max": 6, "keywords": ["both"]},
         ]
         self.assertEqual(len(match_findings([flexible, narrow], defects)), 2)
         row = score_report(
             [flexible, narrow], [comment(flexible), comment(narrow)], {"defects": defects}
         )
         self.assertEqual((row["tp"], row["tp_inline"], row["fp_inline"]), (2, 2, 0))
+
+    def test_tp_requires_both_window_and_keyword_and_excludes_duplicates(self):
+        truth = {
+            "defects": [{"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]}],
+            "also_valid": [{"file": "src/a.rs", "lines": [40, 45], "keywords": ["leak"]}],
+        }
+        wrong_text = finding("unrelated", line=21, title="unrelated")
+        wrong_line = finding("null-far", line=80, title="null deref")
+        matched = finding("null-hit", line=20, title="null deref")
+        dup = finding("null-dup", line=20, title="null deref", duplicate_of="0123456789ab")
+        also1 = finding("leak-1", line=42, title="memory leak")
+        also2 = finding("leak-2", line=43, title="memory leak")
+        row = score_report([wrong_text, wrong_line, matched, dup, also1, also2], [], truth)
+        # matched -> TP; dup -> ignored; also1 -> extra_valid (1-to-1); wrong_text, wrong_line, also2 -> 3 FP
+        self.assertEqual((row["tp"], row["fn"], row["extra_valid"], row["fp"]), (1, 0, 1, 3))
 
     def test_also_valid_requires_keyword_and_overlapping_window(self):
         truth = {
@@ -145,6 +163,70 @@ class ScoreTests(unittest.TestCase):
         self.assertEqual(cells["T"]["clean-PR inline"], "1")
         self.assertEqual(cells["T"]["inline FP"], "0")
         self.assertEqual(cells["legacy"]["clean-PR inline"], "-")
+
+    def test_miss_stage_tracks_deduplicated_and_candidate_only_runs(self):
+        truth_single = {
+            "defects": [{"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]}]
+        }
+        dup = finding("null-dup", line=20, title="null deref", duplicate_of="0123456789ab")
+        row = score_report([dup], [], truth_single, stats={"funnel": {}})
+        self.assertEqual((row["tp"], row["fn"], row["miss_stages"]), (0, 1, ["deduplicated"]))
+
+        truth_two = {
+            "defects": [
+                {"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]},
+                {"file": "src/a.rs", "line_min": 20, "line_max": 22, "keywords": ["null"]},
+            ]
+        }
+        cand = finding("null-cand", line=20, title="null deref", validation_status=None)
+        row_cand = score_report(
+            [cand], [], truth_two, stats={"validation": "disabled", "funnel": {}}
+        )
+        self.assertEqual(
+            (row_cand["tp"], row_cand["fn"], row_cand["miss_stages"]),
+            (1, 1, ["matched_other_defect"]),
+        )
+
+    def test_summarize_renders_dash_when_all_runs_crashed(self):
+        crashed = {
+            "config": "crashed-cfg",
+            "corpus": "crossfile",
+            "rep": 1,
+            "status": "failed",
+            "reason": "boom",
+            "tp": 0,
+            "fp": 0,
+            "fn": -1,
+            "requests": 0,
+            "prompt_tokens": 0,
+            "completion_tokens": 0,
+            "wall_ms": 0,
+            "est_cost": 0,
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            results = Path(tmp) / "results.jsonl"
+            results.write_text(json.dumps(crashed) + "\n")
+            summary = subprocess.check_output(
+                [sys.executable, str(HERE / "summarize.py"), str(results)], text=True
+            )
+        lines = summary.splitlines()
+        headers = [h.strip() for h in lines[0].split("|")[1:-1]]
+        values = [v.strip() for v in lines[2].split("|")[1:-1]]
+        row = dict(zip(headers, values, strict=True))
+        self.assertEqual(row["FN"], "- (+1 err)")
+        self.assertEqual(row["incomplete"], "1")
+        for col in (
+            "TP",
+            "TP high/crit",
+            "FP",
+            "xf",
+            "clean-PR commented",
+            "rejected",
+            "uncertain",
+            "incomplete phases",
+            "total cost",
+        ):
+            self.assertEqual(row[col], "-", col)
 
     def test_rescore_writes_separate_output_for_exact_config_labels(self):
         with tempfile.TemporaryDirectory() as tmp:

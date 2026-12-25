@@ -1,5 +1,16 @@
 # Changelog
 
+## v0.15.0
+
+- Before upgrading, rename playbook skills named `general`, `other`, `data` or `cross-file`. These names are now reserved.
+- Before upgrading, write literal values for boolean and number settings. `${VAR}` now expands only in string values, so `vera.enabled: ${USE_VERA}` or `budget.retries: ${RETRIES}` no longer loads.
+- Reviews handle diff lines that look like file headers, validate inline ranges within a single hunk, and preserve recheck identity across GitHub summary updates. Delegated reviews retain usable results when a repair request fails.
+- Model clients reuse connections, bound responses and account for failed or cancelled requests. Vera and sandbox subprocesses receive a narrower environment. Credentials are redacted from logs, state and reports.
+- The App recovers interrupted checks, handles stale pull events, and rechecks fix permissions and test policy before delivery. Dashboard updates preserve unrelated settings and refresh after missed events.
+- The Action supports Linux arm64 runners and separates architecture-specific caches. Release builds strip symbols and use thin LTO.
+- The Action and container install Vera 3.0.1 (was 3.0.0). It keeps each embedding request under a size limit, so repositories with many long functions no longer lose semantic search to repeated rate-limit errors.
+- The offline scorer now requires line overlap and a keyword match when keywords are specified, and counts each additional valid defect once. Re-score earlier reports before comparing results.
+
 ## v0.14.0
 
 - The Action and container image now install Vera 3.0.0 (was 2.6.0), which retires `sqlite-vec` dual storage in favor of authoritative flat SIMD vector files (index format v3), hardens ORT extraction and wrapper locking, tightens origin-bound credentials and MCP workspace roots, and improves parsing, discovery, indexing, and retrieval reliability. Existing cached indexes rebuild automatically on format mismatch.

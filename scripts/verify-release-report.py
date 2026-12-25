@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import base64
+import gzip
 import hashlib
+import io
 import json
 import os
 import re
@@ -13,6 +15,7 @@ import sys
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -415,15 +418,20 @@ def verify_remote(
     # publish.rs embeds ReviewState in a revera-state base64 comment; its
     # reviewed_head is the durable head evidence because the visible summary
     # markdown itself does not identify the reviewed commit.
-    state_match = STATE_MARKER.search(body)
+    markers = list(STATE_MARKER.finditer(body))
+    state_match = markers[-1] if markers else None
     require(
         state_match is not None,
         "managed summary comment is missing its revera-state marker",
     )
     try:
         state_json = base64.b64decode(state_match.group(1), validate=True)
+        if state_json.startswith(b"\x1f\x8b"):
+            with gzip.GzipFile(fileobj=io.BytesIO(state_json)) as stream:
+                state_json = stream.read(4 * 1024 * 1024 + 1)
+            require(len(state_json) <= 4 * 1024 * 1024, "oversized review state")
         state = json.loads(state_json)
-    except (ValueError, UnicodeError, json.JSONDecodeError):
+    except (ValueError, OSError, EOFError, zlib.error):
         raise ProofFailure("managed summary comment has an invalid revera-state marker") from None
     require(
         isinstance(state, dict) and state.get("reviewed_head") == expected_head,
@@ -514,7 +522,7 @@ def verify_remote(
     )
     review_id = run1.get("publication", {}).get("review_id")
     require(
-        not positive_integer(review_id) or matching_reviews[0].get("id") == review_id,
+        positive_integer(review_id) and matching_reviews[0].get("id") == review_id,
         "GitHub review by --author for the expected head does not match run 1 review_id",
     )
 

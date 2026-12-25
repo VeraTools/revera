@@ -253,7 +253,7 @@ async fn concurrent_duplicate_mentions_admit_one_review_or_help_reply() {
                 .await;
         }
         let payload = comment(&format!("@revera-test {command}"));
-        futures::future::join_all((0..8).map(|_| invoke(&server, payload.clone()))).await;
+        futures_util::future::join_all((0..8).map(|_| invoke(&server, payload.clone()))).await;
         assert_eq!(
             mock.received_requests().await.unwrap().len(),
             if command == "review" { 3 } else { 2 }
@@ -468,9 +468,20 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         let meta = job_metadata(data.path(), review);
         assert_eq!(meta["mode"], json!(expected));
         assert_eq!(meta["trigger"], "mention");
-        let requests = mock.received_requests().await.unwrap();
-        assert!(requests[1].url.path().ends_with("/reactions"));
-        assert_eq!(requests[2].url.path(), "/repos/owner/repo/pulls/7");
+        drop(queue);
+        let requests = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            loop {
+                let requests = mock.received_requests().await.unwrap();
+                if requests.len() >= 3 {
+                    return requests;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(requests[1].url.path(), "/repos/owner/repo/pulls/7");
+        assert!(requests[2].url.path().ends_with("/reactions"));
         task.abort();
     }
 }
@@ -524,8 +535,8 @@ async fn closed_pr_mentions_reply_instead_of_reviewing() {
     mention_token(&mock).await;
     Mock::given(method("POST"))
         .and(path("/repos/owner/repo/issues/comments/33/reactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 44})))
-        .expect(1)
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
+        .expect(0)
         .mount(&mock)
         .await;
     Mock::given(method("GET"))
@@ -1042,19 +1053,24 @@ fn builtin_profiles_use_deep_panel_and_preserve_validation_and_index_identity() 
 }
 
 #[tokio::test]
-async fn failed_pr_lookup_after_acknowledgement_adds_confused_reaction() {
+async fn failed_pr_lookup_adds_confused_without_eyes_reaction() {
     let mock = MockServer::start().await;
     let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
     mention_token(&mock).await;
-    for content in ["eyes", "confused"] {
-        Mock::given(method("POST"))
-            .and(path("/repos/owner/repo/issues/comments/33/reactions"))
-            .and(body_json(json!({"content": content})))
-            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
-            .expect(1)
-            .mount(&mock)
-            .await;
-    }
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/comments/33/reactions"))
+        .and(body_json(json!({"content": "eyes"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
+        .expect(0)
+        .mount(&mock)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/repos/owner/repo/issues/comments/33/reactions"))
+        .and(body_json(json!({"content": "confused"})))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"id": 44})))
+        .expect(1)
+        .mount(&mock)
+        .await;
     Mock::given(method("GET"))
         .and(path("/repos/owner/repo/pulls/7"))
         .respond_with(ResponseTemplate::new(404))
@@ -1188,7 +1204,7 @@ async fn transient_git_fetch_is_retried_and_review_proceeds() {
         std::fs::read_to_string(data.path().join("attempts"))
             .unwrap()
             .trim(),
-        "3"
+        "2"
     );
     let log = std::fs::read_to_string(data.path().join("jobs").join(&current.id).join("log.txt"))
         .unwrap();

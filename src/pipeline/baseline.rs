@@ -53,19 +53,33 @@ pub(crate) async fn investigate(
         cfg.playbook.investigator_block()
     );
     let lane_start = std::time::Instant::now();
-    let run = run_agent_checked(
-        investigator.as_ref(),
-        &system,
-        &user,
-        &prep.toolbox,
-        &terminal,
-        &prep.budget(
-            cfg.budget.agent_max_tool_calls,
-            cfg.budget.agent_max_seconds,
+    let investigation_deadline = prep.investigation_deadline();
+    let run = match tokio::time::timeout_at(
+        investigation_deadline.into(),
+        run_agent_checked(
+            investigator.as_ref(),
+            &system,
+            &user,
+            &prep.toolbox,
+            &terminal,
+            &prep.budget(
+                cfg.budget.agent_max_tool_calls,
+                cfg.budget.agent_max_seconds,
+            ),
+            &findings_terminal_check,
         ),
-        &findings_terminal_check,
     )
-    .await?;
+    .await
+    {
+        Ok(run) => run?,
+        Err(_) => {
+            prep.partial_reasons
+                .push("investigator reached investigation deadline".into());
+            prep.timing
+                .record("lane", "investigator", lane_start, prep.wall, "timeout");
+            return Ok(vec![]);
+        }
+    };
     prep.stats.repaired |= run.repaired;
     let mut candidates: Vec<Finding> = vec![];
     let outcome = match run.stopped {

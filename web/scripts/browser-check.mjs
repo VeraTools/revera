@@ -684,11 +684,8 @@ async function checkAgentHandoff() {
       // The review may load before the authenticated layout subscribes to SSE.
       // Wait for that subscription before sending an event-only fixture update.
       await page.waitForFunction(async () => {
-        const { live } = await window.importDashboard('/src/lib/events.ts');
-        let connected = false;
-        const stop = live.subscribe((state) => (connected = state.connected));
-        stop();
-        return connected;
+        const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+        return live.connected;
       });
       await page.evaluate(async () => {
         const { setMockReviewStatus } = await window.importDashboard('/src/lib/mock.ts');
@@ -718,11 +715,8 @@ async function checkAgentHandoff() {
   await carried.context.grantPermissions(['clipboard-read', 'clipboard-write']);
   await carried.page.getByText('No accepted findings in this review.', { exact: true }).waitFor();
   await carried.page.waitForFunction(async () => {
-    const { live } = await window.importDashboard('/src/lib/events.ts');
-    let connected = false;
-    const stop = live.subscribe((state) => (connected = state.connected));
-    stop();
-    return connected;
+    const { live } = await window.importDashboard('/src/lib/events.svelte.ts');
+    return live.connected;
   });
   await carried.page.evaluate(async () => {
     const { setMockReviewCarried } = await window.importDashboard('/src/lib/mock.ts');

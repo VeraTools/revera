@@ -18,6 +18,18 @@ target="${arch}-unknown-linux-gnu"
 archive="vera-${target}.tar.gz"
 fails=0
 
+if out=$(VERA_DOWNLOAD_BASE="file://$tmp" "$HERE/install-vera.sh" '../9.9.9' "$tmp/bin" 2>&1) || [[ "$out" != *'invalid vera version'* ]]; then
+    echo 'FAIL: malformed version was not rejected before download' >&2
+    fails=1
+fi
+mkdir -p "$tmp/mock"
+printf '#!/bin/sh\necho Darwin\n' > "$tmp/mock/uname"
+chmod +x "$tmp/mock/uname"
+if out=$(PATH="$tmp/mock:$PATH" VERA_DOWNLOAD_BASE='' "$HERE/install-vera.sh" 9.9.9 "$tmp/bin" 2>&1) || [[ "$out" != *'unsupported operating system: Darwin'* ]]; then
+    echo 'FAIL: non-Linux install was not rejected before download' >&2
+    fails=1
+fi
+
 # release NAME: start a fake release dir whose pkg/ becomes the archive.
 release() {
     rel="$tmp/$1"

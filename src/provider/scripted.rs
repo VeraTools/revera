@@ -159,7 +159,7 @@ impl ModelClient for ScriptedClient {
                 }
             }
         };
-        self.ledger.record(LedgerEntry {
+        self.ledger.record_unreserved(LedgerEntry {
             role: self.role.clone(),
             route: self.route_label(),
             model: "scripted".into(),

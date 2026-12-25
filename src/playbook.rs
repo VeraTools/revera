@@ -121,6 +121,9 @@ pub fn validate_skill(name: &str, text: &str) -> Result<Skill> {
     if !valid_name(name) {
         bail!("{name}.md: name must match ^[a-z0-9][a-z0-9-]{{0,39}}$");
     }
+    if matches!(name, "general" | "other" | "data" | "cross-file") {
+        bail!("{name}.md: {name:?} is a reserved focus/category name");
+    }
     if text.len() > SKILL_MAX_BYTES {
         bail!("{name}.md: skill exceeds {SKILL_MAX_BYTES} bytes");
     }
@@ -255,20 +258,26 @@ impl Default for Playbook {
 
 impl Playbook {
     pub fn builtin() -> Self {
-        let mut p = Self {
-            reviewer: BUILTIN_REVIEWER.into(),
-            skills: BUILTIN_SKILLS
-                .iter()
-                .map(|(name, text)| {
-                    let mut skill = validate_skill(name, text).expect("built-in skill must parse");
-                    skill.origin = Origin::Builtin;
-                    skill
-                })
-                .collect(),
-            digest: String::new(),
-        };
-        p.finalize().expect("built-in playbook must fit limits");
-        p
+        static BUILTIN: std::sync::OnceLock<Playbook> = std::sync::OnceLock::new();
+        BUILTIN
+            .get_or_init(|| {
+                let mut p = Self {
+                    reviewer: BUILTIN_REVIEWER.into(),
+                    skills: BUILTIN_SKILLS
+                        .iter()
+                        .map(|(name, text)| {
+                            let mut skill =
+                                validate_skill(name, text).expect("built-in skill must parse");
+                            skill.origin = Origin::Builtin;
+                            skill
+                        })
+                        .collect(),
+                    digest: String::new(),
+                };
+                p.finalize().expect("built-in playbook must fit limits");
+                p
+            })
+            .clone()
     }
 
     pub fn load(dir: Option<&Path>) -> Result<Self> {
@@ -487,7 +496,17 @@ mod tests {
 
     #[test]
     fn invalid_files_and_front_matter() {
-        for name in ["", "Logic", "../logic", "-logic", &"a".repeat(41)] {
+        for name in [
+            "",
+            "Logic",
+            "../logic",
+            "-logic",
+            "general",
+            "other",
+            "data",
+            "cross-file",
+            &"a".repeat(41),
+        ] {
             assert!(validate_skill(name, &skill(name, true, "body")).is_err());
         }
         for text in [

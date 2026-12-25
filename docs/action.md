@@ -2,7 +2,7 @@
 
 Run Revera in one repository without hosting a server. The Action installs
 the binaries, reviews pull requests and posts accepted findings using the
-workflow's GitHub token. It supports Linux x86_64 runners.
+workflow's GitHub token. It supports Linux x86_64 and arm64 runners.
 
 For a dashboard and mention commands, use the [self-hosted GitHub App](server.md).
 
@@ -79,7 +79,7 @@ through `env:` using the names in your configuration.
 | `publish` | `comment` | `dry-run` prints the plan without posting |
 | `fail-on` | `failed` | `failed`, `partial` or `never` |
 | `revera-version` | pinned to the Action release | Revera binary to install |
-| `vera-version` | `3.0.0` | Vera binary to install; skipped when retrieval is off |
+| `vera-version` | `3.0.1` | Vera binary to install; skipped when retrieval is off |
 | `github-token` | `${{ github.token }}` | Token for PR data and comments |
 | `cache` | `true` | Cache the Vera index between runs |
 

@@ -11,8 +11,33 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
+/// Posted findings that may absorb new ones: only those this run's recheck
+/// accepted at or above the reporting threshold. A failed recheck stays
+/// tracked, but it cannot win over a fresh verdict.
+fn eligible_carried(
+    state: &crate::state::ReviewState,
+    rechecks: &[Finding],
+    findings: &[Finding],
+    min_severity: crate::findings::Severity,
+) -> Vec<CarriedFinding> {
+    let confirmed: HashSet<_> = rechecks
+        .iter()
+        .filter(|f| f.validation_status == Some(crate::findings::ValidationStatus::Accepted))
+        .map(Finding::id)
+        .collect();
+    crate::report::carried_findings(state, findings)
+        .into_iter()
+        .filter(|c| c.severity >= min_severity && confirmed.contains(&c.id))
+        .collect()
+}
+
 pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usize {
-    let carried = crate::report::carried_findings(&prep.state, findings);
+    let carried = eligible_carried(
+        &prep.state,
+        &prep.rechecks,
+        findings,
+        cfg.review.min_severity,
+    );
     let items = items(findings, &carried);
     let new_count = items.iter().filter(|v| v["posted"] != true).count();
     if new_count == 0
@@ -30,6 +55,7 @@ pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usi
     if remaining.is_zero() {
         return 0;
     }
+    let dedup_start = Instant::now();
     let result = tokio::time::timeout(remaining, async {
         let client = super::make_client(
             cfg.effective_validator(), "dedup",
@@ -53,13 +79,21 @@ pub async fn run(cfg: &Config, prep: &Prepared, findings: &mut [Finding]) -> usi
         apply(findings, &carried, &calls[0].arguments)
     }).await;
     match result {
-        Ok(Ok(count)) => count,
+        Ok(Ok(count)) => {
+            prep.timing
+                .record("dedup", "", dedup_start, prep.wall, "ok");
+            count
+        }
         Ok(Err(error)) => {
+            prep.timing
+                .record("dedup", "", dedup_start, prep.wall, "error");
             tracing::warn!(error = %crate::redact::diagnostic(&format!("{error:#}")),
                 "optional deduplication failed; keeping all accepted findings");
             0
         }
         Err(error) => {
+            prep.timing
+                .record("dedup", "", dedup_start, prep.wall, "timeout");
             tracing::warn!(error = %crate::redact::diagnostic(&error.to_string()),
                 "optional deduplication timed out; keeping all accepted findings");
             0
@@ -240,5 +274,26 @@ mod tests {
             2
         );
         assert!(fs.iter().all(|f| f.duplicate_of == Some(prior.id())));
+    }
+
+    #[test]
+    fn only_rechecked_posted_findings_at_threshold_can_absorb_new_ones() {
+        let mut state = ReviewState::default();
+        let confirmed = finding("confirmed", "high", 1);
+        let unvalidated = finding("unvalidated", "high", 2);
+        let minor = finding("minor", "low", 3);
+        let mut rejected = finding("rejected", "high", 4);
+        for f in [&confirmed, &unvalidated, &minor, &rejected] {
+            state.upsert(f, FindingState::Open);
+        }
+        state.mark_posted(&[confirmed.id(), unvalidated.id(), minor.id(), rejected.id()]);
+        rejected.validation_status = Some(ValidationStatus::Rejected);
+        // `unvalidated` was never rechecked this run.
+        let rechecks = vec![confirmed.clone(), minor.clone(), rejected];
+        let fresh = vec![finding("fresh", "high", 9)];
+        let carried =
+            eligible_carried(&state, &rechecks, &fresh, crate::findings::Severity::Medium);
+        let ids: Vec<_> = carried.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, [confirmed.id().as_str()]);
     }
 }

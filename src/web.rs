@@ -257,17 +257,28 @@ impl WebResearch {
         input: &str,
         validation: bool,
     ) -> Result<Vec<WebResult>, WebError> {
+        let can_failover = self.key.is_some() && self.config.free_first;
+        // Fast path: when failover cannot happen or we already switched to Keyed,
+        // do not serialize concurrent web requests behind the failover mutex.
+        if !can_failover {
+            let current = *tokio::time::timeout_at(self.deadline.into(), self.backend.lock())
+                .await
+                .map_err(|_| WebError::Deadline)?;
+            return self.attempt(current, read, input, validation).await;
+        }
         let mut backend = tokio::time::timeout_at(self.deadline.into(), self.backend.lock())
             .await
             .map_err(|_| WebError::Deadline)?;
-        let result = self.attempt(*backend, read, input, validation).await;
-        if *backend == Backend::Free
-            && self.key.is_some()
-            && self.config.free_first
-            && result.as_ref().is_err_and(|e| e.failover())
-        {
+        let current = *backend;
+        if current == Backend::Keyed {
+            drop(backend);
+            return self.attempt(Backend::Keyed, read, input, validation).await;
+        }
+        let result = self.attempt(current, read, input, validation).await;
+        if current == Backend::Free && result.as_ref().is_err_and(|e| e.failover()) {
             *backend = Backend::Keyed;
-            return self.attempt(*backend, read, input, validation).await;
+            drop(backend);
+            return self.attempt(Backend::Keyed, read, input, validation).await;
         }
         result
     }
@@ -445,14 +456,28 @@ fn normalize(
         return Err(WebError::Malformed);
     }
     results.truncate(if read { 1 } else { 5 });
-    for result in &mut results {
-        public_url(&result.url)?;
-        if result.title.trim().is_empty() {
-            return Err(WebError::Malformed);
+    let mut valid = Vec::with_capacity(results.len());
+    let mut last_err = WebError::Empty;
+    for mut result in results {
+        if let Err(e) = public_url(&result.url) {
+            if read {
+                return Err(e);
+            }
+            last_err = e;
+            continue;
         }
-        result.title = crate::text::excerpt_bytes(&result.title, 240);
+        if result.title.trim().is_empty() {
+            if read {
+                return Err(WebError::Malformed);
+            }
+            last_err = WebError::Malformed;
+            continue;
+        }
+        let redacted_title = crate::redact::text(&result.title);
+        result.title = crate::text::excerpt_bytes(&redacted_title, 240);
         if let Some(date) = &mut result.published {
-            *date = crate::text::excerpt_bytes(date, 64);
+            let redacted_date = crate::redact::text(date);
+            *date = crate::text::excerpt_bytes(&redacted_date, 64);
         }
         if read {
             let text = result
@@ -460,15 +485,21 @@ fn normalize(
                 .as_ref()
                 .filter(|s| !s.trim().is_empty())
                 .ok_or(WebError::Empty)?;
-            result.text = Some(text.chars().take(PAGE_CHARS).collect());
+            let redacted_text = crate::redact::text(text);
+            result.text = Some(redacted_text.chars().take(PAGE_CHARS).collect());
             result.highlights.clear();
         } else {
             result.text = None;
             let highlights = result.highlights.join("\n");
-            result.highlights = vec![crate::text::excerpt_bytes(&highlights, 1000)];
+            let redacted_highlights = crate::redact::text(&highlights);
+            result.highlights = vec![crate::text::excerpt_bytes(&redacted_highlights, 1000)];
         }
+        valid.push(result);
     }
-    Ok(results)
+    if valid.is_empty() {
+        return Err(last_err);
+    }
+    Ok(valid)
 }
 
 /// Reject rather than silently redact: redaction alone is not an egress policy.
@@ -500,7 +531,6 @@ pub fn screen_query(query: &str) -> Result<(), WebError> {
     {
         return Err(WebError::Query);
     }
-    let policy = crate::tools::glob_set(crate::config::SENSITIVE_GLOBS);
     for word in query.split_whitespace() {
         let w = word.trim_matches(['\'', '"', ',', '(', ')']);
         let scoped_package = w.split_once('/').is_some_and(|(scope, package)| {
@@ -513,19 +543,60 @@ pub fn screen_query(query: &str) -> Result<(), WebError> {
                         .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
             })
         });
-        if policy.is_match(w)
+        let looks_like_opaque_token = w.len() >= 24
+            && w.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b))
+            && !is_plain_slug_identifier(w);
+        if crate::tools::is_sensitive_path(w)
             || (w.contains('@') && !scoped_package)
             || w.len() > 64
             || w.starts_with('/')
             || w.starts_with("./")
-            || (w.len() >= 24
-                && w.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"+/=_-".contains(&b)))
+            || looks_like_opaque_token
         {
             return Err(WebError::Query);
         }
     }
     Ok(())
+}
+
+/// True only for low-entropy lowercase kebab-case or snake_case technical
+/// identifiers (e.g. `tokio-tungstenite-native-tls`), so 24–64-byte opaque
+/// alphabetic/mixed-case secrets remain rejected by `screen_query`.
+fn is_plain_slug_identifier(w: &str) -> bool {
+    if !(w.contains('-') || w.contains('_'))
+        || !w
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'-' || b == b'_')
+    {
+        return false;
+    }
+    let mut segments = 0usize;
+    for seg in w.split(['-', '_']) {
+        if !(2..=20).contains(&seg.len()) {
+            return false;
+        }
+        segments += 1;
+    }
+    // A single delimiter is common in opaque keys. Only exempt compound
+    // package names with multiple consistently separated words.
+    if segments < 3 || (w.contains('_') && w.contains('-')) {
+        return false;
+    }
+    let mut counts = [0usize; 256];
+    for &b in w.as_bytes() {
+        counts[b as usize] += 1;
+    }
+    let len = w.len() as f64;
+    let entropy: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / len;
+            -p * p.log2()
+        })
+        .sum();
+    entropy < 4.0
 }
 
 pub fn public_url(raw: &str) -> Result<(), WebError> {

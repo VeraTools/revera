@@ -105,7 +105,7 @@ pub struct Usage {
 
 /// Cached prompt fraction, or None when the prompt usage is unavailable.
 pub fn cache_hit_rate(cached: u64, prompt: u64) -> Option<f64> {
-    (prompt > 0).then(|| cached as f64 / prompt as f64)
+    (prompt > 0).then_some(cached as f64 / prompt as f64)
 }
 
 #[derive(Debug, Clone)]
@@ -214,6 +214,12 @@ pub struct RunLedger {
     pub unavailable_routes: Vec<UnavailableRoute>,
     /// Shared by clients recreated for the same role (e.g. each validator candidate).
     pub fallback_positions: std::collections::HashMap<String, Arc<std::sync::atomic::AtomicUsize>>,
+    /// Route-scoped compatibility adjustments confirmed by a usable success,
+    /// shared across recreated clients (e.g. per-candidate validators).
+    pub learned_compat: std::collections::HashMap<(String, String), http::LearnedCompat>,
+    /// Shared counter for Gemini synthesized tool call IDs so fallback Gemini
+    /// adapters in the same run never collide on `<tool>-0`.
+    pub gemini_call_counter: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -226,6 +232,11 @@ impl LedgerHandle {
     pub fn record(&self, e: LedgerEntry) {
         let mut g = self.0.lock().unwrap();
         g.reserved = g.reserved.saturating_sub(1);
+        g.entries.push(e);
+    }
+    /// Record an entry that never held a `try_reserve` slot (e.g. offline scripted client).
+    pub fn record_unreserved(&self, e: LedgerEntry) {
+        let mut g = self.0.lock().unwrap();
         g.entries.push(e);
     }
     /// Atomically reserve a request slot; false when the budget is spent.
@@ -244,6 +255,23 @@ impl LedgerHandle {
     pub fn release(&self) {
         let mut g = self.0.lock().unwrap();
         g.reserved = g.reserved.saturating_sub(1);
+    }
+    pub fn learned_compat(&self, route: &str, model: &str) -> http::LearnedCompat {
+        let g = self.0.lock().unwrap();
+        g.learned_compat
+            .get(&(route.to_string(), model.to_string()))
+            .cloned()
+            .unwrap_or_default()
+    }
+    pub fn merge_learned_compat(&self, route: &str, model: &str, update: &http::LearnedCompat) {
+        let mut g = self.0.lock().unwrap();
+        g.learned_compat
+            .entry((route.to_string(), model.to_string()))
+            .or_default()
+            .merge(update);
+    }
+    pub fn gemini_call_counter(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        self.0.lock().unwrap().gemini_call_counter.clone()
     }
     pub fn request_count(&self) -> u32 {
         self.0.lock().unwrap().entries.len() as u32

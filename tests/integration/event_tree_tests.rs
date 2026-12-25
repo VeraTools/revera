@@ -3,27 +3,9 @@ use revera::git::{current_head, materialize_head};
 use revera::pipeline::common::{PrepareOut, ReviewRequest, prepare};
 use serde_json::json;
 use std::path::Path;
-use std::process::Command;
 
 fn git(repo: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
-        .args([
-            "-c",
-            "user.name=Revera Test",
-            "-c",
-            "user.email=test@example.com",
-        ])
-        .args(args)
-        .current_dir(repo)
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "git {} failed: {}",
-        args.join(" "),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    crate::common::git(repo, args)
 }
 
 fn config() -> Config {

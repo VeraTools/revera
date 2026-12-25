@@ -10,94 +10,6 @@ pub struct Running {
     pub cancel: watch::Sender<bool>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::Queue;
-    use crate::server::events::Source::Installed;
-
-    #[test]
-    fn review_admissions_expire_and_close_invalidates_only_its_pr() {
-        let mut queue = Queue::default();
-        let first = queue.review_admission((1, 7, Installed));
-        let concurrent = queue.review_admission((1, 7, Installed));
-        let other = queue.review_admission((1, 8, Installed));
-        queue.close((1, 7, Installed));
-        assert!(!queue.admits((1, 7, Installed), &first));
-        assert!(!queue.admits((1, 7, Installed), &concurrent));
-        assert!(queue.admits((1, 8, Installed), &other));
-        let reopened = queue.review_admission((1, 7, Installed));
-        assert!(queue.admits((1, 7, Installed), &reopened));
-        assert!(!queue.admits((1, 7, Installed), &first));
-        drop(reopened);
-        drop(other);
-        for number in 9..1000 {
-            let admission = queue.review_admission((1, number, Installed));
-            assert!(queue.admits((1, number, Installed), &admission));
-            assert_eq!(
-                queue.admissions.len(),
-                1,
-                "expired lookups retained in memory"
-            );
-        }
-    }
-
-    #[test]
-    fn listing_observations_only_invalidate_touched_prs_and_are_pruned() {
-        let mut queue = Queue::default();
-        let first = queue.review_admission((1, 0, Installed));
-        queue.observe_pull((1, 7, Installed));
-        assert!(!queue.admits((1, 7, Installed), &first));
-        assert!(queue.admits((1, 8, Installed), &first));
-        assert!(queue.admits((1, 0, Installed), &first));
-        let next = queue.review_admission((1, 0, Installed));
-        assert!(queue.admits((1, 7, Installed), &next));
-        queue.close((1, 8, Installed));
-        assert!(!queue.admits((1, 8, Installed), &next));
-        assert!(queue.admits((1, 7, Installed), &next));
-        assert!(queue.admits((1, 0, Installed), &next));
-        drop(first);
-        drop(next);
-        let _other = queue.review_admission((2, 0, Installed));
-        assert!(
-            queue.observations.is_empty(),
-            "expired listings retain no PR history"
-        );
-    }
-
-    #[test]
-    fn configured_external_concurrency_allows_two_and_holds_the_third() {
-        use crate::server::events::{Job, Kind, Repo, Source};
-        let mut queue = Queue::default();
-        for id in 1..=3 {
-            let repo = Repo::parse(
-                &serde_json::json!({"id":id,"full_name":format!("owner/repo{id}")}),
-                None,
-            )
-            .unwrap();
-            queue.enqueue(Job::new(
-                repo,
-                Kind::Review {
-                    number: 7,
-                    pr: serde_json::json!({"head":{"sha":"head"}}),
-                    force: true,
-                },
-                "manual",
-            ));
-        }
-        let (first, _) = queue.take_with_external_limit(2).unwrap();
-        let (second, _) = queue.take_with_external_limit(2).unwrap();
-        assert_ne!(first.repo.id, second.repo.id);
-        assert_eq!(queue.running.len(), 2);
-        assert_eq!(queue.pending.len(), 1);
-        assert!(queue.take_with_external_limit(2).is_none());
-        queue.running.remove(&first.key());
-        assert_eq!(
-            queue.take_with_external_limit(2).unwrap().0.repo.source(),
-            Source::External
-        );
-    }
-}
-
 pub struct ReviewAdmission {
     key: Key,
     token: Arc<()>,
@@ -119,8 +31,9 @@ pub struct Queue {
 impl Queue {
     pub fn review_admission(&mut self, key: Key) -> ReviewAdmission {
         self.admissions.retain(|_, token| token.strong_count() > 0);
-        self.observations
-            .retain(|key, _| self.admissions.contains_key(&(key.0, 0, key.2)));
+        self.observations.retain(|key, _| {
+            self.admissions.contains_key(&(key.0, 0, key.2)) || self.admissions.contains_key(key)
+        });
         let token = self.admissions.entry(key).or_default();
         let current = token.upgrade().unwrap_or_else(|| {
             let current = Arc::new(());
@@ -140,21 +53,24 @@ impl Queue {
                 .admissions
                 .get(&admission.key)
                 .is_some_and(|current| current.ptr_eq(&Arc::downgrade(&admission.token)))
-            && (admission.key.1 != 0
-                || self
-                    .observations
-                    .get(&key)
-                    .is_none_or(|at| *at <= admission.observed_at))
+            && self
+                .observations
+                .get(&key)
+                .is_none_or(|at| *at <= admission.observed_at)
     }
 
-    /// Expire only this PR's candidates in in-flight listings, including PRs
-    /// absent when the listing began. Other PRs and index jobs remain eligible.
+    /// Expire only this PR's candidates in in-flight listings and single-PR lookups,
+    /// including PRs absent when the listing began. Other PRs and index jobs remain eligible.
     pub fn observe_pull(&mut self, key: Key) {
-        if self
+        let tracked_listing = self
             .admissions
             .get(&(key.0, 0, key.2))
-            .is_some_and(|token| token.strong_count() > 0)
-        {
+            .is_some_and(|token| token.strong_count() > 0);
+        let tracked_pr = self
+            .admissions
+            .get(&key)
+            .is_some_and(|token| token.strong_count() > 0);
+        if tracked_listing || tracked_pr {
             self.observation_sequence += 1;
             self.observations.insert(key, self.observation_sequence);
         }
@@ -259,5 +175,93 @@ impl Queue {
             },
         );
         Some((job, rx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Queue;
+    use crate::server::events::Source::Installed;
+
+    #[test]
+    fn review_admissions_expire_and_close_invalidates_only_its_pr() {
+        let mut queue = Queue::default();
+        let first = queue.review_admission((1, 7, Installed));
+        let concurrent = queue.review_admission((1, 7, Installed));
+        let other = queue.review_admission((1, 8, Installed));
+        queue.close((1, 7, Installed));
+        assert!(!queue.admits((1, 7, Installed), &first));
+        assert!(!queue.admits((1, 7, Installed), &concurrent));
+        assert!(queue.admits((1, 8, Installed), &other));
+        let reopened = queue.review_admission((1, 7, Installed));
+        assert!(queue.admits((1, 7, Installed), &reopened));
+        assert!(!queue.admits((1, 7, Installed), &first));
+        drop(reopened);
+        drop(other);
+        for number in 9..1000 {
+            let admission = queue.review_admission((1, number, Installed));
+            assert!(queue.admits((1, number, Installed), &admission));
+            assert_eq!(
+                queue.admissions.len(),
+                1,
+                "expired lookups retained in memory"
+            );
+        }
+    }
+
+    #[test]
+    fn listing_observations_only_invalidate_touched_prs_and_are_pruned() {
+        let mut queue = Queue::default();
+        let first = queue.review_admission((1, 0, Installed));
+        queue.observe_pull((1, 7, Installed));
+        assert!(!queue.admits((1, 7, Installed), &first));
+        assert!(queue.admits((1, 8, Installed), &first));
+        assert!(queue.admits((1, 0, Installed), &first));
+        let next = queue.review_admission((1, 0, Installed));
+        assert!(queue.admits((1, 7, Installed), &next));
+        queue.close((1, 8, Installed));
+        assert!(!queue.admits((1, 8, Installed), &next));
+        assert!(queue.admits((1, 7, Installed), &next));
+        assert!(queue.admits((1, 0, Installed), &next));
+        drop(first);
+        drop(next);
+        let _other = queue.review_admission((2, 0, Installed));
+        assert!(
+            queue.observations.is_empty(),
+            "expired listings retain no PR history"
+        );
+    }
+
+    #[test]
+    fn configured_external_concurrency_allows_two_and_holds_the_third() {
+        use crate::server::events::{Job, Kind, Repo, Source};
+        let mut queue = Queue::default();
+        for id in 1..=3 {
+            let repo = Repo::parse(
+                &serde_json::json!({"id":id,"full_name":format!("owner/repo{id}")}),
+                None,
+            )
+            .unwrap();
+            queue.enqueue(Job::new(
+                repo,
+                Kind::Review {
+                    number: 7,
+                    pr: serde_json::json!({"head":{"sha":"head"}}),
+                    force: true,
+                },
+                "manual",
+            ));
+        }
+        let (first, _) = queue.take_with_external_limit(2).unwrap();
+        let (second, _) = queue.take_with_external_limit(2).unwrap();
+        assert_ne!(first.repo.id, second.repo.id);
+        assert_eq!(queue.running.len(), 2);
+        assert_eq!(queue.pending.len(), 1);
+        assert!(queue.take_with_external_limit(2).is_none());
+        queue.running.remove(&first.key());
+        assert_eq!(
+            queue.take_with_external_limit(2).unwrap().0.repo.source(),
+            Source::External
+        );
     }
 }
