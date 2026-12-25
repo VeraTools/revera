@@ -36,7 +36,7 @@
   "devDependencies": {
     "@sveltejs/adapter-static": "4.0.1",
     "@sveltejs/kit": "3.5.3",
-    "@sveltejs/vite-plugin-svelte": "7.3.3",
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
     "playwright": "1.66.1",
     "prettier": "3.10.3",
     "prettier-plugin-svelte": "4.1.1",
