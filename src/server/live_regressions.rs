@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::dashboard::JobSummary;
 use std::time::Duration;
 
 async fn session_stage(server: Arc<Server>) -> String {
@@ -538,45 +539,27 @@ async fn a_server_that_has_reviewed_never_returns_to_setup_for_stale_model_tests
     };
     edit(format!("{yaml}# edited by hand\n"));
     assert_eq!(session_stage(server.clone()).await, "configure");
-    for (id, kind, status, expected) in [
-        ("a", "index", "complete", "configure"),
-        ("b", "review", "failed", "configure"),
-        ("c", "review", "complete", "done"),
-    ] {
-        let summary = serde_json::from_value(json!({
-            "id": id, "kind": kind, "repo": "owner/repo", "trigger": "manual",
-            "status": status, "queued_at": crate::timeutil::now_rfc3339(),
+    let job = |n: u32, kind: &str, status: &str, queued_at: &str| {
+        serde_json::from_value::<JobSummary>(json!({
+            "id": format!("{n:032x}"), "kind": kind, "repo": "owner/repo", "trigger": "manual",
+            "status": status, "queued_at": queued_at,
             "findings": {"total": 0, "high": 0, "medium": 0, "low": 0}
         }))
-        .unwrap();
-        server
-            .dashboard
-            .lock()
-            .await
-            .jobs
-            .insert(id.into(), summary);
-        assert_eq!(
-            session_stage(server.clone()).await,
-            expected,
-            "{kind} {status}"
-        );
-    }
-    // Pruning the job history does not undo it, even when nobody opened the
-    // dashboard since the review; nor does a restart.
-    std::fs::remove_file(data.path().join("setup-complete")).unwrap();
-    {
+        .unwrap()
+    };
+    let add = async |job: JobSummary| {
         let mut dashboard = server.dashboard.lock().await;
-        let mut newer = dashboard.jobs["a"].clone();
-        newer.queued_at = "2999-01-01T00:00:00Z".into();
-        for n in 0..500 {
-            newer.id = format!("{n:032x}");
-            dashboard.jobs.insert(newer.id.clone(), newer.clone());
-        }
-        for (id, new) in [("a", 501), ("b", 502), ("c", 503)] {
-            let mut job = dashboard.jobs.remove(id).unwrap();
-            job.id = format!("{new:032x}");
-            dashboard.jobs.insert(job.id.clone(), job);
-        }
+        dashboard.jobs.insert(job.id.clone(), job);
+    };
+    let old = "2020-01-01T00:00:00Z";
+    add(job(0, "index", "complete", old)).await;
+    add(job(1, "review", "failed", old)).await;
+    assert_eq!(session_stage(server.clone()).await, "configure");
+    // A completed review counts even if it was pruned before anyone opened the
+    // dashboard again, and after a restart.
+    add(job(2, "review", "complete", old)).await;
+    for n in 3..503 {
+        add(job(n, "index", "complete", "2999-01-01T00:00:00Z")).await;
     }
     server.prune_jobs().await.unwrap();
     assert!(

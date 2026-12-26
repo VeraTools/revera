@@ -166,7 +166,7 @@ async fn stage(server: &Server) -> &'static str {
             installations: dashboard.installations,
             health_generation: dashboard.health_generation,
             health_ok_mask: mask,
-            reviewed: has_reviewed(&dashboard),
+            reviewed: record_reviewed(&dashboard, &server.settings.data_dir),
             secrets_len: dashboard.secrets.len(),
             config_hash,
         }
