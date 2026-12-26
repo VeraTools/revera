@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- CLI config errors include the cause, such as the unknown field and the fields it could be.
+
 ## v0.16.1
 
 - The dashboard no longer sends administrators back to setup when a server that has already completed a review is restarted or reconfigured while a model connection test is stale or failing, for example while a provider is out of quota.

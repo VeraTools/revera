@@ -170,10 +170,10 @@ fn load_cfg_unvalidated(
     path: Option<&std::path::Path>,
     profile: Option<&str>,
 ) -> Result<(PathBuf, Config), String> {
-    let p = Config::find(path).map_err(|e| e.to_string())?;
-    let mut c = Config::load(&p).map_err(|e| e.to_string())?;
+    let p = Config::find(path).map_err(|e| format!("{e:#}"))?;
+    let mut c = Config::load(&p).map_err(|e| format!("{e:#}"))?;
     if let Some(pr) = profile {
-        c.apply_profile(pr).map_err(|e| e.to_string())?;
+        c.apply_profile(pr).map_err(|e| format!("{e:#}"))?;
     }
     Ok((p, c))
 }
@@ -322,7 +322,7 @@ pub async fn load_event_config(
         ),
     };
     if let Some(pr) = profile {
-        cfg.apply_profile(pr).map_err(|e| e.to_string())?;
+        cfg.apply_profile(pr).map_err(|e| format!("{e:#}"))?;
     }
     Ok((origin, cfg))
 }

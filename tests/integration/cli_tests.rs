@@ -594,3 +594,27 @@ fn event_mode_rejects_a_notes_file_inside_the_checkout() {
         );
     }
 }
+
+#[test]
+fn config_errors_name_the_cause() {
+    let repo = two_commit_repo();
+    let cfg = write_tmp(
+        "models:\n  investigator: {protocol: openai-chat, base_url: http://x, model: m, api_key_evn: K}\n",
+    );
+    for command in [&["review", "--base", "HEAD~1"][..], &["doctor"], &["index"]] {
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(command)
+            .arg("--config")
+            .arg(cfg.path())
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(1));
+        let text = String::from_utf8_lossy(&res.stdout) + String::from_utf8_lossy(&res.stderr);
+        assert!(
+            text.contains("unknown field `api_key_evn`, expected one of")
+                && text.contains("`api_key_env`"),
+            "{command:?}: {text}"
+        );
+    }
+}
