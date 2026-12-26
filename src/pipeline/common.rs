@@ -694,6 +694,8 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     // the investigator never sees diffs omitted by max_diff_bytes: that is
     // unchecked scope, not a clean result
     let mut coverage_gaps = policy_gaps;
+    // listed without making the run partial, like policy exclusions
+    coverage_gaps.extend(diff.opaque_changes());
     let omitted = diff.omitted_files(cfg.review.max_diff_bytes);
     if !omitted.is_empty() {
         partial_reasons.push(format!(
@@ -1377,6 +1379,42 @@ mod tests {
         assert_eq!(report.status, RunStatus::Partial);
         assert_eq!(report.coverage_gaps.len(), 1);
         assert!(!state.open_findings().is_empty());
+    }
+
+    #[tokio::test]
+    async fn binary_and_mode_only_changes_are_listed_and_stay_complete() {
+        let (dir, cfg, mut req) = carried_fixture();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        };
+        std::fs::write(dir.path().join("my lib.jar"), b"\0\x01").unwrap();
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "bug.rs"]);
+        git(&["commit", "-qm", "binary and mode"]);
+        git(&["checkout", "-q", "--", "."]);
+        req.base = "HEAD~1".into();
+        let PrepareOut::Ready(prep) = prepare(&cfg, &req, "baseline").await.unwrap() else {
+            panic!()
+        };
+        let (report, _) = finish(&cfg, prep, vec![], &[]).await.unwrap();
+        assert_eq!(report.status, RunStatus::Complete);
+        assert_eq!(
+            report.coverage_gaps,
+            ["`bug.rs` file mode change", "`my lib.jar` binary change"]
+        );
+        let md = &report.plan.summary_markdown;
+        assert!(
+            md.contains("- not checked: `my lib.jar` binary change"),
+            "{md}"
+        );
     }
 
     #[tokio::test]

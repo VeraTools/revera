@@ -38,6 +38,8 @@ pub struct FileDiff {
     pub new_path: String,
     pub status: FileStatus,
     pub hunks: Vec<Hunk>,
+    /// Kind of change the diff names without showing its content.
+    pub opaque: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -350,6 +352,25 @@ impl DiffSet {
             .filter(|(_, selected)| !selected)
             .map(|(f, _)| f.new_path.clone())
             .collect()
+    }
+
+    /// Coverage notes for files whose diff has no reviewable content.
+    pub fn opaque_changes(&self) -> Vec<String> {
+        const LISTED: usize = 20;
+        let mut notes: Vec<String> = self
+            .files
+            .iter()
+            .filter(|f| f.hunks.is_empty())
+            .filter_map(|f| {
+                let path = crate::report::public_code_span(&f.new_path);
+                Some(format!("{path} {}", f.opaque?))
+            })
+            .collect();
+        if notes.len() > LISTED {
+            let more = notes.split_off(LISTED).len();
+            notes.push(format!("{more} more binary or file mode change(s)"));
+        }
+        notes
     }
 
     const SMALL_OMIT_LIMIT: usize = 20;
@@ -852,6 +873,7 @@ pub fn parse_unified(text: &str) -> DiffSet {
                 new_path: b,
                 status: FileStatus::Modified,
                 hunks: vec![],
+                opaque: None,
             });
             rem_old = 0;
             rem_new = 0;
@@ -914,6 +936,14 @@ pub fn parse_unified(text: &str) -> DiffSet {
         }
         if line.starts_with("new file mode") {
             f.status = FileStatus::Added;
+            continue;
+        }
+        if line.starts_with("new mode ") {
+            f.opaque = Some("file mode change");
+            continue;
+        }
+        if line.starts_with("Binary files ") {
+            f.opaque = Some("binary change");
             continue;
         }
         if line.starts_with("deleted file mode") {

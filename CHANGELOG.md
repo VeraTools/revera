@@ -7,6 +7,7 @@
 - Repeated dry runs list the findings still open from earlier runs instead of only counting them.
 - `--out` is checked before the review starts, so an unusable path no longer costs a finished review.
 - Paths with spaces are read correctly for deleted, binary and mode-only changes.
+- Binary files and mode-only changes are listed as not checked. The review status is unchanged.
 
 ## v0.16.1
 
