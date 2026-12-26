@@ -887,8 +887,8 @@ Two settings may need an edit first:
 - `${VAR}` now expands only in string values. Write literal values for boolean
   and number settings such as `vera.enabled` and `budget.retries`.
 
-The image ships Vera 3.0.1. If your YAML sets `vera.version` explicitly, update
-it to `"3.0.1"`.
+The image ships Vera 3.1.0. If your YAML sets `vera.version` explicitly, update
+it to `"3.1.0"`.
 
 ### From 0.13.0 to 0.14.0
 
