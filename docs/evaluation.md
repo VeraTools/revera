@@ -13,6 +13,7 @@ names and configuration labels below identify the routes used for those runs.
 - [Held-out real bugs (2026-10-31, rerun 2026-11-02)](#recall-and-clean-commit-precision-on-held-out-real-bugs-2026-10-31) — 38-case SZZ evaluation across Python, Go, Rust, and TypeScript
 - [Bounded validator (2026-12-25)](#bounded-validator-2026-12-25) and [ideas not adopted (2026-12-26)](#ideas-that-were-not-adopted-2026-12-26)
 - [Fifteen public pull requests (2026-12-26)](#fifteen-public-pull-requests-2026-12-26) — what Revera reports on ordinary merged changes
+- [Spot check against open-code-review (2026-12-26)](#spot-check-against-open-code-review-2026-12-26) — 10 known bugs, same model
 - [Strategy and model comparisons](#strategy-and-retrieval-comparison-meta-muse-spark-on-every-route) — `baseline` vs `delegated` vs `panel`, Vera vs lexical, and model matrix
 - [Frozen-candidate harness](#frozen-candidate-harness) — replaying one candidate set across validators
 - [Opt-in web search](#opt-in-web-search) — paired Exa evaluation
@@ -614,6 +615,34 @@ Three limits:
   later fixed. The Redis one, an election timing bug, was a real miss. The Kafka gap
   was older than the pull request.
 - Merged pull requests had already been reviewed, so easy bugs were probably gone.
+
+## Spot check against open-code-review (2026-12-26)
+
+Revera v0.16.1 and [open-code-review](https://github.com/alibaba/open-code-review)
+1.15.2 each reviewed the same 10 commits with a known bug, once, with Claude Sonnet
+5.6 at medium effort in every role. The commits come from axum, echo, fastify,
+starlette and werkzeug, which Revera had not been evaluated on. The cases and
+their defects were written down before either tool ran. A separate model graded the findings without knowing
+which tool wrote them.
+
+| | Revera 0.16.1 | open-code-review 1.15.2 |
+|---|---|---|
+| Known defects reported | 10/10 (9 inline, 1 in the summary only) | 9/10 |
+| Findings shown | 38 (20 inline, 18 in the summary only) | 46 |
+| Other valid findings | 19 | 19 |
+| Other minor findings | 9 | 16 |
+| Other wrong findings | 0 | 0 |
+| Median time | 56.5 s | 51.7 s |
+| Input tokens (cached) | 1.50M (0.90M) | 1.32M (0.88M) |
+| Output tokens | 130k | 64k |
+| Estimated cost at list price | $2.89 | $1.83 |
+
+One defect in ten is within noise, so this does not show that either tool finds more
+bugs. open-code-review was cheaper and slightly faster. The cases were easy for both
+tools. We chose them and ran both tools ourselves, the model may have seen these
+public bugs in training, and no clean changes were included, so false alarms on
+bug-free code were not measured. A grader that finds nothing wrong in 84 findings
+may be too lenient.
 
 ## Opt-in web search
 
