@@ -9,6 +9,7 @@
 - Paths with spaces are read correctly for deleted, binary and mode-only changes.
 - Binary files and mode-only changes are listed as not checked. The review status is unchanged.
 - When one file has a diff larger than `review.max_diff_bytes`, validators receive the hunks around the cited lines instead of the whole file diff. Smaller diffs are sent as before.
+- When a diff exceeds `review.max_diff_bytes`, deleted files are omitted before surviving ones. Lockfiles and generated files still go first.
 
 ## v0.16.1
 

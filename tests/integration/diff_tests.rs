@@ -410,3 +410,25 @@ new mode 100755
         ]
     );
 }
+
+#[test]
+fn deleted_files_yield_the_budget_to_surviving_ones() {
+    let removed = "-old line\n".repeat(100);
+    let raw = format!(
+        "diff --git a/src/legacy.rs b/src/legacy.rs\ndeleted file mode 100644\n--- a/src/legacy.rs\n+++ /dev/null\n@@ -1,100 +0,0 @@\n{removed}\
+         diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+fn new() {{}}\n\
+         diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-old\n+new\n"
+    );
+    let d = parse_unified(&raw);
+    let whole = d.render();
+    // within budget the order and content do not change
+    assert_eq!(d.render_truncated(whole.len()), whole);
+    // lockfiles go first, then deleted source, then surviving source
+    assert_eq!(d.omitted_files(whole.len() - 1), ["Cargo.lock"]);
+    let limit = removed.len();
+    assert!(
+        d.omitted_files(limit)
+            .contains(&"src/legacy.rs".to_string())
+    );
+    assert!(d.render_truncated(limit).contains("+fn new() {}"));
+}

@@ -378,7 +378,12 @@ impl DiffSet {
 
     fn select_within(&self, max_bytes: usize) -> Vec<bool> {
         let mut order: Vec<_> = (0..self.files.len()).collect();
-        order.sort_by_key(|&i| file_priority(&self.files[i].new_path));
+        order.sort_by_key(|&i| {
+            let f = &self.files[i];
+            let priority = file_priority(&f.new_path);
+            let low_signal = priority == LOW_SIGNAL_PRIORITY;
+            (low_signal, f.status == FileStatus::Deleted, priority)
+        });
         let mut selected = vec![false; self.files.len()];
         let mut used = 0usize;
         for i in order {
@@ -556,6 +561,8 @@ impl DiffSet {
     }
 }
 
+const LOW_SIGNAL_PRIORITY: u8 = 4;
+
 /// Budget priority: source, tests, build/config, prose/guidance, then low-signal artifacts.
 fn file_priority(path: &str) -> u8 {
     let path = path.to_ascii_lowercase();
@@ -589,7 +596,7 @@ fn file_priority(path: &str) -> u8 {
         || name.ends_with("_pb2.py")
         || name.ends_with("_pb2_grpc.py")
     {
-        return 4;
+        return LOW_SIGNAL_PRIORITY;
     }
     let build_config = matches!(
         extension,
