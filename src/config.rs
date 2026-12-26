@@ -1088,7 +1088,10 @@ pub fn is_env_name(s: &str) -> bool {
 /// Shared policy for model credentials and dashboard-managed environment names.
 pub fn check_credential_env(what: &str, name: &str, github_env: &str) -> Result<()> {
     if !is_env_name(name) {
-        bail!("{what}: {name:?} is not a valid environment variable name");
+        // The value may be a pasted key, so don't echo it.
+        bail!(
+            "{what}: use the name of an environment variable (letters, digits and _), not the key itself"
+        );
     }
     if name == github_env || matches!(name, "GITHUB_TOKEN" | "ACTIONS_RUNTIME_TOKEN") {
         bail!("{what}: {name} is reserved for GitHub and cannot be sent to a model provider");

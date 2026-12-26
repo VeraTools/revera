@@ -8,6 +8,29 @@ fn write_tmp(yaml: &str) -> tempfile::NamedTempFile {
 }
 
 #[test]
+fn a_key_pasted_into_api_key_env_is_not_printed() {
+    let cfg = write_tmp(
+        "models:\n  investigator: {protocol: openai-chat, base_url: https://example.com/v1, model: m, api_key_env: sk-pasted-123}\n",
+    );
+    let repo = tempfile::tempdir().unwrap();
+    git(repo.path(), &["init", "-q"]);
+    for command in [&["doctor"][..], &["review", "--base", "HEAD"]] {
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(command)
+            .arg("--config")
+            .arg(cfg.path())
+            .output()
+            .unwrap();
+        let text = [res.stdout, res.stderr].concat();
+        let text = String::from_utf8_lossy(&text);
+        assert!(!res.status.success(), "{text}");
+        assert!(text.contains("api_key_env"), "{text}");
+        assert!(!text.contains("sk-pasted-123"), "{text}");
+    }
+}
+
+#[test]
 fn index_with_vera_disabled_is_a_noop() {
     // Indexing does not require valid review routes or their credentials.
     let cfg = write_tmp(

@@ -1041,6 +1041,13 @@ async fn doctor(
                     println!("{name}: FAIL — api_key_env not set for an HTTP route");
                     println!("  next: set api_key_env = \"YOUR_PROVIDER_KEY\" on the route");
                     ok = false;
+                } else if !crate::config::is_env_name(&env) {
+                    // The value may be a pasted key, so don't echo it.
+                    println!("{name}: FAIL — api_key_env is not an environment variable name");
+                    println!(
+                        "  next: set api_key_env to a name such as YOUR_PROVIDER_KEY and export the key under that name"
+                    );
+                    ok = false;
                 } else if crate::config::env_is_set(&env) {
                     println!(
                         "{name}: {} via {} (key env {env} set)",
