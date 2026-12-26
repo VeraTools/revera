@@ -4,6 +4,7 @@
 
 - The dashboard no longer sends administrators back to setup when a server that has already completed a review is restarted or reconfigured while a model connection test is stale or failing, for example while a provider is out of quota.
 - Turning **Use a different validator** off and on again keeps the validator's route instead of discarding it.
+- The fixer and the independent verifier receive each finding's ID with the finding, instead of having to match a separate list of IDs by position.
 
 ## v0.16.0
 

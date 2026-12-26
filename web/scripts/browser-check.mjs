@@ -456,6 +456,33 @@ async function checkReviewSettings() {
   await context.close();
 }
 
+async function checkSeparateValidatorSwitch() {
+  const { context, page } = await open('/settings?tab=advanced');
+  const editor = page.getByLabel('Review configuration YAML');
+  await editor.waitFor();
+  const route = (model) => `
+    protocol: openai-chat
+    base_url: https://api.example.com/v1
+    api_key_env: REVERA_MODEL_API_KEY
+    model: ${model}`;
+  await editor.fill(`models:
+  investigator:${route('primary-model')}
+  # Keep the validator comment
+  validator:${route('kept-validator')}
+`);
+  await page.getByRole('tab', { name: 'Models', exact: true }).click();
+  const toggle = page
+    .locator('section[aria-label="validator"]')
+    .getByLabel('Use a different validator model', { exact: true });
+  await toggle.click();
+  assert.equal(await page.locator('#model-validator-name').count(), 0);
+  await toggle.click();
+  assert.equal(await page.locator('#model-validator-name').inputValue(), 'kept-validator');
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  assert.match(await editor.inputValue(), /# Keep the validator comment\n\s+validator:/);
+  await context.close();
+}
+
 async function checkFallbacksAndWebSearch() {
   const { context, page } = await open('/settings?tab=advanced');
   const editor = page.getByLabel('Review configuration YAML');
@@ -498,13 +525,6 @@ web_search:
   );
   await validator.getByLabel('Remove fallback 2', { exact: true }).click();
   await validator.getByLabel('Remove fallback 1', { exact: true }).click();
-  // Switching the separate validator off and on again keeps its route.
-  const separateSwitch = validator.getByLabel('Use a different validator model', { exact: true });
-  await page.locator('#model-validator-name').fill('kept-validator');
-  await separateSwitch.click();
-  assert.equal(await page.locator('#model-validator-name').count(), 0);
-  await separateSwitch.click();
-  assert.equal(await page.locator('#model-validator-name').inputValue(), 'kept-validator');
   assert.equal(
     await validator.locator('.fallback-route').count(),
     0,
@@ -1485,7 +1505,8 @@ try {
   if (!emptyYaml && !process.argv.includes('--screenshots-only'))
     await checkEmbeddingTuningSwitch();
   if (!process.argv.includes('--screenshots-only')) await checkWizardReranker();
-  if (!process.argv.includes('--screenshots-only')) await checkFallbacksAndWebSearch();
+  if (!process.argv.includes('--screenshots-only')) await checkSeparateValidatorSwitch();
+  await checkFallbacksAndWebSearch();
   if (!emptyYaml && !process.argv.includes('--checks-only')) {
     for (const scheme of ['light', 'dark']) {
       await shot(

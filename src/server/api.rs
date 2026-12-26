@@ -191,7 +191,7 @@ fn has_reviewed(dashboard: &super::dashboard::Dashboard) -> bool {
     dashboard
         .jobs
         .values()
-        .any(|job| job.kind != "index" && job.status == "complete")
+        .any(|job| job.kind == "review" && job.status == "complete")
 }
 
 async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {

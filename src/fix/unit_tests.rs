@@ -764,6 +764,10 @@ impl ModelClient for CarriedContextClient {
             .unwrap();
         assert!(user.contains("reported at an earlier commit; line numbers may have moved"));
         assert!(user.contains(&format!("\"carried_ids\":[\"{}\"]", finding().id())));
+        assert!(
+            user.contains(&format!("\"id\":\"{}\"", finding().id())),
+            "{user}"
+        );
         for expected in [
             "Addition subtracts",
             "add(2,3)",

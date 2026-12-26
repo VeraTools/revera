@@ -40,7 +40,7 @@ export class ConfigDocument {
   // so switching back to the API before reloading keeps it.
   private stashedTuning: Pair[] = [];
   // The validator route set aside while the validator inherits the investigator.
-  private stashedValidator: unknown;
+  private stashedValidator?: Pair;
   yaml = $state('');
   errors = $state<string[]>([]);
   constructor(yaml: string) {
@@ -185,12 +185,16 @@ export class ConfigDocument {
   setSeparateValidator(enabled: boolean) {
     if (this.errors.length) return;
     const path = ['models', 'validator'];
+    const models = this.document.getIn(['models']);
+    if (!isMap(models)) return;
     if (!enabled) {
-      if (!this.has(path)) return;
-      this.stashedValidator = this.document.getIn(path, true);
+      // Keep the whole pair, so comments on the key survive too.
+      const pair = models.items.find((p) => isScalar(p.key) && p.key.value === 'validator');
+      if (!pair) return;
+      this.stashedValidator = pair;
       this.remove(path);
     } else if (this.stashedValidator && !this.has(path)) {
-      this.document.setIn(path, this.stashedValidator);
+      models.items.push(this.stashedValidator);
       this.stashedValidator = undefined;
       this.yaml = this.document.toString();
       this.revision++;
