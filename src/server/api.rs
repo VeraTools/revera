@@ -181,6 +181,9 @@ async fn stage(server: &Server) -> &'static str {
     computed
 }
 
+/// Present in the data directory once this server has completed a review.
+const REVIEWED_MARKER: &str = "setup-complete";
+
 /// A server that has finished a review is past setup. Connection tests go stale
 /// on every config or key edit and fail while a provider is down or out of
 /// quota; neither may lock an administrator out of the dashboard.
@@ -222,7 +225,18 @@ async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
             return "configure";
         }
     }
+    let marker = server.settings.data_dir.join(REVIEWED_MARKER);
+    if marker.exists() {
+        return "done";
+    }
     if has_reviewed(&dashboard) {
+        // Job history is pruned, so remember this separately. A failed write
+        // is retried while the history still has a completed review.
+        if let Err(error) =
+            crate::fsutil::write_atomic_in(&server.settings.data_dir, REVIEWED_MARKER, b"")
+        {
+            tracing::warn!("could not record completed setup: {error:#}");
+        }
         return "done";
     }
     if roles.iter().any(|role| {

@@ -561,6 +561,13 @@ async fn a_server_that_has_reviewed_never_returns_to_setup_for_stale_model_tests
             "{kind} {status}"
         );
     }
+    // Pruning the job history does not undo it, nor does a restart.
+    server.dashboard.lock().await.jobs.clear();
+    assert_eq!(session_stage(server.clone()).await, "done");
+    assert_eq!(
+        session_stage(restart(data.path(), &mock).await).await,
+        "done"
+    );
     // A configuration that cannot run still needs repair.
     edit("models: [".into());
     assert_eq!(session_stage(server).await, "configure");

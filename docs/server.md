@@ -822,6 +822,7 @@ selects keyed REST. Store keys in the dashboard or server environment, never YAM
 /data/session-epochs.json     per-login session revocations
 /data/bootstrap-admin         first-admin bootstrap marker (0600)
 /data/setup-token             setup token (0600; deleted after setup)
+/data/setup-complete          marker: this server has completed a review
 /data/playbook/               operator reviewer method and skill overrides
 /data/seen.json               reconciliation checkpoints
 /data/mentions.json           recent @mention dedupe records (up to 4096)
