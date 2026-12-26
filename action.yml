@@ -1,7 +1,7 @@
 name: Revera PR Review
 # PR consumers must check out pull_request.head.sha so tools read the PR head tree.
 # Push, schedule and workflow_dispatch runs build or refresh the checkout's index.
-description: "AI code review for pull requests: a second model re-checks every finding before it posts. Any model provider; App or Action."
+description: "AI review for pull requests. Each finding is re-checked in a fresh conversation before it posts. Use any model provider."
 branding:
   icon: search
   color: purple
