@@ -252,6 +252,23 @@ impl RunReport {
     }
 }
 
+/// Terminal text of each accepted finding in a local review, which has no
+/// inline comments to carry it.
+pub fn details_section(report: &RunReport) -> String {
+    let mut out = String::new();
+    for f in report.findings.iter().filter(|f| is_publishable(f)) {
+        let body = finding_body(f);
+        let marker = format!("\n<!-- revera-id:{} -->", f.id());
+        out.push_str(&format!(
+            "\n### {}:{}\n\n{}\n",
+            public_code_span(&f.file),
+            f.start_line,
+            body.strip_suffix(&marker).unwrap_or(&body).trim_end()
+        ));
+    }
+    out
+}
+
 /// Terminal list of the carried findings a dry-run summary only counts. On
 /// GitHub the publisher's open-findings index names them.
 pub fn carried_section(report: &RunReport) -> String {

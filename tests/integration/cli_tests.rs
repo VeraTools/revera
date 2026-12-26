@@ -1029,6 +1029,10 @@ fn repeated_dry_runs_list_the_findings_still_open() {
             .unwrap();
         let text = String::from_utf8(res.stdout).unwrap();
         assert_eq!(text.contains("carried forward"), run == "reused", "{text}");
+        // Only the run that found them prints the findings in full.
+        let details = text.matches("b - 1 can be zero").count();
+        assert_eq!(details, if run == "first" { 2 } else { 0 }, "{text}");
+        assert!(!text.contains("revera-id:"), "{text}");
         for entry in [
             "- **[high]** `src/lib.rs`:2 — division by zero\n",
             "- **[low]** `src/lib.rs`:2 — misleading divisor\n",

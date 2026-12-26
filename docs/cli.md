@@ -61,7 +61,7 @@ the models and prints the publication plan, but posts nothing to GitHub.
      --config revera.yaml --publish dry-run --out report.json
    ```
 
-   Replace `origin/main` if your base branch has another name. The checked-out
+   The terminal shows each accepted finding in full. Replace `origin/main` if your base branch has another name. The checked-out
    tree must match the reviewed head.
 
 ## Profiles and reports
