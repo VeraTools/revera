@@ -139,6 +139,22 @@ async fn cited_code(tb: &ToolBox, cand: &Finding) -> String {
     out
 }
 
+/// The file's whole diff, or above `max_bytes` only the hunks around the lines
+/// the candidate cites: the investigator can reach a file of any size.
+fn bounded_excerpt(diff: &DiffSet, cand: &Finding, full: &Arc<str>, max_bytes: usize) -> Arc<str> {
+    if full.len() <= max_bytes {
+        return full.clone();
+    }
+    let mut lines = vec![cand.start_line];
+    let evidence = cand.supporting_evidence.iter();
+    for e in evidence.filter(|e| e.path == cand.file) {
+        if !lines.contains(&e.start_line) && lines.len() < CITED_RANGES {
+            lines.push(e.start_line);
+        }
+    }
+    Arc::from(diff.excerpt_around(&cand.file, &lines, max_bytes))
+}
+
 /// Run one fresh-context validator agent per candidate, bounded by a
 /// concurrency semaphore. Failures mark the candidate uncertain; returns
 /// Some(partial_reason) when any candidate could not be conclusively validated.
@@ -195,7 +211,8 @@ pub async fn validate_candidates(
             } else {
                 class_checklist(&cfg.playbook, &c.category)
             };
-            let excerpt = excerpts[c.file.as_str()].clone();
+            let full = &excerpts[c.file.as_str()];
+            let excerpt = bounded_excerpt(diff, c, full, cfg.review.max_diff_bytes);
             let cache_key = super::cache_key_from_fingerprint(&fingerprint, role, Some(&c.file));
             (i, c.clone(), c.id(), excerpt, checklist, cache_key)
         })
@@ -522,6 +539,49 @@ pub fn recheck_prompt() -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn oversized_excerpt_keeps_only_the_cited_hunks() {
+        let hunk = |start: u32| {
+            let lines: String = (start..start + 100)
+                .map(|n| format!("+line {n} {}\n", "x".repeat(50)))
+                .collect();
+            format!("@@ -{start},0 +{start},100 @@\n{lines}")
+        };
+        let hunks: String = (0..20).map(|i| hunk(i * 1000 + 1)).collect();
+        let diff = crate::diff::parse_unified(&format!(
+            "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n{hunks}"
+        ));
+        let cand: crate::findings::Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "high", "file": "a.rs", "start_line": 5050,
+            "title": "t", "claim": "c", "supporting_evidence": [
+                {"path": "a.rs", "start_line": 5051, "end_line": 5051, "note": ""},
+                {"path": "a.rs", "start_line": 9010, "end_line": 9010, "note": ""},
+                {"path": "other.rs", "start_line": 12010, "end_line": 12010, "note": ""}
+            ]
+        }))
+        .unwrap();
+        let full = std::sync::Arc::from(diff.file_excerpt("a.rs"));
+        let at_limit = super::bounded_excerpt(&diff, &cand, &full, full.len());
+        assert_eq!(at_limit, full);
+
+        let max = 40_000;
+        assert!(full.len() > max);
+        let bounded = super::bounded_excerpt(&diff, &cand, &full, max);
+        assert!(bounded.len() < max, "{}", bounded.len());
+        for (line, shown) in [(5050, 1), (9010, 1), (12010, 0), (1, 0)] {
+            assert_eq!(
+                bounded.matches(&format!(" line {line} ")).count(),
+                shown,
+                "{line}"
+            );
+        }
+
+        // one huge hunk is cut to a window around the cited line
+        let bounded = super::bounded_excerpt(&diff, &cand, &full, 3_000);
+        assert!(bounded.len() < 3_500, "{}", bounded.len());
+        assert!(bounded.contains(" line 5050 ") && bounded.contains(" line 9010 "));
+    }
+
     #[test]
     fn verdict_check_refuses_a_verdict_without_its_status() {
         let err = super::verdict_terminal_check(&serde_json::json!({"verdict": "accepted"}))

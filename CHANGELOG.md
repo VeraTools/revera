@@ -8,6 +8,7 @@
 - `--out` is checked before the review starts, so an unusable path no longer costs a finished review.
 - Paths with spaces are read correctly for deleted, binary and mode-only changes.
 - Binary files and mode-only changes are listed as not checked. The review status is unchanged.
+- When one file has a diff larger than `review.max_diff_bytes`, validators receive the hunks around the cited lines instead of the whole file diff. Smaller diffs are sent as before.
 
 ## v0.16.1
 

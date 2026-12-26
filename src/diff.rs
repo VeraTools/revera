@@ -535,6 +535,25 @@ impl DiffSet {
             .map(Self::render_file)
             .collect()
     }
+
+    /// Bounded stand-in for a `file_excerpt` too large to send: the hunks
+    /// around `lines` (head side), each with an equal share of `max_bytes`.
+    pub fn excerpt_around(&self, path: &str, lines: &[u32], max_bytes: usize) -> String {
+        let share = max_bytes / lines.len().max(1);
+        let mut parts: Vec<String> = vec![];
+        for &line in lines {
+            let part = self
+                .diff_context_bounded(path, line, share)
+                .unwrap_or_else(|e| e);
+            if !parts.contains(&part) {
+                parts.push(part);
+            }
+        }
+        format!(
+            "[file diff too large to show whole; only the hunks around the cited lines follow, others are available through diff_context]\n{}",
+            parts.join("\n")
+        )
+    }
 }
 
 /// Budget priority: source, tests, build/config, prose/guidance, then low-signal artifacts.
