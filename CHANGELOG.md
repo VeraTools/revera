@@ -7,7 +7,7 @@
 - Repeated dry runs list the findings still open from earlier runs instead of only counting them.
 - `--out` is checked before the review starts, so an unusable path no longer costs a finished review.
 - Paths with spaces are read correctly for deleted, binary and mode-only changes.
-- A key pasted into `api_key_env` is no longer printed by `doctor` or in errors.
+- When `api_key_env` or `github.token_env` is not a valid variable name, such as a pasted `sk-...` key, `doctor` and errors no longer print it.
 - Binary files and mode-only changes are listed as not checked. The review status is unchanged.
 - When one file has a diff larger than `review.max_diff_bytes`, validators receive the hunks around the cited lines instead of the whole file diff. Smaller diffs are sent as before.
 - When a diff exceeds `review.max_diff_bytes`, deleted files are omitted before surviving ones. Lockfiles and generated files still go first.

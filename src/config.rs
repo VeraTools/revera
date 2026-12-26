@@ -1542,7 +1542,10 @@ impl Config {
         let check_env =
             |what: &str, env: &str| -> Result<()> { check_credential_env(what, env, gh) };
         if !is_env_name(gh) {
-            bail!("github.token_env: {gh:?} is not a valid environment variable name");
+            // The value may be a pasted token, so don't echo it.
+            bail!(
+                "github.token_env: use the name of an environment variable (letters, digits and _), not the token itself"
+            );
         }
         if self.web_search.enabled && !self.web_search.api_key_env.is_empty() {
             check_env("web_search.api_key_env", &self.web_search.api_key_env)?;
