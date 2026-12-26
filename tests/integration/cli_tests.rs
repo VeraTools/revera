@@ -722,3 +722,49 @@ fn repeated_dry_runs_list_the_findings_still_open() {
         }
     }
 }
+
+#[test]
+fn unusable_out_path_is_rejected_before_any_model_call() {
+    let repo = two_commit_repo();
+    let w = tempfile::tempdir().unwrap();
+    std::fs::write(w.path().join("s.json"), r#"{"roles": {}}"#).unwrap();
+    std::fs::write(w.path().join("file"), "").unwrap();
+    let cfg = w.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "vera: {{enabled: false}}\nmodels:\n  investigator: {{protocol: scripted, script: \"{}\", model: i}}\n",
+            w.path().join("s.json").display()
+        ),
+    )
+    .unwrap();
+    let review = |out: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(["review", "--base", "HEAD~1", "--config"])
+            .arg(&cfg)
+            .arg("--out")
+            .arg(out)
+            .output()
+            .unwrap()
+    };
+    for out in [
+        std::path::PathBuf::from("../r.json"),
+        w.path().join("file/r.json"),
+        w.path().to_path_buf(),
+        "/proc/r.json".into(),
+    ] {
+        let res = review(&out);
+        assert_eq!(res.status.code(), Some(1), "{}", out.display());
+        let err = String::from_utf8_lossy(&res.stderr);
+        assert!(err.contains("error: cannot write"), "{err}");
+        // no review ran: nothing printed, no state recorded
+        assert!(res.stdout.is_empty());
+        assert!(!repo.path().join(".revera").exists());
+    }
+    let out = w.path().join("new/r.json");
+    review(&out);
+    assert!(out.is_file());
+    let left: Vec<_> = std::fs::read_dir(out.parent().unwrap()).unwrap().collect();
+    assert_eq!(left.len(), 1, "{left:?}");
+}

@@ -732,6 +732,20 @@ async fn review(a: ReviewArgs) -> i32 {
         }
     };
 
+    let out = a
+        .out
+        .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
+    if crate::git::is_repo(&repo).await
+        && let Err(e) = crate::fsutil::check_output(&repo, &out)
+    {
+        eprintln!(
+            "error: cannot write {}: {}",
+            out.display(),
+            crate::redact::diagnostic(&format!("{e:#}"))
+        );
+        return 1;
+    }
+
     let req = ReviewRequest {
         repo: a.repo.clone(),
         base,
@@ -819,9 +833,6 @@ async fn review(a: ReviewArgs) -> i32 {
             if publish == PublishMode::DryRun {
                 print!("{}", crate::report::carried_section(&report));
             }
-            let out = a
-                .out
-                .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
             if let Err(e) = write_report(&repo, &out, &report) {
                 eprintln!(
                     "error: cannot write {}: {}",
