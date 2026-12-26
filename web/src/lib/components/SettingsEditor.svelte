@@ -669,7 +669,10 @@
         <div class="section-heading">
           <div>
             <h2>Review limits</h2>
-            <p>A limit stops the affected stage and marks the review partial.</p>
+            <p>
+              A limit stops the affected stage and marks the review partial, or failed if no model
+              call succeeded.
+            </p>
             <p>
               {#if config.get(['profiles', 'quick'], null) !== null}Quick uses the <code>
                   quick
