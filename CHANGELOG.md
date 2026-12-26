@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.16.1
 
 - The dashboard no longer sends administrators back to setup when a server that has already completed a review is restarted or reconfigured while a model connection test is stale or failing, for example while a provider is out of quota.
 - Turning **Use a different validator** off and on again keeps the validator's route instead of discarding it.
