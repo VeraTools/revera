@@ -527,3 +527,41 @@ async fn failed_index_preserves_pushed_at_and_next_reconcile_retries() {
         assert_eq!(retry.repo.pushed_at, current.repo.pushed_at);
     }
 }
+
+#[tokio::test]
+async fn a_server_that_has_reviewed_never_returns_to_setup_for_stale_model_tests() {
+    let mock = MockServer::start().await;
+    let (data, server) = complete_setup(&mock).await;
+    let yaml = std::fs::read_to_string(data.path().join("revera.yaml")).unwrap();
+    let edit = |text: String| {
+        crate::fsutil::write_atomic_in(data.path(), "revera.yaml", text.as_bytes()).unwrap();
+    };
+    edit(format!("{yaml}# edited by hand\n"));
+    assert_eq!(session_stage(server.clone()).await, "configure");
+    for (id, kind, status, expected) in [
+        ("a", "index", "complete", "configure"),
+        ("b", "review", "failed", "configure"),
+        ("c", "review", "complete", "done"),
+    ] {
+        let summary = serde_json::from_value(json!({
+            "id": id, "kind": kind, "repo": "owner/repo", "trigger": "manual",
+            "status": status, "queued_at": crate::timeutil::now_rfc3339(),
+            "findings": {"total": 0, "high": 0, "medium": 0, "low": 0}
+        }))
+        .unwrap();
+        server
+            .dashboard
+            .lock()
+            .await
+            .jobs
+            .insert(id.into(), summary);
+        assert_eq!(
+            session_stage(server.clone()).await,
+            expected,
+            "{kind} {status}"
+        );
+    }
+    // A configuration that cannot run still needs repair.
+    edit("models: [".into());
+    assert_eq!(session_stage(server).await, "configure");
+}

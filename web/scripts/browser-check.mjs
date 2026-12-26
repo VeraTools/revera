@@ -498,6 +498,13 @@ web_search:
   );
   await validator.getByLabel('Remove fallback 2', { exact: true }).click();
   await validator.getByLabel('Remove fallback 1', { exact: true }).click();
+  // Switching the separate validator off and on again keeps its route.
+  const separateSwitch = validator.getByLabel('Use a different validator model', { exact: true });
+  await page.locator('#model-validator-name').fill('kept-validator');
+  await separateSwitch.click();
+  assert.equal(await page.locator('#model-validator-name').count(), 0);
+  await separateSwitch.click();
+  assert.equal(await page.locator('#model-validator-name').inputValue(), 'kept-validator');
   assert.equal(
     await validator.locator('.fallback-route').count(),
     0,

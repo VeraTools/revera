@@ -120,6 +120,7 @@ pub(super) struct StageKey {
     installations: usize,
     health_generation: u64,
     health_ok_mask: u8,
+    reviewed: bool,
     secrets_len: usize,
     config_hash: Option<[u8; 32]>,
 }
@@ -165,6 +166,7 @@ async fn stage(server: &Server) -> &'static str {
             installations: dashboard.installations,
             health_generation: dashboard.health_generation,
             health_ok_mask: mask,
+            reviewed: has_reviewed(&dashboard),
             secrets_len: dashboard.secrets.len(),
             config_hash,
         }
@@ -177,6 +179,16 @@ async fn stage(server: &Server) -> &'static str {
     let computed = compute_stage(server, yaml.as_deref()).await;
     *server.stage_cache.lock().await = Some((key, computed));
     computed
+}
+
+/// A server that has finished a review is past setup. Connection tests go stale
+/// on every config or key edit and fail while a provider is down or out of
+/// quota; neither may lock an administrator out of the dashboard.
+fn has_reviewed(dashboard: &super::dashboard::Dashboard) -> bool {
+    dashboard
+        .jobs
+        .values()
+        .any(|job| job.kind != "index" && job.status == "complete")
 }
 
 async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
@@ -209,6 +221,9 @@ async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
         {
             return "configure";
         }
+    }
+    if has_reviewed(&dashboard) {
+        return "done";
     }
     if roles.iter().any(|role| {
         dashboard

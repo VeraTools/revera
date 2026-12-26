@@ -291,7 +291,7 @@
   }
   function setSeparateValidator(enabled: boolean) {
     separateValidator = enabled;
-    if (!enabled) config!.remove(['models', 'validator']);
+    config!.setSeparateValidator(enabled);
   }
   function connectionLabel(role: Role) {
     const result = tests[role];
