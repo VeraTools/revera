@@ -3,12 +3,13 @@
 
 def mean_seconds(durations):
     """Average duration in seconds; 0.0 when there are no reviews."""
-    return sum(durations) / len(durations)
+    count = len(durations)
+    return sum(durations) / count if count else 0.0
 
 
 def slowest(durations, count):
     """The `count` longest durations, longest first."""
-    return sorted(durations)[:count]
+    return sorted(durations, reverse=True)[:count]
 
 
 def summary(durations):
