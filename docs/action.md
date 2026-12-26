@@ -52,6 +52,8 @@ For a dashboard and mention commands, use the [self-hosted GitHub App](server.md
 4. Merge both files into the default branch, then open a PR from a branch
    in the repository. Review configuration comes from the PR's base commit,
    so a PR cannot change the endpoints or credential names its own review uses.
+   If you add the files through a PR, the check on that PR fails because the
+   base has no `revera.yaml` yet. Later PRs work.
 
 Keep the explicit head checkout: GitHub's default merge ref is not the tree
 Revera reviews. Findings are posted inline when they sit on diff lines and

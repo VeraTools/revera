@@ -1068,3 +1068,18 @@ Dashboard API writes require an administrator session and CSRF token.
 | Partial or failed review | Provider, budget, key name, or fork skip | Open the redacted job log in **Reviews** and inspect stop reason, key names, and endpoints. |
 | Vera retrieval failure | Missing `vera` binary, missing key (for `backend: api`), or shared `vera.home` | Confirm `vera` is on `PATH`, embedding keys are set (for `backend: api`), and never share `vera.home`/`REVERA_VERA_HOME` across concurrent repos. |
 | Webhook 401 | Signature mismatch, proxy body rewrite, or wrong `app.json` | Check webhook secret, reverse-proxy raw body forwarding, and that `/data/app.json` matches this App. |
+
+## Uninstall
+
+Delete the GitHub App in its GitHub settings (**Advanced → Delete GitHub
+App**), then remove the container, its image and its data:
+
+```sh
+podman rm -f revera
+podman rmi ghcr.io/veratools/revera:0
+podman unshare rm -r data
+```
+
+The data directory belongs to the container's user, so a plain `rm` fails
+under rootless Podman. With Docker, use `sudo rm -r data`. Deleting it removes
+the App credentials, saved model keys and review history.

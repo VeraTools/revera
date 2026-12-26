@@ -5,10 +5,20 @@ the models and prints the publication plan, but posts nothing to GitHub.
 
 ## Quickstart
 
-1. Download the archive for your Linux architecture from
-   [releases](https://github.com/VeraTools/revera/releases), verify it against
-   the matching `.sha256` file, and put the extracted `revera` on `PATH`.
-   If you have Rust installed, you can build from source instead:
+1. Install the binary on Linux (x86_64 or arm64):
+
+   ```sh
+   cd "$(mktemp -d)"
+   f=revera-$(uname -m)-unknown-linux-musl.tar.gz
+   url=https://github.com/VeraTools/revera/releases/latest/download
+   curl -fsSLO "$url/$f" -O "$url/$f.sha256"
+   sha256sum -c "$f.sha256" && tar xzf "$f"
+   install -Dm755 "$(find . -name revera -type f)" ~/.local/bin/revera
+   revera --version
+   ```
+
+   `~/.local/bin` must be on your `PATH`. With Rust installed, you can build
+   from source on any platform instead:
 
    ```sh
    cargo install --git https://github.com/VeraTools/revera
@@ -38,7 +48,9 @@ the models and prints the publication plan, but posts nothing to GitHub.
    ```
 
    Doctor checks configuration and required credentials without calling your
-   provider. Passing it does not prove that the endpoint or key works.
+   provider. Passing it does not prove that the endpoint or key works. If the
+   first review says the model or endpoint was not found, check that `base_url`
+   includes the version path, usually `/v1`.
 4. Add the [local ignore rules](#local-files-and-retrieval), commit the changes
    you want reviewed and ensure the working tree is clean. Fetch the base
    branch, then review:
@@ -110,3 +122,8 @@ not acceptable.
 To publish reviews, use the [Action](action.md) or [GitHub App](server.md).
 The [configuration reference](configuration.md#command-line) lists common
 commands. Run `revera --help` or `revera review --help` for all available flags.
+
+## Uninstall
+
+Delete the binary (`rm ~/.local/bin/revera`, or `cargo uninstall revera`) and,
+in each reviewed repository, `revera.yaml`, `.revera/` and `.vera/`.
