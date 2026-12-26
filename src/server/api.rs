@@ -194,6 +194,25 @@ fn has_reviewed(dashboard: &super::dashboard::Dashboard) -> bool {
         .any(|job| job.kind == "review" && job.status == "complete")
 }
 
+/// Whether this server ever completed a review. Job history is pruned, so the
+/// answer is kept in the data directory. A failed write is retried while the
+/// history still has a completed review.
+pub(super) fn record_reviewed(
+    dashboard: &super::dashboard::Dashboard,
+    data_dir: &std::path::Path,
+) -> bool {
+    if data_dir.join(REVIEWED_MARKER).exists() {
+        return true;
+    }
+    if !has_reviewed(dashboard) {
+        return false;
+    }
+    if let Err(error) = crate::fsutil::write_atomic_in(data_dir, REVIEWED_MARKER, b"") {
+        tracing::warn!("could not record completed setup: {error:#}");
+    }
+    true
+}
+
 async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
     let Some(yaml) = yaml else {
         return "configure";
@@ -225,18 +244,7 @@ async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
             return "configure";
         }
     }
-    let marker = server.settings.data_dir.join(REVIEWED_MARKER);
-    if marker.exists() {
-        return "done";
-    }
-    if has_reviewed(&dashboard) {
-        // Job history is pruned, so remember this separately. A failed write
-        // is retried while the history still has a completed review.
-        if let Err(error) =
-            crate::fsutil::write_atomic_in(&server.settings.data_dir, REVIEWED_MARKER, b"")
-        {
-            tracing::warn!("could not record completed setup: {error:#}");
-        }
+    if record_reviewed(&dashboard, &server.settings.data_dir) {
         return "done";
     }
     if roles.iter().any(|role| {
