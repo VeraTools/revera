@@ -498,6 +498,44 @@ about false accepts. The end-to-end comparison is a single run per arm, and
 each arm's investigator proposed its own candidates. The cost saving is
 small, because the investigator accounts for most of the spend.
 
+## Validator ideas that were not adopted (2026-12-26)
+
+Both replays used real candidates from earlier reviews, Claude Haiku 5.5 at
+`xhigh`, and one interleaved run per arm. No candidate has a verified ground
+truth, so these numbers compare verdicts, not accuracy.
+
+**A second, deeper pass for uncertain findings.** 22 findings (18 reviews)
+that ended `uncertain` were validated again with 12 and with 50 tool calls:
+
+| | 12 calls | 50 calls |
+|---|---|---|
+| Accepted / rejected / uncertain | 12 / 4 / 6 | 15 / 3 / 4 |
+| Validation time per review, mean | 46 s | 53 s |
+| Requests, total | 88 | 101 |
+| Prompt and completion tokens, total | 2.24M | 2.83M |
+
+Repeating the same check with the same limit already settled 16 of the 22, and
+the two arms disagreed on 7. The extra calls mostly drew a new verdict for
+findings that depend on facts outside the repository. A second pass would
+publish more unproven findings, so an uncertain finding stays unpublished.
+
+**One validator conversation for several findings in the same file.** 93
+candidates (20 reviews), up to four per conversation:
+
+| | One per finding | Grouped by file |
+|---|---|---|
+| Validation time per review, mean | 82 s | 90 s |
+| Requests, total | 359 | 144 |
+| Prompt tokens, total | 11.4M | 6.4M |
+| Completion tokens, total | 0.88M | 0.57M |
+| Same verdict as the original review | 77/93 | 79/93 |
+
+The arms disagreed on 13 of 93 verdicts, no more than either disagreed with
+the original review. Grouping saves tokens but not time, and it gives up the
+independent conversation per finding: one failed model request in an earlier
+attempt left four findings without a verdict at once. v0.16.1 therefore still
+validates each finding on its own.
+
 ## Opt-in web search
 
 One paired run on five synthetic public cases used GLM `glm-5.3` as investigator
