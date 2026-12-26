@@ -1563,7 +1563,10 @@ async fn finish_summary(
         "failed"
     };
     let reason = report.and_then(|r| r["reason"].as_str()).map(str::to_owned);
-    let reason = if status == "failed" {
+    // a review that failed on its model calls wrote a report that says why;
+    // any other failure left only the job log
+    let reported = report.is_some_and(|r| r["status"] == "failed") && reason.is_some();
+    let reason = if status == "failed" && !reported {
         Some(
             log_reason
                 .map(str::to_owned)
