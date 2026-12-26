@@ -17,8 +17,8 @@ the models and prints the publication plan, but posts nothing to GitHub.
    revera --version
    ```
 
-   `~/.local/bin` must be on your `PATH`. With Rust installed, you can build
-   from source on any platform instead:
+   `~/.local/bin` must be on your `PATH`, and Revera needs `git`. With Rust
+   1.89 or newer you can build from source instead. Only Linux is tested in CI:
 
    ```sh
    cargo install --git https://github.com/VeraTools/revera
@@ -52,8 +52,8 @@ the models and prints the publication plan, but posts nothing to GitHub.
    first review says the model or endpoint was not found, check that `base_url`
    includes the version path, usually `/v1`.
 4. Add the [local ignore rules](#local-files-and-retrieval), commit the changes
-   you want reviewed and ensure the working tree is clean. Fetch the base
-   branch, then review:
+   you want reviewed. Revera refuses to run while tracked files have
+   uncommitted changes. Fetch the base branch, then review:
 
    ```sh
    git fetch origin main
@@ -62,7 +62,7 @@ the models and prints the publication plan, but posts nothing to GitHub.
    ```
 
    Replace `origin/main` if your base branch has another name. The checked-out
-   tree must match the reviewed head; uncommitted edits are not reviewed.
+   tree must match the reviewed head.
 
 ## Profiles and reports
 
@@ -73,7 +73,8 @@ can override them. See [profiles](configuration.md#profiles).
 The CLI exits `0` for `complete`, `2` for `partial`, and another code for
 failure. A partial review with no findings is not a clean verdict. The JSON
 report includes stop reasons, coverage gaps, findings, timing and model usage.
-Without `--out`, it is written to `.revera/last-report.json`.
+Without `--out`, it is written to `.revera/last-report.json`. An `--out` path
+that cannot be written is rejected before any model call.
 
 The report's `findings` list can contain rejected or uncertain candidates as
 well as accepted findings. Check `validation_status`; only `accepted` findings
@@ -82,6 +83,7 @@ tested patch. See [finding details](how-it-works.md#findings).
 The separate `carried` list contains previously published findings still open
 from earlier reviews, excluding this run's findings. It keeps instructions and
 fix requests available without changing accepted counts or posting them again.
+A repeated dry run also prints them under **Still open from earlier runs**.
 
 An identical completed review can be reused. Add `--force` to run it again.
 
@@ -126,4 +128,6 @@ commands. Run `revera --help` or `revera review --help` for all available flags.
 ## Uninstall
 
 Delete the binary (`rm ~/.local/bin/revera`, or `cargo uninstall revera`) and,
-in each reviewed repository, `revera.yaml`, `.revera/` and `.vera/`.
+in each reviewed repository, `revera.yaml`, `.revera/` and any `.vera*/`
+directories. If you enabled Vera, also delete its cache home,
+`~/.cache/revera/vera-home` unless you [moved it](configuration.md#vera).
