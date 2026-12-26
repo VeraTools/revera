@@ -666,8 +666,21 @@ async fn failed_model_calls_say_why_without_provider_text() {
             .env("REVERA_T_WHY_KEY", "sk-why-0123456789abcdef")
             .output()
             .unwrap();
-        assert_eq!(res.status.code(), Some(2));
+        // no call succeeded, so the run fails rather than looking partial
+        assert_eq!(res.status.code(), Some(1));
         let report = std::fs::read_to_string(&out).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(parsed["status"], "failed");
+        assert!(
+            parsed["reason"]
+                .as_str()
+                .unwrap()
+                .starts_with("no model call succeeded; "),
+            "{report}"
+        );
+        for output in [&res.stdout, &res.stderr, &report.clone().into_bytes()] {
+            assert!(!String::from_utf8_lossy(output).contains("sk-why-"));
+        }
         (String::from_utf8(res.stdout).unwrap(), report)
     };
     for (status, strategy, stopped, why) in [
@@ -676,6 +689,13 @@ async fn failed_model_calls_say_why_without_provider_text() {
         (403, "delegated", "lead planner", "authentication failed"),
         (429, "baseline", "investigator", "rate limited"),
         (400, "baseline", "investigator", "see the run log"),
+        // a web page or other non-reply, as from a wrong base_url
+        (
+            200,
+            "baseline",
+            "investigator",
+            "check that base_url is the API endpoint",
+        ),
     ] {
         let server = MockServer::start().await;
         Mock::given(any())
@@ -694,6 +714,278 @@ async fn failed_model_calls_say_why_without_provider_text() {
     }
     let (stdout, _) = run("http://127.0.0.1:1/v1", "baseline");
     assert!(stdout.contains("connection failed"), "{stdout}");
+}
+
+fn chat_reply(name: &str, arguments: serde_json::Value) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"choices": [{"message": {
+        "role": "assistant",
+        "tool_calls": [{"id": "c", "type": "function",
+            "function": {"name": name, "arguments": arguments.to_string()}}]
+    }}]}))
+}
+
+fn div_finding() -> serde_json::Value {
+    serde_json::json!({"findings": [{
+        "defect_key": "div-zero", "severity": "high", "file": "src/lib.rs", "start_line": 2,
+        "title": "division by zero", "claim": "b - 1 can be zero"
+    }], "coverage": "src/lib.rs"})
+}
+
+fn accepted_verdict() -> serde_json::Value {
+    serde_json::json!({"validation_status": "accepted", "rationale": "r", "counterevidence_checked": []})
+}
+
+fn openai_cfg(url: &str) -> tempfile::NamedTempFile {
+    write_tmp(&format!(
+        "budget: {{retries: 0}}\nvera: {{enabled: false}}\nmodels:\n  investigator: {{protocol: openai-chat, base_url: \"{url}/v1\", model: m, api_key_env: REVERA_T_CALLS_KEY}}\n",
+    ))
+}
+
+fn review_with_key(
+    repo: &std::path::Path,
+    cfg: &std::path::Path,
+    force: bool,
+) -> (Option<i32>, serde_json::Value) {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_revera"));
+    command
+        .current_dir(repo)
+        .args([
+            "review",
+            "--base",
+            "HEAD~1",
+            "--out",
+            "report.json",
+            "--config",
+        ])
+        .arg(cfg)
+        .env("REVERA_T_CALLS_KEY", "sk-calls-0123456789abcdef");
+    if force {
+        command.arg("--force");
+    }
+    let res = command.output().unwrap();
+    let report = std::fs::read(repo.join("report.json")).unwrap();
+    (res.status.code(), serde_json::from_slice(&report).unwrap())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_later_failed_call_or_an_unusable_answer_stays_partial() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let prose = ResponseTemplate::new(200).set_body_json(serde_json::json!(
+        {"choices": [{"message": {"role": "assistant", "content": "looks fine to me"}}]}
+    ));
+    let truncated = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
+        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+    }));
+    // the investigator answers, then every validator call is refused; a model
+    // that never submits anything; and one cut off before it says anything
+    for (first, rest) in [
+        (
+            Some(chat_reply("submit_findings", div_finding())),
+            ResponseTemplate::new(401),
+        ),
+        (None, prose),
+        (None, truncated),
+    ] {
+        let repo = two_commit_repo();
+        let server = MockServer::start().await;
+        if let Some(first) = first {
+            Mock::given(any())
+                .respond_with(first)
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(any()).respond_with(rest).mount(&server).await;
+        let cfg = openai_cfg(&server.uri());
+        let (code, report) = review_with_key(repo.path(), cfg.path(), false);
+        assert_eq!(code, Some(2), "{report}");
+        assert_eq!(report["status"], "partial", "{report}");
+    }
+}
+
+#[test]
+fn a_run_that_needs_no_model_call_stays_partial() {
+    let repo = two_commit_repo();
+    git(repo.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    std::fs::write(repo.path().join(".env"), "A=1\n").unwrap();
+    git(repo.path(), &["add", "-f", ".env"]);
+    git(repo.path(), &["commit", "-qm", "env"]);
+    let cfg = openai_cfg("http://127.0.0.1:1");
+    let (code, report) = review_with_key(repo.path(), cfg.path(), false);
+    assert_eq!(code, Some(2), "{report}");
+    assert_eq!(report["status"], "partial", "{report}");
+    assert_eq!(report["ledger"]["requests"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_keeps_earlier_findings_and_is_not_reused() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let repo = two_commit_repo();
+    let server = MockServer::start().await;
+    let cfg = openai_cfg(&server.uri());
+    let good = async |calls: [(&str, serde_json::Value); 2]| {
+        for (name, arguments) in calls {
+            Mock::given(any())
+                .respond_with(chat_reply(name, arguments))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+    };
+    let findings = || {
+        let text = std::fs::read(repo.path().join(".revera/state.json")).unwrap();
+        serde_json::from_slice::<serde_json::Value>(&text).unwrap()
+    };
+
+    good([
+        ("submit_findings", div_finding()),
+        ("submit_verdict", accepted_verdict()),
+    ])
+    .await;
+    assert_eq!(review_with_key(repo.path(), cfg.path(), false).0, Some(0));
+    let before = findings()["findings"].clone();
+    assert_eq!(before[0]["status"], "open");
+
+    // only the recheck and the investigator run, and both are refused
+    server.reset().await;
+    Mock::given(any())
+        .respond_with(ResponseTemplate::new(401))
+        .mount(&server)
+        .await;
+    let (code, report) = review_with_key(repo.path(), cfg.path(), true);
+    assert_eq!(code, Some(1), "{report}");
+    assert_eq!(report["status"], "failed", "{report}");
+    assert_eq!(report["carried"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(findings()["findings"], before);
+    assert_eq!(findings()["last_status"], "failed");
+
+    server.reset().await;
+    good([
+        ("submit_verdict", accepted_verdict()),
+        (
+            "submit_findings",
+            serde_json::json!({"findings": [], "coverage": "x"}),
+        ),
+    ])
+    .await;
+    let (code, report) = review_with_key(repo.path(), cfg.path(), false);
+    assert_eq!(code, Some(0), "{report}");
+    assert_eq!(report["stats"]["reused"], false);
+    assert_eq!(report["ledger"]["requests"], 2);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_event_review_posts_its_reason_and_keeps_the_stored_findings() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+    let repo = two_commit_repo();
+    let w = tempfile::tempdir().unwrap();
+    let sha = |rev: &str| {
+        let out = Command::new("git")
+            .current_dir(repo.path())
+            .args(["rev-parse", rev])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let (base, head) = (sha("HEAD~1"), sha("HEAD"));
+    let event = w.path().join("event.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/pr_event.json")).unwrap();
+    value["pull_request"]["base"]["sha"] = serde_json::json!(base);
+    value["pull_request"]["head"]["sha"] = serde_json::json!(head);
+    std::fs::write(&event, value.to_string()).unwrap();
+
+    let mut state = revera::state::ReviewState::default();
+    let finding: revera::findings::Finding =
+        serde_json::from_value(div_finding()["findings"][0].clone()).unwrap();
+    state.upsert(&finding, revera::state::FindingState::Open);
+    state.mark_posted(&[finding.id()]);
+    let old = format!(
+        "<!-- revera-summary -->\nOld\n{}",
+        revera::github::publish::encode_state(&state)
+    );
+
+    // published, skipped because the head moved, or refused by GitHub: no
+    // publication outcome may turn the failure into partial
+    for (live_head, patch_status, patches) in [
+        (head.clone(), 200, 1),
+        ("c".repeat(40), 200, 0),
+        (head.clone(), 403, 1),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/pulls/42"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({"head": {"sha": live_head}, "base": {"ref": "main"}}),
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(403))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                [{"id": 5, "body": old, "user": {"login": "github-actions[bot]"}}]
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/repos/acme/widgets/issues/comments/5"))
+            .respond_with(
+                ResponseTemplate::new(patch_status).set_body_json(serde_json::json!({"id": 5})),
+            )
+            .expect(patches)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(401))
+            .mount(&server)
+            .await;
+        let cfg = openai_cfg(&server.uri());
+        let out = w.path().join("report.json");
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(["review", "--repo", ".", "--publish", "comment", "--event"])
+            .arg(&event)
+            .arg("--config")
+            .arg(cfg.path())
+            .arg("--out")
+            .arg(&out)
+            .env("GITHUB_API_URL", server.uri())
+            .env("GITHUB_TOKEN", "ghs_fixture_token")
+            .env("REVERA_T_CALLS_KEY", "sk-calls-0123456789abcdef")
+            .output()
+            .unwrap();
+        assert_eq!(
+            res.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        let report: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(report["status"], "failed", "{report}");
+        for request in server.received_requests().await.unwrap() {
+            if request.method.as_str() != "PATCH" {
+                continue;
+            }
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let body = body["body"].as_str().unwrap();
+            assert!(body.contains("**Status: failed**"), "{body}");
+            assert!(body.contains("authentication failed (401/403)"), "{body}");
+            assert!(body.contains("division by zero"), "{body}");
+            assert!(!body.contains("sk-calls-"), "{body}");
+            let kept = revera::github::publish::decode_state(body).unwrap();
+            assert_eq!(kept.findings.len(), 1);
+            assert_eq!(kept.findings[0].status, revera::state::FindingState::Open);
+            assert!(kept.findings[0].posted);
+        }
+    }
 }
 
 #[test]

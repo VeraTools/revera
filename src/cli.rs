@@ -819,7 +819,10 @@ async fn review(a: ReviewArgs) -> i32 {
                             &report.timing,
                         );
                         eprintln!("error: publish failed: {safe_err}");
-                        report.status = RunStatus::Partial;
+                        // a failed review stays failed: partial would pass
+                        if report.status != RunStatus::Failed {
+                            report.status = RunStatus::Partial;
+                        }
                         crate::report::mark_incomplete_summary(&mut report);
                         report.reason = Some(match report.reason.take() {
                             Some(r) => format!("{r}; publish failed: {safe_err}"),
@@ -864,10 +867,10 @@ async fn review(a: ReviewArgs) -> i32 {
                 );
             }
             match report.status {
+                RunStatus::Failed => 1,
                 _ if publish_failed => 2,
                 RunStatus::Complete => 0,
                 RunStatus::Partial => 2,
-                RunStatus::Failed => 1,
             }
         }
         Err(e) => {
