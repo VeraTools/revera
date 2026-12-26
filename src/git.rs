@@ -896,7 +896,8 @@ mod tests {
     async fn grep_at_enforces_timeout() {
         let repo = tempfile::tempdir().unwrap();
         run_git(repo.path(), &["init", "-q"]);
-        std::fs::write(repo.path().join("a.rs"), "needle\n").unwrap();
+        // Enough output that the search cannot finish before the timer is polled.
+        std::fs::write(repo.path().join("a.rs"), "needle\n".repeat(500_000)).unwrap();
         run_git(repo.path(), &["add", "--", "a.rs"]);
         let err = grep_at_within(
             repo.path(),
@@ -905,7 +906,7 @@ mod tests {
             None,
             &[],
             10,
-            |_| true,
+            |_| false,
             Duration::ZERO,
         )
         .await
