@@ -6,6 +6,7 @@
 - A review stopped by a failed model call says why in the summary and the report (authentication, model or endpoint not found, connection, timeout, rate limit, quota) with a next step, instead of `ProviderError`.
 - Repeated dry runs list the findings still open from earlier runs instead of only counting them.
 - `--out` is checked before the review starts, so an unusable path no longer costs a finished review.
+- Paths with spaces are read correctly for deleted, binary and mode-only changes.
 
 ## v0.16.1
 

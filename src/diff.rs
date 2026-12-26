@@ -798,6 +798,22 @@ fn path_token(s: &str) -> (String, &str) {
     }
 }
 
+/// Old and new paths of a `diff --git` header. Git leaves spaces unquoted, so
+/// the split is only certain when both names are equal; a rename is corrected
+/// by its own `rename from`/`rename to` lines.
+fn header_paths(rest: &str) -> (String, String) {
+    let mid = rest.len() / 2;
+    if let (Some(a), Some(b)) = (rest.get(..mid), rest.get(mid..))
+        && let (Some(a), Some(b)) = (a.strip_prefix("a/"), b.strip_prefix(" b/"))
+        && a == b
+    {
+        return (a.to_string(), b.to_string());
+    }
+    let (a, rest) = path_token(rest);
+    let (b, _) = path_token(rest);
+    (strip_ab_prefix(&a), strip_ab_prefix(&b))
+}
+
 /// Unquote (if quoted) then strip a/ or b/ prefix.
 fn normalize_diff_path(path: &str) -> String {
     let p = path.trim();
@@ -830,11 +846,7 @@ pub fn parse_unified(text: &str) -> DiffSet {
                 }
                 set.files.push(f);
             }
-            // diff --git a/x b/y — paths may be C-quoted (spaces, non-ASCII)
-            let (a_raw, rest) = path_token(rest);
-            let (b_raw, _) = path_token(rest);
-            let a = strip_ab_prefix(&a_raw);
-            let b = strip_ab_prefix(&b_raw);
+            let (a, b) = header_paths(rest);
             cur = Some(FileDiff {
                 old_path: a,
                 new_path: b,

@@ -374,3 +374,39 @@ fn diff_context_bounded_caps_markers_prefix_and_wide_target_line() {
         unbounded
     );
 }
+
+#[test]
+fn header_paths_keep_their_spaces() {
+    let d = parse_unified(
+        "diff --git a/old file.rs b/old file.rs
+deleted file mode 100644
+--- a/old file.rs\t
++++ /dev/null
+@@ -1 +0,0 @@
+-x
+diff --git a/libs/my lib.jar b/libs/my lib.jar
+Binary files a/libs/my lib.jar and b/libs/my lib.jar differ
+diff --git a/my .env b/moved to.env
+similarity index 100%
+rename from my .env
+rename to moved to.env
+diff --git \"a/t\\tb c\" \"b/t\\tb c\"
+old mode 100644
+new mode 100755
+",
+    );
+    let paths: Vec<_> = d
+        .files
+        .iter()
+        .map(|f| (f.old_path.as_str(), f.new_path.as_str()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("old file.rs", "old file.rs"),
+            ("libs/my lib.jar", "libs/my lib.jar"),
+            ("my .env", "moved to.env"),
+            ("t\tb c", "t\tb c"),
+        ]
+    );
+}
