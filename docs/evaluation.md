@@ -552,8 +552,9 @@ clean ones:
 | Candidates on clean commits | 22 | 20 |
 
 The scorer missed two correct reports from the current prompt: one used other
-words, the other covered two known defects at a single line. The remaining 23 cases were not run because the model's quota
-ran out. With no measured gain, the prompt stays as it is.
+words, the other covered two known defects at a single line. The remaining 23
+cases were not run because the model's quota ran out. With no measured gain,
+the prompt stays as it is.
 
 ## Opt-in web search
 
