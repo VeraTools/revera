@@ -1178,6 +1178,9 @@ impl Server {
                 let dir = job_dir(&self.settings.data_dir, &summary.id)?;
                 victims.push((summary.id, dir));
             }
+            if !victims.is_empty() {
+                super::api::record_reviewed(&dashboard, &self.settings.data_dir);
+            }
             victims
         };
         if victims.is_empty() {

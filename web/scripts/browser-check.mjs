@@ -456,6 +456,33 @@ async function checkReviewSettings() {
   await context.close();
 }
 
+async function checkSeparateValidatorSwitch() {
+  const { context, page } = await open('/settings?tab=advanced');
+  const editor = page.getByLabel('Review configuration YAML');
+  await editor.waitFor();
+  const route = (model) => `
+    protocol: openai-chat
+    base_url: https://api.example.com/v1
+    api_key_env: REVERA_MODEL_API_KEY
+    model: ${model}`;
+  await editor.fill(`models:
+  investigator:${route('primary-model')}
+  # Keep the validator comment
+  validator:${route('kept-validator')}
+`);
+  await page.getByRole('tab', { name: 'Models', exact: true }).click();
+  const toggle = page
+    .locator('section[aria-label="validator"]')
+    .getByLabel('Use a different validator model', { exact: true });
+  await toggle.click();
+  assert.equal(await page.locator('#model-validator-name').count(), 0);
+  await toggle.click();
+  assert.equal(await page.locator('#model-validator-name').inputValue(), 'kept-validator');
+  await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+  assert.match(await editor.inputValue(), /# Keep the validator comment\n\s+validator:/);
+  await context.close();
+}
+
 async function checkFallbacksAndWebSearch() {
   const { context, page } = await open('/settings?tab=advanced');
   const editor = page.getByLabel('Review configuration YAML');
@@ -1129,6 +1156,9 @@ async function checkDashboardQol() {
       example: renderSummary(
         '## Revera review\n\n**Status: complete** — 1 new finding\n\n- **[medium]** `slop/compare.go`:146 — Negative deltas\n\n> Review incomplete: investigator reported 1 unchecked area(s).\n\n### Resolved since last review\n\n- shortSHA panics on abbreviated commits\n\n_Timing: total 75s_\n\n<sub>revera · strategy baseline</sub>',
       ),
+      handoff: renderSummary(
+        'Before\n\n<details><summary>Fix with your coding agent</summary>\n\n```text\nclaim\n```\n\n</details>\n\n**Want Revera to fix these?**\n',
+      ),
     };
   });
   assert.equal(rendered.xss.includes('<img'), false);
@@ -1144,6 +1174,7 @@ async function checkDashboardQol() {
   for (const tag of ['<ul>', '<blockquote>', '<code>', '<h4>', 'summary-footer'])
     assert.ok(rendered.example.includes(tag));
   assert.equal(rendered.example.includes('##'), false);
+  assert.equal(rendered.handoff, '<p>Before</p>');
   await page.goto(`${base}/reviews?repo=northstar%2Fapi&status=complete&kind=review&q=%23227`);
   await page.waitForFunction(
     () => document.querySelector('.result-count')?.textContent === '1 job',
@@ -1478,7 +1509,10 @@ try {
   if (!emptyYaml && !process.argv.includes('--screenshots-only'))
     await checkEmbeddingTuningSwitch();
   if (!process.argv.includes('--screenshots-only')) await checkWizardReranker();
-  if (!process.argv.includes('--screenshots-only')) await checkFallbacksAndWebSearch();
+  if (!process.argv.includes('--screenshots-only')) {
+    await checkSeparateValidatorSwitch();
+    await checkFallbacksAndWebSearch();
+  }
   if (!emptyYaml && !process.argv.includes('--checks-only')) {
     for (const scheme of ['light', 'dark']) {
       await shot(

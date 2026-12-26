@@ -120,6 +120,7 @@ pub(super) struct StageKey {
     installations: usize,
     health_generation: u64,
     health_ok_mask: u8,
+    reviewed: bool,
     secrets_len: usize,
     config_hash: Option<[u8; 32]>,
 }
@@ -165,6 +166,7 @@ async fn stage(server: &Server) -> &'static str {
             installations: dashboard.installations,
             health_generation: dashboard.health_generation,
             health_ok_mask: mask,
+            reviewed: record_reviewed(&dashboard, &server.settings.data_dir),
             secrets_len: dashboard.secrets.len(),
             config_hash,
         }
@@ -177,6 +179,38 @@ async fn stage(server: &Server) -> &'static str {
     let computed = compute_stage(server, yaml.as_deref()).await;
     *server.stage_cache.lock().await = Some((key, computed));
     computed
+}
+
+/// Present in the data directory once this server has completed a review.
+const REVIEWED_MARKER: &str = "setup-complete";
+
+/// A server that has finished a review is past setup. Connection tests go stale
+/// on every config or key edit and fail while a provider is down or out of
+/// quota; neither may lock an administrator out of the dashboard.
+fn has_reviewed(dashboard: &super::dashboard::Dashboard) -> bool {
+    dashboard
+        .jobs
+        .values()
+        .any(|job| job.kind == "review" && job.status == "complete")
+}
+
+/// Whether this server ever completed a review. Job history is pruned, so the
+/// answer is kept in the data directory. A failed write is retried while the
+/// history still has a completed review.
+pub(super) fn record_reviewed(
+    dashboard: &super::dashboard::Dashboard,
+    data_dir: &std::path::Path,
+) -> bool {
+    if data_dir.join(REVIEWED_MARKER).exists() {
+        return true;
+    }
+    if !has_reviewed(dashboard) {
+        return false;
+    }
+    if let Err(error) = crate::fsutil::write_atomic_in(data_dir, REVIEWED_MARKER, b"") {
+        tracing::warn!("could not record completed setup: {error:#}");
+    }
+    true
 }
 
 async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
@@ -209,6 +243,9 @@ async fn compute_stage(server: &Server, yaml: Option<&str>) -> &'static str {
         {
             return "configure";
         }
+    }
+    if record_reviewed(&dashboard, &server.settings.data_dir) {
+        return "done";
     }
     if roles.iter().any(|role| {
         dashboard

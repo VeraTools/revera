@@ -822,6 +822,7 @@ selects keyed REST. Store keys in the dashboard or server environment, never YAM
 /data/session-epochs.json     per-login session revocations
 /data/bootstrap-admin         first-admin bootstrap marker (0600)
 /data/setup-token             setup token (0600; deleted after setup)
+/data/setup-complete          marker: this server has completed a review
 /data/playbook/               operator reviewer method and skill overrides
 /data/seen.json               reconciliation checkpoints
 /data/mentions.json           recent @mention dedupe records (up to 4096)
@@ -1056,7 +1057,7 @@ Dashboard API writes require an administrator session and CSRF token.
 |---|---|---|
 | Server will not start | Data directory ownership, HTTPS public URL, or invalid YAML | Check UID 10001 ownership on `/data`, `REVERA_PUBLIC_URL`, and any existing `revera.yaml` (missing default config is allowed for first setup; invalid is not). |
 | First-time setup returns 401 | Wrong setup URL or non-admin login | Use the exact logged link; rejected sign-in means the login is not an admin or setup finished in another browser. |
-| Connection check returns to setup | Failing investigator, validator, or embedding probe | Check each probe result; signed-in admins can visit `/settings` (**Open settings**) to repair config. All configured connections must pass. |
+| Connection check returns to setup | Failing investigator, validator, or embedding probe | Check each probe result; signed-in admins can visit `/settings` (**Open settings**) to repair config. All configured connections must pass to finish setup. On a server that has completed a review, a stale or failing check alone does not reopen setup. |
 | Embedding HTTP 400 | Wrong endpoint, key, or model ID (e.g. reranker used as embedding model) | Fix the embedding model settings, or disable **Use Vera retrieval** under **Repository search** and re-test. |
 | Mentions do nothing | Missing Issues permission, `issue_comment` event, or approval | Verify App permissions/events, installation approval, repository is not `off`, and commenter is owner/member/collaborator. |
 | Auto reviews do not start | Trigger, owner approval, drafts, or skipped authors | Check trigger mode, allowed owners, installation access, draft filter, and skipped authors (installing does not backfill open PRs). |

@@ -1,4 +1,5 @@
 use super::*;
+use crate::server::dashboard::JobSummary;
 use std::time::Duration;
 
 async fn session_stage(server: Arc<Server>) -> String {
@@ -526,4 +527,56 @@ async fn failed_index_preserves_pushed_at_and_next_reconcile_retries() {
         assert!(matches!(retry.kind, events::Kind::Index));
         assert_eq!(retry.repo.pushed_at, current.repo.pushed_at);
     }
+}
+
+#[tokio::test]
+async fn a_server_that_has_reviewed_never_returns_to_setup_for_stale_model_tests() {
+    let mock = MockServer::start().await;
+    let (data, server) = complete_setup(&mock).await;
+    let yaml = std::fs::read_to_string(data.path().join("revera.yaml")).unwrap();
+    let edit = |text: String| {
+        crate::fsutil::write_atomic_in(data.path(), "revera.yaml", text.as_bytes()).unwrap();
+    };
+    edit(format!("{yaml}# edited by hand\n"));
+    assert_eq!(session_stage(server.clone()).await, "configure");
+    let job = |n: u32, kind: &str, status: &str, queued_at: &str| {
+        serde_json::from_value::<JobSummary>(json!({
+            "id": format!("{n:032x}"), "kind": kind, "repo": "owner/repo", "trigger": "manual",
+            "status": status, "queued_at": queued_at,
+            "findings": {"total": 0, "high": 0, "medium": 0, "low": 0}
+        }))
+        .unwrap()
+    };
+    let add = async |job: JobSummary| {
+        let mut dashboard = server.dashboard.lock().await;
+        dashboard.jobs.insert(job.id.clone(), job);
+    };
+    let old = "2020-01-01T00:00:00Z";
+    add(job(0, "index", "complete", old)).await;
+    add(job(1, "review", "failed", old)).await;
+    assert_eq!(session_stage(server.clone()).await, "configure");
+    // A completed review counts even if it was pruned before anyone opened the
+    // dashboard again, and after a restart.
+    add(job(2, "review", "complete", old)).await;
+    for n in 3..503 {
+        add(job(n, "index", "complete", "2999-01-01T00:00:00Z")).await;
+    }
+    server.prune_jobs().await.unwrap();
+    assert!(
+        !server
+            .dashboard
+            .lock()
+            .await
+            .jobs
+            .values()
+            .any(|job| job.kind == "review")
+    );
+    assert_eq!(session_stage(server.clone()).await, "done");
+    assert_eq!(
+        session_stage(restart(data.path(), &mock).await).await,
+        "done"
+    );
+    // A configuration that cannot run still needs repair.
+    edit("models: [".into());
+    assert_eq!(session_stage(server).await, "configure");
 }

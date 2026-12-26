@@ -340,8 +340,16 @@ async fn run_with_client(
         .map_err(|e| Error::Invalid(e.to_string()))?;
     let mut data = serde_json::to_value(request).map_err(|e| Error::Invalid(e.to_string()))?;
     // Never present investigator-proposed remedies as independent authority.
-    for finding in data["findings"].as_array_mut().unwrap() {
-        finding.as_object_mut().unwrap().remove("suggested_fix");
+    // Each finding carries the ID its disposition or verdict must name.
+    for (finding, source) in data["findings"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .zip(&request.findings)
+    {
+        let finding = finding.as_object_mut().unwrap();
+        finding.remove("suggested_fix");
+        finding.insert("id".into(), json!(source.id()));
     }
     // Never send full file bodies to the verifier; unified diff + metadata suffices
     // and keeps verification requests well below the 2 MB payload limit.

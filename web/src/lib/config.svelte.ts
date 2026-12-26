@@ -39,6 +39,8 @@ export class ConfigDocument {
   // API-only embedding tuning set aside while an on-device backend is selected,
   // so switching back to the API before reloading keeps it.
   private stashedTuning: Pair[] = [];
+  // The validator route set aside while the validator inherits the investigator.
+  private stashedValidator?: Pair;
   yaml = $state('');
   errors = $state<string[]>([]);
   constructor(yaml: string) {
@@ -47,6 +49,7 @@ export class ConfigDocument {
   replace(yaml: string) {
     this.document = parseDocument(yaml);
     this.stashedTuning = [];
+    this.stashedValidator = undefined;
     this.yaml = yaml;
     this.errors = this.document.errors.map((error) => error.message);
     this.revision++;
@@ -177,6 +180,25 @@ export class ConfigDocument {
     this.document.deleteIn(path);
     this.yaml = this.document.toString();
     this.revision++;
+  }
+  // Turning the separate validator off and on again must not lose its route.
+  setSeparateValidator(enabled: boolean) {
+    if (this.errors.length) return;
+    const path = ['models', 'validator'];
+    const models = this.document.getIn(['models']);
+    if (!isMap(models)) return;
+    if (!enabled) {
+      // Keep the whole pair, so comments on the key survive too.
+      const pair = models.items.find((p) => isScalar(p.key) && p.key.value === 'validator');
+      if (!pair) return;
+      this.stashedValidator = pair;
+      this.remove(path);
+    } else if (this.stashedValidator && !this.has(path)) {
+      models.items.push(this.stashedValidator);
+      this.stashedValidator = undefined;
+      this.yaml = this.document.toString();
+      this.revision++;
+    }
   }
   private fallbackList(role: string) {
     if (this.errors.length) return;

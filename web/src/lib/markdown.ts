@@ -26,7 +26,12 @@ function inline(text: string, depth = 0): string {
 }
 
 export function renderSummary(md: string): string {
-  const lines = escape(md)
+  // The agent handoff and fix offer end the GitHub comment; the review page has its own buttons.
+  const summary = md.replace(
+    /\n<details><summary>Fix with your coding agent<\/summary>[\s\S]*$/,
+    '\n',
+  );
+  const lines = escape(summary)
     .replace(/^\s*## Revera review\s*(?:\n|$)/, '')
     .split(/\r?\n/);
   const blocks: string[] = [];
