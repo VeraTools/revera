@@ -619,7 +619,9 @@ Each job runs the CLI in a separate process with a 55-minute hard limit.
 
 The **Revera** check is successful for a complete review with no findings,
 neutral for accepted findings or partial work, and failed for execution
-failure. Cancelled work gets a cancelled check. Only validator-accepted
+failure. A review in which no model call succeeded, for example because of a
+wrong API key, fails the check. Its summary comment and check give the reason,
+and findings from earlier reviews are kept. Cancelled work gets a cancelled check. Only validator-accepted
 findings count toward check and dashboard totals. Re-running the App's check
 forces a fresh review even when the patch is unchanged.
 

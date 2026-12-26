@@ -217,7 +217,8 @@ accept as review policy.
 ## `budget`
 
 Hard limits. Breaching one ends the affected stage and marks the run
-`partial` with the reason in the summary.
+`partial` with the reason in the summary. If no model call had succeeded by
+then, the run is `failed` instead.
 
 | key | default | notes |
 |---|---|---|

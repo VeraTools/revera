@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Behaviour change:** a review in which every model call fails, such as with a wrong API key, now fails. Before, it was `partial`: the Action step passed under the default `fail-on: failed` and the App's check was neutral. Now the report status is `failed`, the CLI exits `1`, the Action step fails and the App's check concludes `failure`. The summary and report say why. A review stays `partial` when at least one model call succeeded or it needed none. Findings from earlier reviews are kept, and the next run reviews again. To keep the Action step from failing, set `fail-on: never`; this also covers every other review failure.
 - CLI config errors include the cause, such as the unknown field and the fields it could be.
 - A review stopped by a failed model call says why in the summary and the report (authentication, model or endpoint not found, connection, timeout, rate limit, quota) with a next step, instead of `ProviderError`.
 - Repeated dry runs list the findings still open from earlier runs instead of only counting them.

@@ -105,12 +105,19 @@ built-in; other custom names leave both built-ins available. See
 |---|---|---|
 | `0` | `complete` | Every stage finished; zero findings means nothing was found |
 | `2` | `partial` | Some work was not checked; zero findings is not a clean verdict |
-| other | `failed` | Configuration/setup error or crash; no trustworthy report |
+| `1` | `failed` | No model call succeeded; the report says why |
+| other, or `1` without a report | `failed` | Configuration/setup error or crash; no trustworthy report |
 
 `findings` is the accepted finding count, or zero when no trustworthy report
 exists. `report-path` points to the JSON report and is empty for index-only
 runs or failures before a report was written. A missing or invalid review
 report is treated as `failed`.
+
+A review fails when it called a model and no call succeeded: a wrong API key,
+model or endpoint, an outage, or every request timing out. The step summary,
+report and PR comment give the reason, `findings` is zero, findings from earlier
+reviews are kept, and the next run reviews again. If any call succeeded, or the
+review needed none (such as a skipped fork), it is `partial` as before.
 
 `fail-on: failed` fails the step only on failure. `partial` also fails it on
 incomplete work. `never` leaves the step successful for these review outcomes;

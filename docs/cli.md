@@ -71,7 +71,9 @@ one. Both keep validation on; `deep` also switches a baseline review to a five-l
 can override them. See [profiles](configuration.md#profiles).
 
 The CLI exits `0` for `complete`, `2` for `partial`, and another code for
-failure. A partial review with no findings is not a clean verdict. The JSON
+failure. A partial review with no findings is not a clean verdict. A review in
+which no model call succeeded (wrong key, model or endpoint, outage or timeouts)
+is `failed` and exits `1`; its report gives the reason. The JSON
 report includes stop reasons, coverage gaps, findings, timing and model usage.
 Without `--out`, it is written to `.revera/last-report.json`. An `--out` path
 that cannot be written is rejected before any model call.

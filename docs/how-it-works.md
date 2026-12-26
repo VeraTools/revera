@@ -146,10 +146,17 @@ comments or checks.
 |---|---|
 | `complete` | every stage finished; zero findings means "reviewed, nothing found" |
 | `partial` | something was not checked: budget, provider error, retrieval unavailable, malformed model output, skipped fork; optional deduplication failure or budget exhaustion instead keeps all accepted findings without making the review partial |
-| `failed` | configuration/setup error or crash; no trustworthy report |
+| `failed` | no model call succeeded (bad key, wrong model or endpoint, outage, timeouts), or a configuration/setup error or crash with no trustworthy report |
 
 The dashboard also labels jobs `queued`, `running`, `cancelled` or `skipped`.
 Skipped or cancelled work is not a completed review, even when it has no findings.
+
+A run with no successful model call still writes its report, with the reason.
+Stored findings are left as they were and the next run reviews again. A model
+reply that Revera cannot act on, such as prose instead of a submission or output
+cut off at `max_output_tokens`, still counts as a successful call, so that run
+stays `partial`. So does a run that needed no model call. A response that is not
+a model reply, such as a web page from a wrong `base_url`, does not count.
 
 The CLI exits 0 / 2 / other respectively; the Action normalises a missing or
 unparseable report to `failed` and applies `fail-on` to the result. The run
