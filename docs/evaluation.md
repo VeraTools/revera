@@ -498,9 +498,9 @@ about false accepts. The end-to-end comparison is a single run per arm, and
 each arm's investigator proposed its own candidates. The cost saving is
 small, because the investigator accounts for most of the spend.
 
-## Validator ideas that were not adopted (2026-12-26)
+## Ideas that were not adopted (2026-12-26)
 
-Both replays used real candidates from earlier reviews, Claude Haiku 5.5 at
+Both validator replays used real candidates from earlier reviews, Claude Haiku 5.5 at
 `xhigh`, and one interleaved run per arm. No candidate has a verified ground
 truth, so these numbers compare verdicts, not accuracy.
 
@@ -535,6 +535,26 @@ the original review. Grouping saves tokens but not time, and it gives up the
 independent conversation per finding: one failed model request in an earlier
 attempt left four findings without a verdict at once. v0.16.1 therefore still
 validates each finding on its own.
+
+**A stricter investigator prompt.** The prompt asked the investigator to match
+every literal requirement in the pull request to a changed line, and to settle
+its open assumptions before submitting. One interleaved run per arm,
+investigator only, GPT-6.2 Sol `high`, on 20 commits with known defects and 6
+clean ones:
+
+| | v0.16.1 prompt | Stricter prompt |
+|---|---|---|
+| Known defects found, by keyword scorer | 18/22 | 20/22 |
+| Known defects found, read by hand | 20/22 | 20/22 |
+| Time per review, mean | 96 s | 95 s |
+| Prompt tokens, total | 3.50M | 3.44M |
+| Completion tokens, total | 114K | 110K |
+| Candidates on clean commits | 22 | 20 |
+
+The scorer missed two correct reports from the current prompt: one used other
+words, the other covered two known defects at a single line. The remaining 23
+cases were not run because the model's quota ran out. With no measured gain,
+the prompt stays as it is.
 
 ## Opt-in web search
 
