@@ -252,6 +252,21 @@ impl RunReport {
     }
 }
 
+/// Terminal list of the carried findings a dry-run summary only counts. On
+/// GitHub the publisher's open-findings index names them.
+pub fn carried_section(report: &RunReport) -> String {
+    let entries: Vec<String> = report
+        .carried
+        .iter()
+        .map(|c| format!("- {}\n", summary_entry(&c.to_finding())))
+        .filter(|entry| !report.plan.summary_markdown.contains(entry.as_str()))
+        .collect();
+    if entries.is_empty() {
+        return String::new();
+    }
+    format!("\n### Still open from earlier runs\n\n{}", entries.concat())
+}
+
 pub fn surfaced_ids(report: &RunReport) -> Vec<String> {
     report
         .findings

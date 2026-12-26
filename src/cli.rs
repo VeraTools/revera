@@ -816,6 +816,9 @@ async fn review(a: ReviewArgs) -> i32 {
                 }
             }
             print!("{}", crate::redact::text(&report.plan.summary_markdown));
+            if publish == PublishMode::DryRun {
+                print!("{}", crate::report::carried_section(&report));
+            }
             let out = a
                 .out
                 .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));

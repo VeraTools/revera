@@ -672,3 +672,53 @@ async fn failed_model_calls_say_why_without_provider_text() {
     let (stdout, _) = run("http://127.0.0.1:1/v1", "baseline");
     assert!(stdout.contains("connection failed"), "{stdout}");
 }
+
+#[test]
+fn repeated_dry_runs_list_the_findings_still_open() {
+    let repo = two_commit_repo();
+    let w = tempfile::tempdir().unwrap();
+    let finding = |key: &str, severity: &str, title: &str| {
+        serde_json::json!({
+            "defect_key": key, "severity": severity, "file": "src/lib.rs", "start_line": 2,
+            "title": title, "claim": "b - 1 can be zero"
+        })
+    };
+    let script = serde_json::json!({"roles": {
+        "investigator": [[{"tool_calls": [{"name": "submit_findings", "arguments": {
+            "findings": [
+                finding("div-zero", "high", "division by zero"),
+                finding("naming", "low", "misleading divisor")
+            ], "coverage": "x"
+        }}]}]],
+        "validator": vec![vec![serde_json::json!({"tool_calls": [{
+            "name": "submit_verdict",
+            "arguments": {"validation_status": "accepted", "rationale": "r", "counterevidence_checked": []}
+        }]})]; 2]
+    }});
+    std::fs::write(w.path().join("s.json"), script.to_string()).unwrap();
+    let cfg = w.path().join("cfg.yaml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "review: {{min_severity: low}}\nvera: {{enabled: false}}\nmodels:\n  investigator: {{protocol: scripted, script: \"{}\", model: i}}\n",
+            w.path().join("s.json").display()
+        ),
+    )
+    .unwrap();
+    for run in ["first", "reused"] {
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(["review", "--base", "HEAD~1", "--config"])
+            .arg(&cfg)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(res.stdout).unwrap();
+        assert_eq!(text.contains("carried forward"), run == "reused", "{text}");
+        for entry in [
+            "- **[high]** `src/lib.rs`:2 — division by zero\n",
+            "- **[low]** `src/lib.rs`:2 — misleading divisor\n",
+        ] {
+            assert_eq!(text.matches(entry).count(), 1, "{run}: {text}");
+        }
+    }
+}

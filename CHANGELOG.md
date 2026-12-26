@@ -4,6 +4,7 @@
 
 - CLI config errors include the cause, such as the unknown field and the fields it could be.
 - A review stopped by a failed model call says why in the summary and the report (authentication, model or endpoint not found, connection, timeout, rate limit, quota) with a next step, instead of `ProviderError`.
+- Repeated dry runs list the findings still open from earlier runs instead of only counting them.
 
 ## v0.16.1
 
