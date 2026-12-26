@@ -36,10 +36,10 @@
     <Dialog.Overlay class="dialog-overlay" />
     <Dialog.Content class="dialog">
       <Dialog.Title class="dialog-title">Review a public PR</Dialog.Title>
-      <Dialog.Description class="dialog-description"
-        >Review any open public GitHub PR, including forks, without an app installation. Results
-        stay private here. No upstream comments, checks, or code writes.</Dialog.Description
-      >
+      <Dialog.Description class="dialog-description">
+        Review any open public GitHub PR, including forks, without an app installation. Results stay
+        private here. No upstream comments, checks, or code writes.
+      </Dialog.Description>
       <form onsubmit={submit}>
         <div class="field">
           <label for="external-pr-url">GitHub PR URL</label>
@@ -65,9 +65,9 @@
         {#if error}<Notice message={error} />{/if}
         <div class="actions">
           <Dialog.Close class="button" disabled={busy}>Cancel</Dialog.Close>
-          <button type="submit" class="button primary" disabled={busy}
-            >{busy ? 'Resolving PR…' : 'Queue private review'}</button
-          >
+          <button type="submit" class="button primary" disabled={busy}>
+            {busy ? 'Resolving PR…' : 'Queue private review'}
+          </button>
         </div>
       </form>
     </Dialog.Content>

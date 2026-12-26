@@ -209,16 +209,18 @@
       >
         <strong id="reviewer-name">Reviewer instructions</strong>
         <span class="item-description">Method, scope, severity and evidence.</span>
-        <span class="badges" id="reviewer-badges"
-          ><span class="badge">Built-in</span>{#if data.reviewer.override !== null}<span
-              class="badge">Edited</span
-            >{/if}</span
-        >
+        <span class="badges" id="reviewer-badges">
+          <span class="badge">Built-in</span>{#if data.reviewer.override !== null}<span
+              class="badge"
+            >
+              Edited
+            </span>{/if}
+        </span>
       </button>
       <h2 class="list-heading">
-        Defect-class skills <span class="muted"
-          >{data.skills.length} / {data.limits.max_skills}</span
-        >
+        Defect-class skills <span class="muted">
+          {data.skills.length} / {data.limits.max_skills}
+        </span>
       </h2>
       <div class="skill-list">
         {#each data.skills as item (item.name)}
@@ -234,8 +236,10 @@
             <span
               class="item-description"
               id={`skill-description-${item.name}`}
-              title={item.description}>{item.description}</span
+              title={item.description}
             >
+              {item.description}
+            </span>
             <span class="badges" id={`skill-badges-${item.name}`}>
               <span class="badge">{item.custom ? 'Custom' : 'Built-in'}</span>
               {#if !item.custom && item.override !== null}<span class="badge">Edited</span>{/if}
@@ -247,8 +251,10 @@
       <button
         class="button new-skill"
         disabled={busy || data.skills.length >= data.limits.max_skills}
-        onclick={newSkill}><Plus size={15} />New skill</button
+        onclick={newSkill}
       >
+        <Plus size={15} />New skill
+      </button>
       {#if data.skills.length >= data.limits.max_skills}<p class="helper">
           Skill limit reached. Delete a custom skill to add another.
         </p>{/if}
@@ -297,12 +303,12 @@
           aria-describedby="playbook-bytes playbook-total"
           aria-invalid={tooLarge}></textarea>
         <div class="byte-counts">
-          <small id="playbook-bytes" class={{ 'over-limit': bytes > limit }}
-            >{bytes} / {limit} bytes</small
-          >
-          <small id="playbook-total" class={{ 'over-limit': total > data.limits.total_max_bytes }}
-            >Total: {total} / {data.limits.total_max_bytes} bytes</small
-          >
+          <small id="playbook-bytes" class={{ 'over-limit': bytes > limit }}>
+            {bytes} / {limit} bytes
+          </small>
+          <small id="playbook-total" class={{ 'over-limit': total > data.limits.total_max_bytes }}>
+            Total: {total} / {data.limits.total_max_bytes} bytes
+          </small>
         </div>
         {#if tooLarge}<p class="over-limit helper" role="status">
             Over size limit. Shorten the text before saving.
@@ -315,23 +321,31 @@
         <button
           class="button primary"
           disabled={busy || !dirty || tooLarge || skillLimit}
-          onclick={() => void save()}><Save size={14} />{busy ? 'Saving…' : 'Save'}</button
+          onclick={() => void save()}
         >
+          <Save size={14} />{busy ? 'Saving…' : 'Save'}
+        </button>
         {#if dirty}<button
             class="button"
             disabled={busy}
-            onclick={() => openItem(isNew ? '$reviewer' : selected)}>Discard</button
-          >{/if}
+            onclick={() => openItem(isNew ? '$reviewer' : selected)}
+          >
+            Discard
+          </button>{/if}
         {#if skill?.custom}<button
             class="button danger"
             disabled={busy}
-            onclick={() => void resetOrDelete()}><Trash2 size={14} />Delete</button
+            onclick={() => void resetOrDelete()}
           >
+            <Trash2 size={14} />Delete
+          </button>
         {:else if !isNew && edited}<button
             class="button"
             disabled={busy}
-            onclick={() => void resetOrDelete()}><RotateCcw size={14} />Reset to built-in</button
-          >{/if}
+            onclick={() => void resetOrDelete()}
+          >
+            <RotateCcw size={14} />Reset to built-in
+          </button>{/if}
       </div>
       {#if builtin !== null && builtin !== undefined}<div class="builtin-comparison">
           <div class="toggle-row">
@@ -343,9 +357,9 @@
             />
           </div>
           {#if showBuiltin}<div class="field">
-              <label for="playbook-builtin"
-                >Built-in {isReviewer ? 'reviewer instructions' : skill?.name} (read-only)</label
-              ><textarea
+              <label for="playbook-builtin">
+                Built-in {isReviewer ? 'reviewer instructions' : skill?.name} (read-only)
+              </label><textarea
                 id="playbook-builtin"
                 class="mono"
                 readonly

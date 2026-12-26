@@ -26,8 +26,9 @@
           aria-describedby={`reason-${capability.mode}`}
         />{/if}
       <div>
-        {#if selectable}<label for={`delivery-${capability.mode}`}>{labels[capability.mode]}</label
-          >{:else}<strong>{labels[capability.mode]}</strong>{/if}
+        {#if selectable}<label for={`delivery-${capability.mode}`}>
+            {labels[capability.mode]}
+          </label>{:else}<strong>{labels[capability.mode]}</strong>{/if}
         <p class="helper" id={`reason-${capability.mode}`}>
           {capability.available
             ? capability.mode === 'patch'
@@ -37,8 +38,10 @@
         </p>
         {#if !capability.available && capability.reason.includes('Contents: write')}<a
             class="helper text-link"
-            href="/repositories">Update app permissions</a
-          >{/if}
+            href="/repositories"
+          >
+            Update app permissions
+          </a>{/if}
       </div>
     </div>
   {/each}

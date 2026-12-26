@@ -10,6 +10,7 @@
   class={['notice', { error: kind === 'error', success: kind === 'success' }]}
   role={kind === 'error' ? 'alert' : 'status'}
 >
-  <span>{message}</span>{#if retry}<button class="button small" onclick={retry}>Try again</button
-    >{/if}
+  <span>{message}</span>{#if retry}<button class="button small" onclick={retry}>
+      Try again
+    </button>{/if}
 </div>

@@ -31,8 +31,9 @@
   </p>
   <div class="segmented conversation-filters" role="group" aria-label="Conversation filters">
     <button aria-pressed={!unresolved} onclick={() => (unresolved = false)}>All</button>
-    <button aria-pressed={unresolved} onclick={() => (unresolved = true)}>Unresolved threads</button
-    >
+    <button aria-pressed={unresolved} onclick={() => (unresolved = true)}>
+      Unresolved threads
+    </button>
     <button aria-pressed={hideBots} onclick={() => (hideBots = !hideBots)}>Hide bots</button>
   </div>
   {#if truncated}<p class="truncation helper" role="note">
@@ -40,8 +41,10 @@
         class="text-link"
         href={detail.url}
         target="_blank"
-        rel="noreferrer">View on GitHub</a
+        rel="noreferrer"
       >
+        View on GitHub
+      </a>
     </p>{/if}
   <div class="timeline">
     {#each items as item (item.kind === 'comment' ? item.comment.id : item.kind === 'review' ? item.review.id : item.thread.id)}
@@ -51,26 +54,29 @@
         {:else}
           {#snippet reviewBody()}
             <div class="review-heading">
-              <strong
-                >{hideBots && item.review.author.bot
+              <strong>
+                {hideBots && item.review.author.bot
                   ? 'Review discussion'
-                  : item.review.author.login || 'Deleted user'}</strong
-              >
+                  : item.review.author.login || 'Deleted user'}
+              </strong>
               <span
                 class={{
                   approved: item.review.state === 'APPROVED',
                   changes: item.review.state === 'CHANGES_REQUESTED',
-                }}>{reviewDecision(item.review.state)}</span
+                }}
               >
+                {reviewDecision(item.review.state)}
+              </span>
               {#if item.review.submitted_at}<a
                   href={item.review.url}
                   class="muted"
                   target="_blank"
                   rel="noreferrer"
-                  ><time datetime={item.review.submitted_at}
-                    >{relative(item.review.submitted_at)}</time
-                  ></a
-                >{/if}
+                >
+                  <time datetime={item.review.submitted_at}>
+                    {relative(item.review.submitted_at)}
+                  </time>
+                </a>{/if}
             </div>
             {#if item.review.body && (!hideBots || !item.review.author.bot)}<GithubBody
                 body={item.review.body}
@@ -81,11 +87,11 @@
           {/snippet}
           {#if item.review.author.revera && !hideBots}
             <details class="revera-row">
-              <summary
-                >Revera review · {item.review.submitted_at
+              <summary>
+                Revera review · {item.review.submitted_at
                   ? relative(item.review.submitted_at)
-                  : 'Pending'}</summary
-              >
+                  : 'Pending'}
+              </summary>
               <div class="expanded">{@render reviewBody()}</div>
             </details>
           {:else}{@render reviewBody()}{/if}

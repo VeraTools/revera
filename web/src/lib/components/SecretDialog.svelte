@@ -57,8 +57,10 @@
           <Dialog.Close class="button" disabled={busy}>Cancel</Dialog.Close><button
             class="button primary"
             type="submit"
-            disabled={busy || !value.trim()}>{busy ? 'Saving…' : 'Set key'}</button
+            disabled={busy || !value.trim()}
           >
+            {busy ? 'Saving…' : 'Set key'}
+          </button>
         </div>
       </form>
     </Dialog.Content>

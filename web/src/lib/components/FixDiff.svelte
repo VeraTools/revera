@@ -33,13 +33,13 @@
       {open}
       ontoggle={(event) => (toggled[key] = event.currentTarget.open)}
     >
-      <summary
-        ><span class="mono">{block.path}</span>{#if block.file}<span class="file-stats"
-            ><span class="muted">{block.file.status}</span>
+      <summary>
+        <span class="mono">{block.path}</span>{#if block.file}<span class="file-stats">
+            <span class="muted">{block.file.status}</span>
             <span class="added">+{block.file.additions}</span>
-            <span class="removed">−{block.file.deletions}</span></span
-          >{/if}</summary
-      >
+            <span class="removed">−{block.file.deletions}</span>
+          </span>{/if}
+      </summary>
       {#if open}<pre
           aria-label={`Diff for ${block.path}`}>{#each block.lines as line, index (index)}<span
               class={{

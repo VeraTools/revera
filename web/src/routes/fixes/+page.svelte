@@ -85,39 +85,44 @@
       { value: '', label: 'All states' },
       ...states.map((value) => ({ value, label: value.replaceAll('_', ' ') })),
     ]}
-  /><span class="result-count"
-    >{filtered.length} {filtered.length === 1 ? 'request' : 'requests'}</span
-  >
+  /><span class="result-count">
+    {filtered.length}
+    {filtered.length === 1 ? 'request' : 'requests'}
+  </span>
 </div>
 {#if error}<Notice message={error} retry={load} />{/if}
 {#if filtered.length}<div class="table-scroll">
     <table class="fixes-table">
-      <thead
-        ><tr
-          ><th>Pull request / reviewed SHA</th><th>Requested by</th><th>Source</th><th>State</th><th
-            >Findings</th
-          ><th>Updated</th></tr
-        ></thead
-      ><tbody>
-        {#each filtered as fix (fix.id)}<tr
-            ><td
-              ><a class="row-title" href={`/fixes/${fix.id}`}>{fix.pr_title}</a>
+      <thead>
+        <tr>
+          <th>Pull request / reviewed SHA</th><th>Requested by</th><th>Source</th><th>State</th><th>
+            Findings
+          </th><th>Updated</th>
+        </tr>
+      </thead><tbody>
+        {#each filtered as fix (fix.id)}<tr>
+            <td>
+              <a class="row-title" href={`/fixes/${fix.id}`}>{fix.pr_title}</a>
               <div class="row-meta">
                 {fix.repo}
-                <a class="text-link" href={fix.pr_url} target="_blank" rel="noreferrer">#{fix.pr}</a
-                >
+                <a class="text-link" href={fix.pr_url} target="_blank" rel="noreferrer">
+                  #{fix.pr}
+                </a>
                 @
-                <code title={fix.head_sha}>{fix.head_sha.slice(0, 8)}</code
-                >{#if fix.repo_source === 'external'}<span class="badge">External · patch only</span
-                  >{/if}
-              </div></td
-            ><td>{fix.requested_by}</td><td>{fix.source}</td><td><FixStatus state={fix.state} /></td
-            ><td class="tabular">{fix.findings_count}</td><td class="muted nowrap"
-              ><time datetime={fix.updated_at} title={new Date(fix.updated_at).toLocaleString()}
-                >{relative(fix.updated_at)}</time
-              ></td
-            ></tr
-          >{/each}
+                <code title={fix.head_sha}>
+                  {fix.head_sha.slice(0, 8)}
+                </code>{#if fix.repo_source === 'external'}<span class="badge">
+                    External · patch only
+                  </span>{/if}
+              </div>
+            </td><td>{fix.requested_by}</td><td>{fix.source}</td><td>
+              <FixStatus state={fix.state} />
+            </td><td class="tabular">{fix.findings_count}</td><td class="muted nowrap">
+              <time datetime={fix.updated_at} title={new Date(fix.updated_at).toLocaleString()}>
+                {relative(fix.updated_at)}
+              </time>
+            </td>
+          </tr>{/each}
       </tbody>
     </table>
   </div>{:else if loading}<p class="loading" role="status">Loading fixes…</p>{:else if !error}<div
@@ -128,8 +133,9 @@
         ? 'No fix requests in this state.'
         : 'No fix requests yet. Open a complete review with accepted findings and choose “Fix with Revera”, or request a fix with a PR mention or the GitHub Checks action. Generating a preview needs your consent.'}
     </p>
-    {#if stateFilter}<button class="button" onclick={() => filter('')}>Clear filter</button
-      >{:else}<a class="button" href="/reviews">Open reviews</a>{/if}
+    {#if stateFilter}<button class="button" onclick={() => filter('')}>
+        Clear filter
+      </button>{:else}<a class="button" href="/reviews">Open reviews</a>{/if}
   </div>{/if}
 
 <style>

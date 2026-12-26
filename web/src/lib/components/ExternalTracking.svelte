@@ -85,9 +85,9 @@
     Tracking is {enabled ? 'enabled' : 'off'}.
     <a href="/settings?tab=external">External PR settings</a>
   </p>
-  <button class="button" disabled={busy} onclick={find}
-    >{busy ? 'Working…' : 'Find my open PRs'}</button
-  >
+  <button class="button" disabled={busy} onclick={find}>
+    {busy ? 'Working…' : 'Find my open PRs'}
+  </button>
   {#if prs}
     <div class="field" style="margin-top: 16px">
       <label for="tracking-mode">Tracking review mode</label><SelectField
@@ -114,11 +114,13 @@
               !enabled ||
               tracked.some((item) => item.url === pr.url && item.status === 'tracking')}
             title={!enabled ? 'Enable tracking in External PR settings first' : ''}
-            onclick={() => act(pr, 'track')}>Track</button
+            onclick={() => act(pr, 'track')}
           >
-          <button class="button" disabled={busy} onclick={() => act(pr, 'review')}
-            >Review once</button
-          >
+            Track
+          </button>
+          <button class="button" disabled={busy} onclick={() => act(pr, 'review')}>
+            Review once
+          </button>
           <button class="button" disabled={busy} onclick={() => act(pr, 'ignore')}>Ignore</button>
         </div>
       </div>
@@ -137,8 +139,10 @@
       {#if pr.status === 'tracking'}<button
           class="button"
           disabled={busy}
-          onclick={() => untrack(pr)}>Untrack</button
-        >{/if}
+          onclick={() => untrack(pr)}
+        >
+          Untrack
+        </button>{/if}
     </div>
   {/each}
   {#if message}<p role="status">{message}</p>{/if}

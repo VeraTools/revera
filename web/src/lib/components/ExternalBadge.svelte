@@ -3,7 +3,7 @@
 </script>
 
 {#if source === 'external'}
-  <span class="badge" title="Private to this dashboard. Nothing is posted on GitHub."
-    >External · private</span
-  >
+  <span class="badge" title="Private to this dashboard. Nothing is posted on GitHub.">
+    External · private
+  </span>
 {/if}

@@ -8,21 +8,22 @@
 {#snippet content()}
   <div class="comment-meta">
     <strong>{comment.author.login || 'Deleted user'}</strong>{#if comment.author.bot}<span
-        class="badge">Bot</span
-      >{/if}<a class="muted" href={comment.url} target="_blank" rel="noreferrer"
-      ><time datetime={comment.created_at} title={new Date(comment.created_at).toLocaleString()}
-        >{relative(comment.created_at)}</time
-      ></a
-    >
+        class="badge"
+      >
+        Bot
+      </span>{/if}<a class="muted" href={comment.url} target="_blank" rel="noreferrer">
+      <time datetime={comment.created_at} title={new Date(comment.created_at).toLocaleString()}>
+        {relative(comment.created_at)}
+      </time>
+    </a>
   </div>
   <GithubBody body={comment.body} />
 {/snippet}
 {#if comment.author.revera}
   <details class="revera-row">
-    <summary
-      >Revera review · <time datetime={comment.created_at}>{relative(comment.created_at)}</time
-      ></summary
-    >
+    <summary>
+      Revera review · <time datetime={comment.created_at}>{relative(comment.created_at)}</time>
+    </summary>
     <div class="expanded">{@render content()}</div>
   </details>
 {:else}<div class="comment">{@render content()}</div>{/if}

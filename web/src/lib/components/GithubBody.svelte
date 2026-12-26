@@ -9,8 +9,10 @@
 {#if long}<button
     class="button small ghost disclosure"
     aria-expanded={expanded}
-    onclick={() => (expanded = !expanded)}>{expanded ? 'Show less' : 'Show more'}</button
-  >{/if}
+    onclick={() => (expanded = !expanded)}
+  >
+    {expanded ? 'Show less' : 'Show more'}
+  </button>{/if}
 
 <style>
   .github-body {

@@ -61,9 +61,9 @@
             class="select-item"
           >
             {#snippet children({ selected })}
-              <span>{item.label}</span><span class="select-check"
-                >{#if selected}<Check size={14} />{/if}</span
-              >
+              <span>{item.label}</span><span class="select-check">
+                {#if selected}<Check size={14} />{/if}
+              </span>
             {/snippet}
           </Select.Item>
         {/each}

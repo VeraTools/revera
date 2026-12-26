@@ -61,56 +61,59 @@
 
 <div class="pull-actions">
   {#if pull.review.state === 'reviewing'}
-    <button class="button small danger" disabled={busy} onclick={() => void cancel()}
-      ><Square size={12} />Cancel</button
-    >
+    <button class="button small danger" disabled={busy} onclick={() => void cancel()}>
+      <Square size={12} />Cancel
+    </button>
   {:else if inactive}
     <span class="helper">{pull.merged ? 'Merged' : 'Closed'}</span>
   {:else if canFix(pull)}
-    <a class="button small" href={`/fixes/new?job=${encodeURIComponent(pull.review.latest!.id)}`}
-      >Fix findings</a
-    >
+    <a class="button small" href={`/fixes/new?job=${encodeURIComponent(pull.review.latest!.id)}`}>
+      Fix findings
+    </a>
   {:else if needsReview.has(pull.review.state)}
-    <span title={hint}
-      ><button class="button small" disabled={busy || off} onclick={() => void queue()}
-        >Review</button
-      ></span
-    >
+    <span title={hint}>
+      <button class="button small" disabled={busy || off} onclick={() => void queue()}>
+        Review
+      </button>
+    </span>
   {/if}
   <DropdownMenu.Root>
     <DropdownMenu.Trigger
       class="button ghost icon small"
       aria-label={`Actions for ${pull.repo} #${pull.number}`}
-      ><MoreHorizontal size={17} /></DropdownMenu.Trigger
     >
-    <DropdownMenu.Portal
-      ><DropdownMenu.Content class="menu pull-menu" sideOffset={4} align="end">
+      <MoreHorizontal size={17} />
+    </DropdownMenu.Trigger>
+    <DropdownMenu.Portal>
+      <DropdownMenu.Content class="menu pull-menu" sideOffset={4} align="end">
         {#if !inactive}<div class="menu-heading helper">Review with mode</div>
           {#each ['quick', 'standard', 'deep'] as mode}
             <DropdownMenu.Item
               class="menu-item"
               disabled={busy || off}
               onSelect={() => void queue(mode as ReviewMode)}
-              ><GitPullRequest size={14} />{mode[0].toUpperCase() +
-                mode.slice(1)}</DropdownMenu.Item
             >
+              <GitPullRequest size={14} />{mode[0].toUpperCase() + mode.slice(1)}
+            </DropdownMenu.Item>
           {/each}{/if}
         {#if hint}<p class="menu-hint helper">{hint}</p>{/if}
         {#if pull.review.latest}<DropdownMenu.Item
             class="menu-item"
             onSelect={() => void goto(`/reviews/${encodeURIComponent(pull.review.latest!.id)}`)}
-            >View latest review</DropdownMenu.Item
-          >{/if}
-        {#if off}<DropdownMenu.Item class="menu-item" onSelect={() => void goto('/repositories')}
-            >Repositories</DropdownMenu.Item
-          >{/if}
+          >
+            View latest review
+          </DropdownMenu.Item>{/if}
+        {#if off}<DropdownMenu.Item class="menu-item" onSelect={() => void goto('/repositories')}>
+            Repositories
+          </DropdownMenu.Item>{/if}
         <DropdownMenu.Item
           class="menu-item"
           onSelect={() => window.open(pull.url, '_blank', 'noopener,noreferrer')}
-          >Open on GitHub<ArrowUpRight size={13} /></DropdownMenu.Item
         >
-      </DropdownMenu.Content></DropdownMenu.Portal
-    >
+          Open on GitHub<ArrowUpRight size={13} />
+        </DropdownMenu.Item>
+      </DropdownMenu.Content>
+    </DropdownMenu.Portal>
   </DropdownMenu.Root>
 </div>
 

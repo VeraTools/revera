@@ -12,13 +12,13 @@
 
 {#snippet jobRow(job: JobSummary)}
   <li>
-    <a href={`/reviews/${encodeURIComponent(job.id)}`} class="history-link"
-      ><Status status={job.status} /><span class="history-meta"
-        >{job.kind === 'review' ? `${job.mode} review` : 'Index'} · {triggerLabel(job.trigger)} · {relative(
+    <a href={`/reviews/${encodeURIComponent(job.id)}`} class="history-link">
+      <Status status={job.status} /><span class="history-meta">
+        {job.kind === 'review' ? `${job.mode} review` : 'Index'} · {triggerLabel(job.trigger)} · {relative(
           job.finished_at || job.queued_at,
-        )}</span
-      ></a
-    >
+        )}
+      </span>
+    </a>
   </li>
 {/snippet}
 <aside class="revera-card" aria-labelledby="revera-heading">
@@ -42,14 +42,16 @@
       {#if detail.review.state === 'outdated'}<p class="helper stale">
           New commits since this review
         </p>{/if}
-      <a class="text-link open-review" href={`/reviews/${encodeURIComponent(latest.id)}`}
-        >Open review</a
-      >
+      <a class="text-link open-review" href={`/reviews/${encodeURIComponent(latest.id)}`}>
+        Open review
+      </a>
     {:else}<p class="helper reviewed">No Revera review yet.</p>{/if}
     {#if canFix(detail)}<a
         class="button small fix-action"
-        href={`/fixes/new?job=${encodeURIComponent(latest!.id)}`}>Fix findings</a
-      >{/if}
+        href={`/fixes/new?job=${encodeURIComponent(latest!.id)}`}
+      >
+        Fix findings
+      </a>{/if}
   </div>
   <section class="history">
     <h3>Job history</h3>
@@ -69,22 +71,22 @@
       <h3>Fix requests</h3>
       <ul>
         {#each detail.fixes as fix (fix.id)}<li>
-            <a class="history-link" href={`/fixes/${encodeURIComponent(fix.id)}`}
-              ><FixStatus state={fix.state} /><span class="history-meta"
-                >{fix.findings_count}
-                {fix.findings_count === 1 ? 'finding' : 'findings'} · {relative(
-                  fix.updated_at,
-                )}</span
-              ></a
-            >
+            <a class="history-link" href={`/fixes/${encodeURIComponent(fix.id)}`}>
+              <FixStatus state={fix.state} /><span class="history-meta">
+                {fix.findings_count}
+                {fix.findings_count === 1 ? 'finding' : 'findings'} · {relative(fix.updated_at)}
+              </span>
+            </a>
           </li>{/each}
       </ul>
     </section>{/if}
   <p class="helper policy">
     Trigger: <span>{detail.trigger}</span> · Mode: <span>{detail.mode}</span><br /><a
       class="text-link"
-      href={`/repositories?q=${encodeURIComponent(detail.repo)}`}>Repository settings</a
+      href={`/repositories?q=${encodeURIComponent(detail.repo)}`}
     >
+      Repository settings
+    </a>
   </p>
 </aside>
 

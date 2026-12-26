@@ -50,9 +50,9 @@
   </div>
   {#if enabled}
     <div class="field" style="max-width: 400px; margin: 24px 0">
-      <label for="web-search-env"
-        >Key environment variable <span class="muted">(optional)</span></label
-      >
+      <label for="web-search-env">
+        Key environment variable <span class="muted">(optional)</span>
+      </label>
       <input
         id="web-search-env"
         class="mono"
@@ -66,9 +66,9 @@
             label={`Set in ${source}${source === 'dashboard' && secret?.environment ? ' (overrides environment)' : ''}`}
           />
         {:else}<span class="helper">Using the free endpoint</span>{/if}
-        <button class="button small" onclick={addKey}
-          >{source === 'missing' ? 'Add key' : 'Replace key'}</button
-        >
+        <button class="button small" onclick={addKey}>
+          {source === 'missing' ? 'Add key' : 'Replace key'}
+        </button>
         {#if source === 'dashboard'}
           <button class="button ghost small" onclick={() => removeKey(keyEnv)}>Remove</button>
         {/if}
