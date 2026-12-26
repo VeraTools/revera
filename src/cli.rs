@@ -1130,7 +1130,7 @@ async fn doctor(
 
     if !cfg.vera.enabled {
         println!(
-            "vera: disabled (repository search is lexical-only; add a vera: block with an embedding endpoint to enable)"
+            "vera: disabled (repository search is lexical-only; add a vera: block to enable semantic search)"
         );
     } else if !trust_ok {
         println!("vera: SKIPPED — trust checks failed");

@@ -11,7 +11,8 @@ names and configuration labels below identify the routes used for those runs.
 
 **Jump to results:**
 - [Held-out real bugs (2026-10-31, rerun 2026-11-02)](#recall-and-clean-commit-precision-on-held-out-real-bugs-2026-10-31) — 38-case SZZ evaluation across Python, Go, Rust, and TypeScript
-- [Bounded validator (2026-12-25)](#bounded-validator-2026-12-25) and [ideas not adopted (2026-12-26)](#ideas-that-were-not-adopted-2026-12-26) — the most recent runs
+- [Bounded validator (2026-12-25)](#bounded-validator-2026-12-25) and [ideas not adopted (2026-12-26)](#ideas-that-were-not-adopted-2026-12-26)
+- [Fifteen public pull requests (2026-12-26)](#fifteen-public-pull-requests-2026-12-26) — what Revera reports on ordinary merged changes
 - [Strategy and model comparisons](#strategy-and-retrieval-comparison-meta-muse-spark-on-every-route) — `baseline` vs `delegated` vs `panel`, Vera vs lexical, and model matrix
 - [Frozen-candidate harness](#frozen-candidate-harness) — replaying one candidate set across validators
 - [Opt-in web search](#opt-in-web-search) — paired Exa evaluation
@@ -564,6 +565,55 @@ The scorer missed two correct reports from the current prompt: one used other
 words, the other covered two known defects at a single line. The remaining 23
 cases were not run because the model's quota ran out. With no measured gain,
 the prompt stays as it is.
+
+## Fifteen public pull requests (2026-12-26)
+
+This run shows what Revera reports on ordinary merged pull requests. It does not
+measure how many bugs it finds, because those pull requests were not audited
+separately.
+
+- **Version and models:** v0.16.1 (`92fb381`). Claude Sonnet 5.6 at medium effort
+  was both investigator and validator. Vera was off.
+- **Selection:** one pull request each from 15 well-known repositories, chosen by a
+  fixed rule before the first review: the most recently merged one, between
+  2026-10-27 and 2026-12-19, with 50 to 800 changed lines. Bot, documentation,
+  dependency and release changes were excluded.
+- **Runs:** one local dry run each, limited to 600 seconds. Nothing was posted.
+- **Checking:** an AI assistant checked each finding against the code, tests,
+  review comments and later commits. Nothing was built or run, so no finding has
+  been reproduced.
+
+Revera reported six findings on five pull requests: one correct, four correct but
+minor, one unsettled, and none wrong outright. None was high severity. Thirteen
+runs completed and two were partial. The median review took 1.1 minutes, and all 15
+used 3.56M prompt tokens (2.61M cached) and 184k completion tokens.
+
+| Pull request | Language | Status | Minutes | Findings | Verdict |
+|---|---|---|---|---|---|
+| [home-assistant/core#199095](https://github.com/home-assistant/core/pull/199095) | Python | partial | 0.9 | 0 | - |
+| [django/django#22286](https://github.com/django/django/pull/22286) | Python | complete | 0.1 | 0 | - |
+| [excalidraw/excalidraw#13106](https://github.com/excalidraw/excalidraw/pull/13106) | TypeScript | complete | 0.9 | 0 | - |
+| [vitejs/vite#24478](https://github.com/vitejs/vite/pull/24478) | TypeScript | complete | 1.5 | 1 | correct |
+| [n8n-io/n8n#48243](https://github.com/n8n-io/n8n/pull/48243) | TypeScript | complete | 2.1 | 1 | minor |
+| [prometheus/prometheus#20798](https://github.com/prometheus/prometheus/pull/20798) | Go | complete | 1.5 | 0 | - |
+| [caddyserver/caddy#8373](https://github.com/caddyserver/caddy/pull/8373) | Go | complete | 1.0 | 1 | minor |
+| [gohugoio/hugo#15785](https://github.com/gohugoio/hugo/pull/15785) | Go | complete | 0.5 | 0 | - |
+| [astral-sh/ruff#31988](https://github.com/astral-sh/ruff/pull/31988) | Rust | partial | 3.7 | 0 | - |
+| [denoland/deno#37211](https://github.com/denoland/deno/pull/37211) | Rust | complete | 0.8 | 0 | - |
+| [apache/kafka#24732](https://github.com/apache/kafka/pull/24732) | Java | complete | 2.7 | 1 | minor |
+| [spring-projects/spring-boot#53121](https://github.com/spring-projects/spring-boot/pull/53121) | Java | complete | 0.6 | 0 | - |
+| [duckdb/duckdb#30456](https://github.com/duckdb/duckdb/pull/30456) | C++ | complete | 1.1 | 0 | - |
+| [redis/redis#16534](https://github.com/redis/redis/pull/16534) | C | complete | 1.6 | 2 | 1 minor, 1 unsure |
+| [rails/rails#60725](https://github.com/rails/rails/pull/60725) | Ruby | complete | 1.1 | 0 | - |
+
+Three limits:
+
+- The trigger text of the Vite finding was partly wrong. It said a plain
+  `vite build` is enough, but the bug needs an experimental builder option.
+- In the Redis and Kafka reviews, the validator rejected a candidate that upstream
+  later fixed. The Redis one, an election timing bug, was a real miss. The Kafka gap
+  was older than the pull request.
+- Merged pull requests had already been reviewed, so easy bugs were probably gone.
 
 ## Opt-in web search
 
