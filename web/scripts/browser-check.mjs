@@ -1156,6 +1156,9 @@ async function checkDashboardQol() {
       example: renderSummary(
         '## Revera review\n\n**Status: complete** — 1 new finding\n\n- **[medium]** `slop/compare.go`:146 — Negative deltas\n\n> Review incomplete: investigator reported 1 unchecked area(s).\n\n### Resolved since last review\n\n- shortSHA panics on abbreviated commits\n\n_Timing: total 75s_\n\n<sub>revera · strategy baseline</sub>',
       ),
+      handoff: renderSummary(
+        'Before\n\n<details><summary>Fix with your coding agent</summary>\n\n```text\nclaim\n```\n\n</details>\n\n**Want Revera to fix these?**\n',
+      ),
     };
   });
   assert.equal(rendered.xss.includes('<img'), false);
@@ -1171,6 +1174,7 @@ async function checkDashboardQol() {
   for (const tag of ['<ul>', '<blockquote>', '<code>', '<h4>', 'summary-footer'])
     assert.ok(rendered.example.includes(tag));
   assert.equal(rendered.example.includes('##'), false);
+  assert.equal(rendered.handoff, '<p>Before</p>');
   await page.goto(`${base}/reviews?repo=northstar%2Fapi&status=complete&kind=review&q=%23227`);
   await page.waitForFunction(
     () => document.querySelector('.result-count')?.textContent === '1 job',
