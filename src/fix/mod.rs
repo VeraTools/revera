@@ -409,7 +409,7 @@ async fn run_with_client(
                 StopReason::ToolBudget => Stop::ToolBudget,
                 StopReason::TimeBudget => Stop::TimeBudget,
                 StopReason::NoTerminalCall => Stop::NoTerminalCall,
-                StopReason::ProviderError => Stop::ProviderError,
+                StopReason::ProviderError(_) => Stop::ProviderError,
             },
             r.tool_calls,
             r.repaired,

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - CLI config errors include the cause, such as the unknown field and the fields it could be.
+- A review stopped by a failed model call says why in the summary and the report (authentication, model or endpoint not found, connection, timeout, rate limit, quota) with a next step, instead of `ProviderError`.
 
 ## v0.16.1
 

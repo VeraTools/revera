@@ -434,8 +434,14 @@ pub async fn validate_candidates(
                     if !recheck {
                         cand.validation_status = Some(ValidationStatus::Uncertain);
                     }
-                    cand.rationale = Some(format!("validator unavailable: {stopped:?}"));
-                    format!("error:{stopped:?}")
+                    cand.rationale = Some(format!("validator unavailable: {stopped}"));
+                    if let StopReason::ProviderError(why) = stopped {
+                        reason.get_or_insert_with(|| format!("validator stopped early: {why}"));
+                    }
+                    format!(
+                        "error:{}",
+                        crate::text::excerpt_bytes(&stopped.to_string(), 60)
+                    )
                 }
                 Err(e) => {
                     clean = false;

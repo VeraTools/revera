@@ -618,3 +618,57 @@ fn config_errors_name_the_cause() {
         );
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_model_calls_say_why_without_provider_text() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let repo = two_commit_repo();
+    let w = tempfile::tempdir().unwrap();
+    let cfg = w.path().join("cfg.yaml");
+    let run = |url: &str, strategy: &str| {
+        std::fs::write(
+            &cfg,
+            format!(
+                "review: {{strategy: {strategy}}}\nbudget: {{retries: 0}}\nvera: {{enabled: false}}\nmodels:\n  investigator: {{protocol: openai-chat, base_url: \"{url}\", model: m, api_key_env: REVERA_T_WHY_KEY}}\n  scouts: [{{name: s, protocol: openai-chat, base_url: \"{url}\", model: m, api_key_env: REVERA_T_WHY_KEY}}]\n",
+            ),
+        )
+        .unwrap();
+        let out = w.path().join("report.json");
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(["review", "--base", "HEAD~1", "--config"])
+            .arg(&cfg)
+            .arg("--out")
+            .arg(&out)
+            .env("REVERA_T_WHY_KEY", "sk-why-0123456789abcdef")
+            .output()
+            .unwrap();
+        assert_eq!(res.status.code(), Some(2));
+        let report = std::fs::read_to_string(&out).unwrap();
+        (String::from_utf8(res.stdout).unwrap(), report)
+    };
+    for (status, strategy, stopped, why) in [
+        (401, "baseline", "investigator", "authentication failed"),
+        (404, "panel", "scout", "check the model ID"),
+        (403, "delegated", "lead planner", "authentication failed"),
+        (429, "baseline", "investigator", "rate limited"),
+        (400, "baseline", "investigator", "see the run log"),
+    ] {
+        let server = MockServer::start().await;
+        Mock::given(any())
+            .respond_with(ResponseTemplate::new(status).set_body_string("provider-canary"))
+            .mount(&server)
+            .await;
+        let (stdout, report) = run(&format!("{}/v1", server.uri()), strategy);
+        for text in [&stdout, &report] {
+            assert!(
+                text.contains(stopped) && text.contains("stopped early: ") && text.contains(why),
+                "{status} {strategy}: {text}"
+            );
+            assert!(!text.contains("ProviderError"), "{text}");
+            assert!(!text.contains("provider-canary"), "{text}");
+        }
+    }
+    let (stdout, _) = run("http://127.0.0.1:1/v1", "baseline");
+    assert!(stdout.contains("connection failed"), "{stdout}");
+}
