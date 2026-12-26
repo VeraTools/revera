@@ -165,8 +165,8 @@
     </div>
   </div>
   <div class="notice" role="note">
-    <span
-      ><strong>Effective policy:</strong>
+    <span>
+      <strong>Effective policy:</strong>
       {fixes.execution
         ? fixes.trigger === 'after_review'
           ? 'Generate after complete reviews with accepted findings.'
@@ -178,8 +178,8 @@
         ? 'GitHub writes require approval.'
         : fixes.delivery === 'draft_pr'
           ? 'Ready previews publish as draft PRs without approval when that destination is available.'
-          : 'Patch previews never write to GitHub.'} Server caps still apply.</span
-    >
+          : 'Patch previews never write to GitHub.'} Server caps still apply.
+    </span>
   </div>
   <div class="toggle-row">
     <div>
@@ -290,9 +290,9 @@
       <label for="fix-branch-prefix">Fix branch prefix</label><input
         id="fix-branch-prefix"
         bind:value={fixes.branch_prefix}
-      /><small
-        >Used for new fix branches. Revera never force-pushes or overwrites an existing branch.</small
-      >
+      /><small>
+        Used for new fix branches. Revera never force-pushes or overwrites an existing branch.
+      </small>
     </div>
   </details>
   <details class="fix-settings-group">
@@ -301,10 +301,10 @@
       <Status
         status={data.sandbox.available ? 'ready' : 'failed'}
         label={data.sandbox.available ? 'Sandbox available' : 'Sandbox unavailable'}
-      /><span class="helper"
-        >{data.sandbox.reason ||
-          (data.sandbox.proc ? '/proc mount available.' : 'Runs without a /proc mount.')}</span
-      >
+      /><span class="helper">
+        {data.sandbox.reason ||
+          (data.sandbox.proc ? '/proc mount available.' : 'Runs without a /proc mount.')}
+      </span>
     </div>
     <p class="helper">
       Generation and verification use isolated workspaces. Tests run without network access or
@@ -319,16 +319,17 @@
         oninput={(event) => command(event.currentTarget.value)}
         placeholder="cargo test --lib"
         aria-invalid={!!commandError}
-        aria-describedby="fix-command-hint"></textarea><small id="fix-command-hint"
-        >Space-separated arguments; quote arguments containing spaces. Runs directly, not through a
-        shell. Leave empty for no configured tests.</small
-      >{#if commandError}<Notice message={commandError} />{/if}
+        aria-describedby="fix-command-hint"></textarea><small id="fix-command-hint">
+        Space-separated arguments; quote arguments containing spaces. Runs directly, not through a
+        shell. Leave empty for no configured tests.
+      </small>{#if commandError}<Notice message={commandError} />{/if}
       <div class="argv" aria-label="Test command arguments">
-        {#each fixes.test_command as arg, i}<code
-            ><span class="muted">{i}:</span> {JSON.stringify(arg)}</code
-          >{:else}<span class="helper"
-            >No test command configured. Do not interpret this as tests passed.</span
-          >{/each}
+        {#each fixes.test_command as arg, i}<code>
+            <span class="muted">{i}:</span>
+            {JSON.stringify(arg)}
+          </code>{:else}<span class="helper">
+            No test command configured. Do not interpret this as tests passed.
+          </span>{/each}
       </div>
     </div>
     <div class="field-grid section">
@@ -393,9 +394,9 @@
               {disabled}
             />{/if}
           <div class="model-footer">
-            <button class="button small" {disabled} onclick={() => test(model.role)}
-              >{model.role === 'fixer' ? 'Test fix model' : 'Test fix verifier'}</button
-            >{#if tests[model.role]}<Status
+            <button class="button small" {disabled} onclick={() => test(model.role)}>
+              {model.role === 'fixer' ? 'Test fix model' : 'Test fix verifier'}
+            </button>{#if tests[model.role]}<Status
                 status={tests[model.role]!.ok ? 'complete' : 'failed'}
                 label={tests[model.role]!.ok
                   ? `${tests[model.role]!.latency_ms} ms`

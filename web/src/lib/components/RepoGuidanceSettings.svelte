@@ -162,9 +162,9 @@
     <Dialog.Content class="dialog guidance-dialog">
       <div class="guidance-heading">
         <Dialog.Title style="font-size: 18px; font-weight: 600">Review guidance</Dialog.Title>
-        <Dialog.Description class="dialog-description"
-          >{repo.full_name} · project rules and operator review notes.</Dialog.Description
-        >
+        <Dialog.Description class="dialog-description">
+          {repo.full_name} · project rules and operator review notes.
+        </Dialog.Description>
       </div>
       <div class="guidance-body">
         {#if settingsError && !initialized}<Notice
@@ -181,10 +181,10 @@
             onchange={(value) => (level = value as GuidanceMode | '')}
           />
           <small>{guidanceHint[effective]}</small>
-          {#if effective !== 'off'}<small class="caution"
-              >Reviews follow these files from the base commit. Enable only for repositories whose
-              default branch you trust.</small
-            >{/if}
+          {#if effective !== 'off'}<small class="caution">
+              Reviews follow these files from the base commit. Enable only for repositories whose
+              default branch you trust.
+            </small>{/if}
         </div>
         <div class="field guidance-notes">
           <label for="repo-guidance-notes">Review notes for this repository</label>
@@ -197,15 +197,16 @@
             aria-describedby="repo-guidance-notes-help repo-guidance-notes-count"
             aria-invalid={tooLong}></textarea>
           <div class="notes-meta">
-            <small id="repo-guidance-notes-help"
-              >Notes apply at any level, including Off, and are added to the global notes.</small
-            >
-            <small id="repo-guidance-notes-count" class={{ 'over-limit': tooLong }}
-              >{count} / {maxNotesCharacters}</small
-            >
+            <small id="repo-guidance-notes-help">
+              Notes apply at any level, including Off, and are added to the global notes.
+            </small>
+            <small id="repo-guidance-notes-count" class={{ 'over-limit': tooLong }}>
+              {count} / {maxNotesCharacters}
+            </small>
           </div>
-          {#if global.notes_chars > 0}<small>Global notes: {global.notes_chars} characters</small
-            >{/if}
+          {#if global.notes_chars > 0}<small>
+              Global notes: {global.notes_chars} characters
+            </small>{/if}
         </div>
         <section class="guidance-preview" aria-label="Guidance preview">
           <h3>
@@ -253,8 +254,10 @@
                       onclick={() => toggleFile(file.path)}
                     >
                       <span class="file-name">{file.path.split('/').at(-1)}</span><span
-                        class="file-size">{guidanceSize(file.bytes)}</span
+                        class="file-size"
                       >
+                        {guidanceSize(file.bytes)}
+                      </span>
                     </button>
                     <div class="file-reason">
                       {#if file.used}<span class="badge">Eligible</span>{:else}{file.reason}{/if}
@@ -283,9 +286,9 @@
                       aria-controls={openPath === skill.path ? contentId(skill.path) : undefined}
                       onclick={() => toggleFile(skill.path)}
                     >
-                      <span class="file-name">{skill.name}</span><span class="file-size"
-                        >{guidanceSize(skill.bytes)}</span
-                      >
+                      <span class="file-name">{skill.name}</span><span class="file-size">
+                        {guidanceSize(skill.bytes)}
+                      </span>
                     </button>
                     <p class="helper">{skill.description || 'No description provided.'}</p>
                   </div>
@@ -295,8 +298,9 @@
                     class="button small"
                     aria-expanded={showAll}
                     onclick={() => (showAll = !showAll)}
-                    >{showAll ? 'Show fewer' : `Show all ${data.skills.length}`}</button
-                  >{/if}
+                  >
+                    {showAll ? 'Show fewer' : `Show all ${data.skills.length}`}
+                  </button>{/if}
                 {#if data.skills_omitted}<p class="helper">
                     {data.skills_omitted} additional skills omitted by the index limits.
                   </p>{/if}
@@ -311,8 +315,10 @@
         <button
           class="button primary"
           disabled={busy || !dirty || tooLong}
-          onclick={() => void save()}>{busy ? 'Saving…' : 'Save'}</button
+          onclick={() => void save()}
         >
+          {busy ? 'Saving…' : 'Save'}
+        </button>
       </div>
     </Dialog.Content>
   </Dialog.Portal>

@@ -112,13 +112,13 @@
   }
 </script>
 
-<svelte:head
-  ><title>{detail ? `${detail.title} · Revera` : 'Pull request · Revera'}</title></svelte:head
->
+<svelte:head>
+  <title>{detail ? `${detail.title} · Revera` : 'Pull request · Revera'}</title>
+</svelte:head>
 <div class="pull-breadcrumb">
-  <a class="back-link" href="/pulls"><ArrowLeft size={14} />Pull requests</a><span class="muted"
-    >/</span
-  ><span>{route.owner}/{route.repo} #{route.number}</span>
+  <a class="back-link" href="/pulls"><ArrowLeft size={14} />Pull requests</a><span class="muted">
+    /
+  </span><span>{route.owner}/{route.repo} #{route.number}</span>
 </div>
 {#if notFound}<div class="empty-state">
     <h1>Pull request not found</h1>
@@ -133,29 +133,35 @@
     <header class="detail-header pull-header">
       <div class="header-copy">
         <div class="actions">
-          <span class="muted">#{detail.number}</span>{#if detail.draft}<span class="badge"
-              >Draft</span
-            >{/if}{#if detail.fork}<span class="badge">Fork</span>{/if}{#if detail.merged}<span
-              class="badge">Merged</span
-            >{:else if detail.state !== 'open'}<span class="badge">Closed</span>{/if}
+          <span class="muted">#{detail.number}</span>{#if detail.draft}<span class="badge">
+              Draft
+            </span>{/if}{#if detail.fork}<span class="badge">
+              Fork
+            </span>{/if}{#if detail.merged}<span class="badge">
+              Merged
+            </span>{:else if detail.state !== 'open'}<span class="badge">Closed</span>{/if}
         </div>
         <h1>{detail.title}</h1>
         <div class="row-meta">
-          <span>{detail.author.login || 'Deleted user'}</span><span>·</span><code
-            >{detail.head_ref}</code
-          ><ArrowRight size={12} /><code>{detail.base_ref}</code><span>·</span><span
-            class="additions">+{detail.additions}</span
-          ><span class="deletions">−{detail.deletions}</span><span
-            >{detail.changed_files} {detail.changed_files === 1 ? 'file' : 'files'}</span
-          >{#if detail.review_decision}<span>·</span><span
-              >{reviewDecision(detail.review_decision)}</span
-            >{/if}
+          <span>{detail.author.login || 'Deleted user'}</span><span>·</span><code>
+            {detail.head_ref}
+          </code><ArrowRight size={12} /><code>{detail.base_ref}</code><span>·</span><span
+            class="additions"
+          >
+            +{detail.additions}
+          </span><span class="deletions">−{detail.deletions}</span><span>
+            {detail.changed_files}
+            {detail.changed_files === 1 ? 'file' : 'files'}
+          </span>{#if detail.review_decision}<span>·</span><span>
+              {reviewDecision(detail.review_decision)}
+            </span>{/if}
         </div>
         {#if detail.labels.length}<div class="labels">
-            {#each detail.labels as label}<span class="badge" style={labelStyle(label.color)}
-                >{label.name}</span
-              >{/each}{#if detail.truncated.labels}<span class="muted">more labels on GitHub</span
-              >{/if}
+            {#each detail.labels as label}<span class="badge" style={labelStyle(label.color)}>
+                {label.name}
+              </span>{/each}{#if detail.truncated.labels}<span class="muted">
+                more labels on GitHub
+              </span>{/if}
           </div>{/if}
       </div>
       <div class="header-actions">
@@ -166,9 +172,9 @@
           onrefresh={load}
           onsuccess={notice.success}
           onerror={notice.failure}
-        /><a class="button small ghost" href={detail.url} target="_blank" rel="noreferrer"
-          >Open on GitHub<ArrowUpRight size={13} /></a
-        >
+        /><a class="button small ghost" href={detail.url} target="_blank" rel="noreferrer">
+          Open on GitHub<ArrowUpRight size={13} />
+        </a>
       </div>
     </header>
     <div class="pull-detail-layout">

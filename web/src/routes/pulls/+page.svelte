@@ -170,11 +170,12 @@
         class="helper"
         datetime={inbox.refreshed_at}
         title={new Date(inbox.refreshed_at).toLocaleString()}
-        >Updated {relative(inbox.refreshed_at).toLowerCase()}</time
-      >{/if}
-    <button class="button" disabled={refreshing} onclick={() => void refresh()}
-      ><RefreshCw size={14} />{refreshing ? 'Refreshing…' : 'Refresh'}</button
-    >
+      >
+        Updated {relative(inbox.refreshed_at).toLowerCase()}
+      </time>{/if}
+    <button class="button" disabled={refreshing} onclick={() => void refresh()}>
+      <RefreshCw size={14} />{refreshing ? 'Refreshing…' : 'Refresh'}
+    </button>
   </div>
 </div>
 <div class="filters pull-filters">
@@ -188,21 +189,24 @@
   </div>
   <SelectField id="pull-repo" label="Repository" bind:value={repo} options={repoOptions} />
   <div class="visibility-filters">
-    <label><input type="checkbox" bind:checked={drafts} />Drafts</label><label
-      ><input type="checkbox" bind:checked={bots} />Bot authors</label
-    >
+    <label><input type="checkbox" bind:checked={drafts} />Drafts</label><label>
+      <input type="checkbox" bind:checked={bots} />Bot authors
+    </label>
   </div>
 </div>
 <div class="inbox-tabs">
   <div class="segmented" role="group" aria-label="Filter by review state">
     {#each segments as item}<button
         aria-pressed={segment === item.value}
-        onclick={() => (segment = item.value)}>{item.label} <span>{item.count}</span></button
-      >{/each}
+        onclick={() => (segment = item.value)}
+      >
+        {item.label} <span>{item.count}</span>
+      </button>{/each}
   </div>
-  <span class="result-count"
-    >{filtered.length} {filtered.length === 1 ? 'pull request' : 'pull requests'}</span
-  >
+  <span class="result-count">
+    {filtered.length}
+    {filtered.length === 1 ? 'pull request' : 'pull requests'}
+  </span>
 </div>
 {#if notice.state.error}<Notice message={notice.state.error} retry={load} />{/if}
 {#if notice.state.message}<Notice message={notice.state.message} kind="success" />{/if}
@@ -215,17 +219,21 @@
         <div class="pull-copy">
           <a class="row-title" href={pullPath(pull)}>{pull.title}</a>
           <div class="pull-badges">
-            <span class="helper">#{pull.number}</span>{#if pull.draft}<span class="badge"
-                >Draft</span
-              >{/if}{#if pull.fork}<span class="badge">Fork</span
-              >{/if}{#each pull.labels.slice(0, 3) as label}<span class="badge">{label}</span
-              >{/each}
+            <span class="helper">#{pull.number}</span>{#if pull.draft}<span class="badge">
+                Draft
+              </span>{/if}{#if pull.fork}<span class="badge">
+                Fork
+              </span>{/if}{#each pull.labels.slice(0, 3) as label}<span class="badge">
+                {label}
+              </span>{/each}
           </div>
           <div class="row-meta">
             <span>{pull.repo}</span><span>·</span><span>{pull.author}</span><span>·</span><time
               datetime={pull.updated_at}
-              title={new Date(pull.updated_at).toLocaleString()}>{relative(pull.updated_at)}</time
+              title={new Date(pull.updated_at).toLocaleString()}
             >
+              {relative(pull.updated_at)}
+            </time>
           </div>
         </div>
         <div class="row-actions">
@@ -242,14 +250,14 @@
   </ul>
 {:else if !notice.state.error}
   <div class="empty-state">
-    {#if !installed}No repositories are installed yet.<br /><a class="button" href="/repositories"
-        >Connect repositories</a
-      >
+    {#if !installed}No repositories are installed yet.<br /><a class="button" href="/repositories">
+        Connect repositories
+      </a>
     {:else if !inbox.pulls.length}No open pull requests.
       <p class="helper">New pull requests will appear here automatically.</p>
-    {:else}No pull requests match your filters.<br /><button class="button" onclick={clearFilters}
-        >Clear filters</button
-      >{/if}
+    {:else}No pull requests match your filters.<br /><button class="button" onclick={clearFilters}>
+        Clear filters
+      </button>{/if}
   </div>
 {/if}
 

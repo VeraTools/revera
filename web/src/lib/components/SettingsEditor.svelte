@@ -370,15 +370,16 @@
     kind="success"
   />{/if}
 {#if config && server}
-  <Tabs.Root value={tab} onValueChange={selectTab}
-    ><Tabs.List class="tabs-list" aria-label="Settings sections"
-      >{#each tabs as item}<Tabs.Trigger
+  <Tabs.Root value={tab} onValueChange={selectTab}>
+    <Tabs.List class="tabs-list" aria-label="Settings sections">
+      {#each tabs as item}<Tabs.Trigger
           class="tab-trigger"
           value={item.toLowerCase()}
           disabled={config.errors.length > 0 && item !== 'Advanced' && item !== 'External'}
-          >{item}</Tabs.Trigger
-        >{/each}</Tabs.List
-    >
+        >
+          {item}
+        </Tabs.Trigger>{/each}
+    </Tabs.List>
     <Tabs.Content value="models">
       <div class="section-heading">
         <div>
@@ -388,8 +389,10 @@
             Embedding and reranker models are on the <button
               type="button"
               class="text-link"
-              onclick={() => selectTab('retrieval')}>Retrieval tab</button
-            >.
+              onclick={() => selectTab('retrieval')}
+            >
+              Retrieval tab
+            </button>.
           </p>
         </div>
       </div>
@@ -402,8 +405,10 @@
                 {model.label}
                 {#if role === 'validator' && validatorInherits}<span
                     class="badge"
-                    style="margin-left: 8px">Inherits investigator</span
-                  >{/if}
+                    style="margin-left: 8px"
+                  >
+                    Inherits investigator
+                  </span>{/if}
               </h3>
               <p>
                 {model.description}
@@ -438,8 +443,9 @@
                   class="button small"
                   disabled={dirty || !!busy}
                   onclick={() => void test(role)}
-                  >{busy === role ? 'Testing…' : 'Test connection'}</button
-                >{#if tests[role]}<Status
+                >
+                  {busy === role ? 'Testing…' : 'Test connection'}
+                </button>{#if tests[role]}<Status
                     status={tests[role]!.ok ? 'complete' : 'failed'}
                     label={connectionLabel(role)}
                   />{/if}
@@ -473,12 +479,15 @@
               label={source === 'missing'
                 ? 'Key not set'
                 : `Set in ${source}${source === 'dashboard' && secrets.find((secret) => secret.name === name)?.environment ? ' (overrides environment)' : ''}`}
-            /><button class="button small" onclick={() => setKey(name)}>Set key</button
-            >{#if source === 'dashboard'}<button
+            /><button class="button small" onclick={() => setKey(name)}>
+              Set key
+            </button>{#if source === 'dashboard'}<button
                 class="button ghost small"
                 disabled={!!busy}
-                onclick={() => void removeSecret(name)}>Remove</button
-              >{/if}
+                onclick={() => void removeSecret(name)}
+              >
+                Remove
+              </button>{/if}
           </div>{:else}<p class="helper">This configuration does not reference any keys.</p>{/each}
       </section>
     </Tabs.Content>
@@ -495,8 +504,8 @@
           bind:valid={fixFormValid}
         />{/if}
     </Tabs.Content>
-    <Tabs.Content value="review"
-      ><section class="settings-section">
+    <Tabs.Content value="review">
+      <section class="settings-section">
         <div class="section-heading">
           <div>
             <h2>Review behavior</h2>
@@ -515,10 +524,9 @@
               options={triggers}
               onchange={(value) => (server!.default_trigger = value as Trigger)}
             />
-            <small
-              >Mention waits for a comment. Auto reviews new changes. Off stops reviews and
-              indexing.</small
-            >
+            <small>
+              Mention waits for a comment. Auto reviews new changes. Off stops reviews and indexing.
+            </small>
           </div>
           <div class="field">
             <label for="default-mode">Default mode</label>
@@ -528,9 +536,9 @@
               options={modes}
               onchange={(value) => (server!.default_mode = value as ReviewMode)}
             />
-            <small
-              >Quick uses a smaller budget. Standard uses your settings. Deep allows more time.</small
-            >
+            <small>
+              Quick uses a smaller budget. Standard uses your settings. Deep allows more time.
+            </small>
           </div>
           <div class="field">
             <label for="review-strategy">Strategy</label><SelectField
@@ -576,11 +584,11 @@
             onchange={(value) => config!.set(['review', 'guidance'], value)}
           />
           <small>{guidanceHint[isGuidanceMode(reviewGuidance) ? reviewGuidance : 'off']}</small>
-          <small
-            >Repositories can override this level in <a href="/repositories"
-              >Repositories → Review guidance</a
-            >.</small
-          >
+          <small>
+            Repositories can override this level in <a href="/repositories">
+              Repositories → Review guidance
+            </a>.
+          </small>
         </div>
         <div class="field" style="margin-top: 20px">
           <label for="review-notes">Review notes</label>
@@ -592,13 +600,16 @@
             placeholder="What should reviews focus on or ignore?"
             aria-describedby="review-notes-count"
             aria-invalid={reviewNotesTooLong}></textarea>
-          <small id="review-notes-count" style:color={reviewNotesTooLong ? 'var(--red)' : undefined}
-            >{reviewNotesCount} / {maxNotesCharacters} characters</small
-          >
           <small
-            >Notes apply at any level, including Off. Repositories can add notes in Repositories →
-            Review guidance.</small
+            id="review-notes-count"
+            style:color={reviewNotesTooLong ? 'var(--red)' : undefined}
           >
+            {reviewNotesCount} / {maxNotesCharacters} characters
+          </small>
+          <small>
+            Notes apply at any level, including Off. Repositories can add notes in Repositories →
+            Review guidance.
+          </small>
         </div>
         <div class="toggle-row" style="margin-top: 24px">
           <div>
@@ -646,22 +657,23 @@
             rows="3"
             value={server.skip_authors.join('\n')}
             oninput={(event) => (server!.skip_authors = list(event.currentTarget.value))}
-          ></textarea><small
-            >One GitHub login per line. These authors are skipped only for automatic reviews.</small
-          >
+          ></textarea><small>
+            One GitHub login per line. These authors are skipped only for automatic reviews.
+          </small>
         </div>
         {#if appSlug}<MentionCommands slug={appSlug} />{/if}
-      </section></Tabs.Content
-    >
-    <Tabs.Content value="budgets"
-      ><section class="settings-section">
+      </section>
+    </Tabs.Content>
+    <Tabs.Content value="budgets">
+      <section class="settings-section">
         <div class="section-heading">
           <div>
             <h2>Review limits</h2>
             <p>A limit stops the affected stage and marks the review partial.</p>
             <p>
-              {#if config.get(['profiles', 'quick'], null) !== null}Quick uses the <code>quick</code
-                > profile from your configuration.
+              {#if config.get(['profiles', 'quick'], null) !== null}Quick uses the <code>
+                  quick
+                </code> profile from your configuration.
               {:else}Quick: {quick.agent_max_tool_calls} tool calls and {minutes(
                   quick.agent_max_seconds,
                 )} min per agent, {minutes(quick.run_max_seconds)} min per review.{/if}
@@ -696,13 +708,13 @@
               value={config.get(['review', 'max_diff_bytes'], 200000)}
               oninput={(event) =>
                 setNumber(['review', 'max_diff_bytes'], event.currentTarget.valueAsNumber)}
-            /><small
-              >In bytes. Files that do not fit are left out and the review is marked partial.</small
-            >
+            /><small>
+              In bytes. Files that do not fit are left out and the review is marked partial.
+            </small>
           </div>
         </div>
-      </section></Tabs.Content
-    >
+      </section>
+    </Tabs.Content>
     <Tabs.Content value="retrieval">
       <section class="settings-section">
         <div class="section-heading">
@@ -752,8 +764,10 @@
                   <button
                     class="button small"
                     disabled={dirty || !!busy}
-                    onclick={() => void test('embedding')}>Test connection</button
+                    onclick={() => void test('embedding')}
                   >
+                    Test connection
+                  </button>
                   {#if tests.embedding}<Status
                       status={tests.embedding.ok ? 'complete' : 'failed'}
                       label={connectionLabel('embedding')}
@@ -773,8 +787,8 @@
       </section>
       <WebSearchFields {config} {secrets} {setKey} removeKey={removeSecret} />
     </Tabs.Content>
-    <Tabs.Content value="access"
-      ><section class="settings-section">
+    <Tabs.Content value="access">
+      <section class="settings-section">
         <div class="section-heading">
           <div>
             <h2>Access</h2>
@@ -788,9 +802,9 @@
               rows="5"
               value={server.admins.join('\n')}
               oninput={(event) => (server!.admins = list(event.currentTarget.value))}
-            ></textarea><small
-              >GitHub logins, one per line. Keep your own login to retain access.</small
-            >
+            ></textarea><small>
+              GitHub logins, one per line. Keep your own login to retain access.
+            </small>
           </div>
           <div class="field">
             <label for="owners">Allowed owners</label><textarea
@@ -798,19 +812,19 @@
               rows="5"
               value={server.allowed_owners.join('\n')}
               oninput={(event) => (server!.allowed_owners = list(event.currentTarget.value))}
-            ></textarea><small
-              >GitHub user or organization logins, one per line. Environment owners are merged in by
-              the server without being written here.</small
-            >{#if envAllowedOwners.length}<small
-                >From server environment: <code>{envAllowedOwners.join(', ')}</code></small
-              >{/if}
+            ></textarea><small>
+              GitHub user or organization logins, one per line. Environment owners are merged in by
+              the server without being written here.
+            </small>{#if envAllowedOwners.length}<small>
+                From server environment: <code>{envAllowedOwners.join(', ')}</code>
+              </small>{/if}
           </div>
         </div>
-      </section></Tabs.Content
-    >
+      </section>
+    </Tabs.Content>
     <Tabs.Content value="external"><ExternalSettings /></Tabs.Content>
-    <Tabs.Content value="advanced"
-      ><div class="section-heading">
+    <Tabs.Content value="advanced">
+      <div class="section-heading">
         <div>
           <h2>Configuration file</h2>
           <p>
@@ -819,16 +833,19 @@
           </p>
         </div>
         <div class="actions">
-          <button class="button small" onclick={validate}><Check size={14} />Validate YAML</button
-          ><button
+          <button class="button small" onclick={validate}>
+            <Check size={14} />Validate YAML
+          </button><button
             class="button small"
             disabled={!!busy ||
               !dirty ||
               config.errors.length > 0 ||
               !fixesValid ||
               reviewNotesTooLong}
-            onclick={save}><Save size={14} />Save</button
+            onclick={save}
           >
+            <Save size={14} />Save
+          </button>
         </div>
       </div>
       <label class="sr-only" for="yaml-editor">Review configuration YAML</label><textarea
@@ -843,11 +860,11 @@
           message={config.errors.join('\n')}
         />{/if}
       <div class="yaml-toolbar">
-        <span>revera.yaml</span><span
-          >Save validates endpoints, credentials, and the selected strategy.</span
-        >
-      </div></Tabs.Content
-    >
+        <span>revera.yaml</span><span>
+          Save validates endpoints, credentials, and the selected strategy.
+        </span>
+      </div>
+    </Tabs.Content>
   </Tabs.Root>
   {#if dirty}<div class="save-bar" role="status">
       <span>You have unsaved changes</span>
@@ -855,8 +872,10 @@
         <button class="button small" disabled={!!busy} onclick={discard}>Discard</button><button
           class="button primary small"
           disabled={!!busy || config.errors.length > 0 || !fixesValid || reviewNotesTooLong}
-          onclick={save}>{busy === 'save' ? 'Saving…' : 'Save changes'}</button
+          onclick={save}
         >
+          {busy === 'save' ? 'Saving…' : 'Save changes'}
+        </button>
       </div>
     </div>{/if}
 {:else if loading}<div class="loading" role="status">Loading settings…</div>{:else}<ExternalSettings

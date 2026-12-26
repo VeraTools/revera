@@ -44,8 +44,10 @@
     <h3>Fix requests</h3>
     {#if job.kind === 'review' && job.status === 'complete' && actionable > 0}<a
         class="button"
-        href={`/fixes/new?job=${encodeURIComponent(job.id)}`}>Fix with Revera</a
+        href={`/fixes/new?job=${encodeURIComponent(job.id)}`}
       >
+        Fix with Revera
+      </a>
       <p class="helper">
         Preview first. Generating a fix never grants permission to publish it.
       </p>{/if}

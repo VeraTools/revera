@@ -40,13 +40,15 @@
   onOpenChange={(value) => {
     if (!value) onclose();
   }}
-  ><Dialog.Portal
-    ><Dialog.Overlay class="dialog-overlay" /><Dialog.Content class="dialog"
-      ><Dialog.Title style="font-size: 18px; font-weight: 600">Repository Fixes</Dialog.Title
-      ><Dialog.Description class="dialog-description"
-        >{repo} · server-owned overrides, independent of repository YAML. Limits and write safety caps
-        cannot be raised here.</Dialog.Description
-      >
+>
+  <Dialog.Portal>
+    <Dialog.Overlay class="dialog-overlay" /><Dialog.Content class="dialog">
+      <Dialog.Title style="font-size: 18px; font-weight: 600">
+        Repository Fixes
+      </Dialog.Title><Dialog.Description class="dialog-description">
+        {repo} · server-owned overrides, independent of repository YAML. Limits and write safety caps
+        cannot be raised here.
+      </Dialog.Description>
       {#if error}<Notice message={error} />{/if}{#if saved}<Notice
           message="Repository fix settings saved."
           kind="success"
@@ -104,20 +106,20 @@
               override.delivery = (value as FixDelivery) || null;
               saved = false;
             }}
-          /><small
-            >{data.fixes.allow_same_branch
+          /><small>
+            {data.fixes.allow_same_branch
               ? 'Same-branch publication still needs explicit approval and write permissions.'
-              : 'Same-branch delivery is disabled by the server-wide cap.'}</small
-          >
+              : 'Same-branch delivery is disabled by the server-wide cap.'}
+          </small>
         </div>
         <div class="actions">
-          <button class="button ghost" disabled={busy} onclick={() => save(true)}
-            >Reset to defaults</button
-          ><button class="button primary" disabled={busy} onclick={() => save()}
-            >Save fix override</button
-          >
+          <button class="button ghost" disabled={busy} onclick={() => save(true)}>
+            Reset to defaults
+          </button><button class="button primary" disabled={busy} onclick={() => save()}>
+            Save fix override
+          </button>
         </div>{:else if !error}<p class="loading" role="status">Loading fix settings…</p>{/if}
       <div class="actions"><Dialog.Close class="button">Close</Dialog.Close></div>
-    </Dialog.Content></Dialog.Portal
-  ></Dialog.Root
->
+    </Dialog.Content>
+  </Dialog.Portal>
+</Dialog.Root>

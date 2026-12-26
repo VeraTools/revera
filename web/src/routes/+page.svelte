@@ -148,9 +148,9 @@
         <li>Subscribe to Issue comment and save.</li>
         <li>Accept the new permissions on the installation.</li>
       </ol>
-      <a class="text-link" href={overview.app.settings_url} target="_blank" rel="noreferrer"
-        >Open GitHub App settings <ArrowRight size={13} /></a
-      >
+      <a class="text-link" href={overview.app.settings_url} target="_blank" rel="noreferrer">
+        Open GitHub App settings <ArrowRight size={13} />
+      </a>
     </section>
   {/if}
   <section class="metrics" aria-labelledby="metrics-title">
@@ -176,13 +176,13 @@
   <section class="section" aria-labelledby="queue-title">
     <div class="section-heading">
       <h2 id="queue-title">
-        In progress <span class="muted" style="font-size: 12px; font-weight: 400; margin-left: 8px"
-          >{overview.queue.running.length} running · {overview.queue.queued.length} queued</span
-        >
+        In progress <span class="muted" style="font-size: 12px; font-weight: 400; margin-left: 8px">
+          {overview.queue.running.length} running · {overview.queue.queued.length} queued
+        </span>
       </h2>
-      <span class={['live-label', { offline: !live.connected }]}
-        >{live.connected ? 'Live updates' : 'Reconnecting'}</span
-      >
+      <span class={['live-label', { offline: !live.connected }]}>
+        {live.connected ? 'Live updates' : 'Reconnecting'}
+      </span>
     </div>
     {#if overview.queue.running.length + overview.queue.queued.length}
       <div class="queue-list">
@@ -192,8 +192,9 @@
               <a class="row-title" href={`/reviews/${job.id}`}>{job.title || 'Repository index'}</a>
               <div class="row-meta">
                 {job.repo}<span>·</span>{job.pr ? `#${job.pr}` : 'Index'}
-                {#if job.kind === 'review'}<span>·</span><span class="capitalize">{job.mode}</span
-                  >{/if}<span>·</span>{triggerLabel(job.trigger)}
+                {#if job.kind === 'review'}<span>·</span><span class="capitalize">
+                    {job.mode}
+                  </span>{/if}<span>·</span>{triggerLabel(job.trigger)}
                 <span>·</span>{job.status === 'running' && job.started_at
                   ? `started ${relative(job.started_at).toLowerCase()}`
                   : `queued ${relative(job.queued_at).toLowerCase()}`}
@@ -202,8 +203,10 @@
             <Status status={job.status} /><a
               href={`/reviews/${job.id}`}
               class="button ghost small"
-              aria-label={`View ${job.title || 'index'}`}><ArrowRight size={16} /></a
+              aria-label={`View ${job.title || 'index'}`}
             >
+              <ArrowRight size={16} />
+            </a>
           </div>{/each}
       </div>
     {:else}<div class="empty-state">
@@ -216,9 +219,9 @@
       <a class="button ghost small" href="/reviews">View all <ArrowRight size={14} /></a>
     </div>
     {#if overview.recent.length}<JobsTable jobs={overview.recent} />{:else}<div class="empty-state">
-        Your first review will appear here.<br /><a class="button" href="/repositories"
-          >Choose a repository</a
-        >
+        Your first review will appear here.<br /><a class="button" href="/repositories">
+          Choose a repository
+        </a>
       </div>{/if}
   </section>
 {:else if !error}<div class="loading" role="status">Loading overview…</div>{/if}

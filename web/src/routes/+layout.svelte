@@ -109,12 +109,9 @@
   });
 </script>
 
-<svelte:head
-  ><title>Revera</title><meta
-    name="description"
-    content="Manage your Revera review server."
-  /></svelte:head
->
+<svelte:head>
+  <title>Revera</title><meta name="description" content="Manage your Revera review server." />
+</svelte:head>
 
 {#if isSetup}
   {@render children()}
@@ -135,9 +132,9 @@
 {:else}
   <div class={['app-shell', { collapsed }]}>
     <aside class="sidebar" aria-label="Main navigation">
-      <a class="wordmark" href="/" aria-label={`${appName} overview`}
-        ><span class="brand-mark">R</span><span class="sidebar-label">{appName}</span></a
-      >
+      <a class="wordmark" href="/" aria-label={`${appName} overview`}>
+        <span class="brand-mark">R</span><span class="sidebar-label">{appName}</span>
+      </a>
       <div class="sidebar-section sidebar-label">Workspace</div>
       <nav>
         {#each nav as item}<a
@@ -145,19 +142,22 @@
             class={{ active: isActive(item.href) }}
             aria-current={isActive(item.href) ? 'page' : undefined}
             title={item.name}
-            ><item.icon size={18} strokeWidth={1.7} /><span class="sidebar-label">{item.name}</span
-            ></a
-          >{/each}
+          >
+            <item.icon size={18} strokeWidth={1.7} /><span class="sidebar-label">{item.name}</span>
+          </a>{/each}
       </nav>
       <div class="sidebar-bottom">
         <button
           class="sidebar-collapse"
           onclick={toggleSidebar}
           aria-label={collapsed ? 'Expand navigation' : 'Collapse navigation'}
-          >{#if collapsed}<PanelLeftOpen size={17} />{:else}<PanelLeftClose size={17} /><span
-              class="sidebar-label">Collapse sidebar</span
-            >{/if}</button
         >
+          {#if collapsed}<PanelLeftOpen size={17} />{:else}<PanelLeftClose size={17} /><span
+              class="sidebar-label"
+            >
+              Collapse sidebar
+            </span>{/if}
+        </button>
         <DropdownMenu.Root>
           <DropdownMenu.Trigger
             class="user-menu"
@@ -165,18 +165,20 @@
               ? `${session.user?.login ? `${session.user.login}, Administrator` : 'Administrator'} · Account menu`
               : undefined}
             title={collapsed ? session.user?.login || 'Administrator' : undefined}
-            ><img src={session.user?.avatar_url} alt="" width="30" height="30" /><span
+          >
+            <img src={session.user?.avatar_url} alt="" width="30" height="30" /><span
               class="sidebar-label user-copy"
-              ><strong>{session.user?.login}</strong><span>Administrator</span></span
-            ><ChevronDown class="sidebar-label" size={14} /></DropdownMenu.Trigger
-          >
-          <DropdownMenu.Portal
-            ><DropdownMenu.Content class="menu" side="top" align="start" sideOffset={8}
-              ><DropdownMenu.Item class="menu-item" onSelect={() => void logout()}
-                ><LogOut size={15} />Sign out</DropdownMenu.Item
-              ></DropdownMenu.Content
-            ></DropdownMenu.Portal
-          >
+            >
+              <strong>{session.user?.login}</strong><span>Administrator</span>
+            </span><ChevronDown class="sidebar-label" size={14} />
+          </DropdownMenu.Trigger>
+          <DropdownMenu.Portal>
+            <DropdownMenu.Content class="menu" side="top" align="start" sideOffset={8}>
+              <DropdownMenu.Item class="menu-item" onSelect={() => void logout()}>
+                <LogOut size={15} />Sign out
+              </DropdownMenu.Item>
+            </DropdownMenu.Content>
+          </DropdownMenu.Portal>
         </DropdownMenu.Root>
       </div>
     </aside>
@@ -207,9 +209,9 @@
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
-          <a href="https://github.com/VeraTools/revera" target="_blank" rel="noreferrer"
-            >Revera on GitHub <ArrowUpRight size={13} /></a
-          >
+          <a href="https://github.com/VeraTools/revera" target="_blank" rel="noreferrer">
+            Revera on GitHub <ArrowUpRight size={13} />
+          </a>
         </div>
       </header>
       <main class="main-content">

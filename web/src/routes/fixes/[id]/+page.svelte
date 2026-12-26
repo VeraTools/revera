@@ -182,23 +182,32 @@
     <FixStatus state={fix.state} />
     <h1>{fix.pr_title}</h1>
     <div class="row-meta">
-      <span>{fix.repo}</span><a class="text-link" href={fix.pr_url} target="_blank" rel="noreferrer"
-        >PR #{fix.pr}</a
-      ><span>@</span><a
+      <span>{fix.repo}</span><a
+        class="text-link"
+        href={fix.pr_url}
+        target="_blank"
+        rel="noreferrer"
+      >
+        PR #{fix.pr}
+      </a><span>@</span><a
         class="mono text-link"
         href={`https://github.com/${fix.repo}/commit/${fix.head_sha}`}
         target="_blank"
         rel="noreferrer"
-        title={fix.head_sha}>{fix.head_sha.slice(0, 12)}</a
-      >{#if fix.repo_source === 'external'}<span class="badge">External · private preview</span
-        >{/if}
+        title={fix.head_sha}
+      >
+        {fix.head_sha.slice(0, 12)}
+      </a>{#if fix.repo_source === 'external'}<span class="badge">
+          External · private preview
+        </span>{/if}
     </div>
   </div>
   {#if running}<div class="notice" role="status">
       <span>{fix.progress || 'Waiting for the next stage…'}</span><span
         class={['live-label', { offline: !live.connected }]}
-        >{live.connected ? 'Live' : 'Reconnecting'}</span
       >
+        {live.connected ? 'Live' : 'Reconnecting'}
+      </span>
     </div>{/if}
   {#if fix.reason}<div class="notice" role="note">{fix.reason}</div>{/if}
   <div class="detail-layout">
@@ -287,8 +296,9 @@
                 href={fix.delivery.url}
                 target="_blank"
                 rel="noreferrer"
-                >Open {fix.delivery.mode === 'draft_pr' ? 'draft pull request' : 'published commit'} ↗</a
-              >{/if}
+              >
+                Open {fix.delivery.mode === 'draft_pr' ? 'draft pull request' : 'published commit'} ↗
+              </a>{/if}
           </div>
           {#if fix.delivery.branch || fix.delivery.commit}<p class="helper mono">
               {[fix.delivery.branch, fix.delivery.commit.slice(0, 12)].filter(Boolean).join(' · ')}
@@ -388,16 +398,18 @@
                 ? 'This starts sandboxed model work, not a GitHub write.'
                 : 'This starts sandboxed model work. Depending on fix settings, a ready preview may publish as a draft PR without further approval.'}
           </p>
-          {#if !executionEnabled}<label class="once-consent"
-              ><input type="checkbox" bind:checked={once} /> Allow generation for this run only</label
-            >{/if}<button
+          {#if !executionEnabled}<label class="once-consent">
+              <input type="checkbox" bind:checked={once} /> Allow generation for this run only
+            </label>{/if}<button
             class="button primary"
             disabled={!!busy || (!executionEnabled && !once)}
-            onclick={() => action('confirm')}>Confirm preview</button
-          >{#if !executionEnabled && !once}<p class="helper">
-              Grant one-time consent, or <a class="text-link" href="/settings?tab=fixes"
-                >enable execution in Settings</a
-              >.
+            onclick={() => action('confirm')}
+          >
+            Confirm preview
+          </button>{#if !executionEnabled && !once}<p class="helper">
+              Grant one-time consent, or <a class="text-link" href="/settings?tab=fixes">
+                enable execution in Settings
+              </a>.
             </p>{/if}
         </section>{/if}
       {#if fix.state === 'ready'}<FixDelivery
@@ -408,8 +420,10 @@
           class="button primary"
           disabled={!!busy || !canPublish}
           aria-describedby="approve-reason"
-          onclick={() => action('approve')}>Approve &amp; publish</button
+          onclick={() => action('approve')}
         >
+          Approve &amp; publish
+        </button>
         <p class="helper" id="approve-reason">
           {canPublish
             ? 'Approves this patch and writes only to the selected destination. The server rechecks the exact PR head.'
@@ -421,23 +435,33 @@
         {:else if detail.patch}<button
             class="button"
             disabled={!!busy}
-            onclick={() => artifact('patch.diff')}>Download patch</button
-          >{/if}
-        <button class="button" disabled={!!busy} onclick={() => artifact('instructions.md', true)}
-          >Copy agent instructions</button
-        ><button class="button" disabled={!!busy} onclick={() => artifact('instructions.md')}
-          >Download instructions</button
+            onclick={() => artifact('patch.diff')}
+          >
+            Download patch
+          </button>{/if}
+        <button class="button" disabled={!!busy} onclick={() => artifact('instructions.md', true)}>
+          Copy agent instructions
+        </button><button
+          class="button"
+          disabled={!!busy}
+          onclick={() => artifact('instructions.md')}
         >
+          Download instructions
+        </button>
         {#if detail.actions.cancel}<button
             class="button danger"
             disabled={!!busy}
-            onclick={() => action('cancel')}>Cancel request</button
-          >{/if}
+            onclick={() => action('cancel')}
+          >
+            Cancel request
+          </button>{/if}
         {#if detail.actions.discard}<button
             class="button danger"
             disabled={!!busy}
-            onclick={() => action('discard')}>Discard preview</button
-          >{/if}
+            onclick={() => action('discard')}
+          >
+            Discard preview
+          </button>{/if}
       </div>
       {#if ['ready', 'validation_failed', 'failed', 'unsupported', 'cancelled'].includes(fix.state)}<details
           class="data-disclosure"
@@ -448,14 +472,16 @@
               id="fix-guidance"
               maxlength="2000"
               rows="3"
-              bind:value={note}></textarea><small
-              >Up to 2,000 characters. Uses another attempt, not a new budget.</small
-            ><button
+              bind:value={note}></textarea><small>
+              Up to 2,000 characters. Uses another attempt, not a new budget.
+            </small><button
               class="button"
               disabled={!!busy || !detail.actions.regenerate}
               aria-describedby="regenerate-reason"
-              onclick={() => action('regenerate')}>Regenerate</button
+              onclick={() => action('regenerate')}
             >
+              Regenerate
+            </button>
             <p class="helper" id="regenerate-reason">
               {detail.reasons.regenerate || `${fix.max_attempts - fix.attempt} attempts remaining.`}
             </p>

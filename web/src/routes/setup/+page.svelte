@@ -349,9 +349,9 @@
           class={['setup-step', { current: index === step, finished: index < step }]}
           aria-current={index === step ? 'step' : undefined}
         >
-          <span class="step-number"
-            >{#if index < step}<Check size={14} />{:else}{index + 1}{/if}</span
-          ><span>{label}</span>
+          <span class="step-number">
+            {#if index < step}<Check size={14} />{:else}{index + 1}{/if}
+          </span><span>{label}</span>
         </div>{/each}
     </nav>
     {#if error}<Notice
@@ -368,14 +368,14 @@
         </p>
         <div class="setup-command">
           <pre><code>{setupLogCommand}</code></pre>
-          <button class="button small" onclick={copySetupCommand} aria-label="Copy command"
-            ><Copy size={13} />{commandCopied ? 'Copied' : 'Copy'}</button
-          >
+          <button class="button small" onclick={copySetupCommand} aria-label="Copy command">
+            <Copy size={13} />{commandCopied ? 'Copied' : 'Copy'}
+          </button>
         </div>
         <p class="helper setup-docker-note">With Docker, use <code>docker logs</code> instead.</p>
-        <button class="button primary setup-submit" onclick={checkSetup} disabled={!!busy}
-          >{busy === 'session' ? 'Checking…' : 'Check again'}</button
-        >
+        <button class="button primary setup-submit" onclick={checkSetup} disabled={!!busy}>
+          {busy === 'session' ? 'Checking…' : 'Check again'}
+        </button>
       </section>
     {:else if step === 0}<section class="setup-panel">
         <h1>Create your GitHub App</h1>
@@ -409,25 +409,24 @@
                 { value: 'true', label: 'Any account or organization' },
               ]}
             />
-            <small
-              >Public installability is not access to this deployment. Each additional owner still
+            <small>
+              Public installability is not access to this deployment. Each additional owner still
               needs a Revera administrator’s approval. GitHub organization rules also control who
-              can install apps.</small
-            >
+              can install apps.
+            </small>
           </div>
           <div class="field">
-            <label
-              ><input type="checkbox" bind:checked={publishFixes} /> Allow Revera to publish approved
-              fixes</label
-            >
-            <small
-              >Requests Contents write instead of read. This does not enable fix execution or
-              authorize a write; patch-only fixes need no write permission.</small
-            >
+            <label>
+              <input type="checkbox" bind:checked={publishFixes} /> Allow Revera to publish approved fixes
+            </label>
+            <small>
+              Requests Contents write instead of read. This does not enable fix execution or
+              authorize a write; patch-only fixes need no write permission.
+            </small>
           </div>
-          <button type="submit" class="button primary setup-submit" disabled={!!busy}
-            >{busy ? 'Preparing…' : 'Create GitHub App'}<ArrowUpRight size={15} /></button
-          >
+          <button type="submit" class="button primary setup-submit" disabled={!!busy}>
+            {busy ? 'Preparing…' : 'Create GitHub App'}<ArrowUpRight size={15} />
+          </button>
         </form>
         <div class="setup-permissions">
           <div>
@@ -454,10 +453,11 @@
         {#if import.meta.env.VITE_MOCK === '1'}<button
             class="button primary setup-submit"
             onclick={() => void mockContinue('install')}
-            >Sign in with GitHub<ArrowUpRight size={15} /></button
-          >{:else}<a class="button primary setup-submit" href="/auth/login"
-            >Sign in with GitHub<ArrowUpRight size={15} /></a
-          >{/if}
+          >
+            Sign in with GitHub<ArrowUpRight size={15} />
+          </button>{:else}<a class="button primary setup-submit" href="/auth/login">
+            Sign in with GitHub<ArrowUpRight size={15} />
+          </a>{/if}
         <p class="helper" style="margin-top: 20px">
           Revera uses your identity for dashboard access. Your personal GitHub token is not stored.
         </p>
@@ -471,13 +471,16 @@
         {#if import.meta.env.VITE_MOCK === '1'}<button
             class="button primary setup-submit"
             onclick={() => void mockContinue('configure')}
-            >Install on repositories<ArrowUpRight size={15} /></button
-          >{:else if installUrl}<a
+          >
+            Install on repositories<ArrowUpRight size={15} />
+          </button>{:else if installUrl}<a
             class="button primary setup-submit"
             href={installUrl}
             target="_blank"
-            rel="noreferrer">Install on repositories<ArrowUpRight size={15} /></a
-          >{/if}
+            rel="noreferrer"
+          >
+            Install on repositories<ArrowUpRight size={15} />
+          </a>{/if}
         {#if pendingAccounts.length}
           <div class="section" aria-label="Accounts awaiting approval">
             <h2>Connected accounts awaiting approval</h2>
@@ -495,16 +498,17 @@
                   class="button small primary"
                   disabled={!!busy}
                   onclick={() => void approveOwner(account.account.login)}
-                  >{busy === `approve:${account.account.login}` ? 'Approving…' : 'Approve'}</button
                 >
+                  {busy === `approve:${account.account.login}` ? 'Approving…' : 'Approve'}
+                </button>
               </div>
             {/each}
           </div>
         {/if}
         <div class="polling"><Status status="running" label="Waiting for installation" /></div>
-        <button class="button small" disabled={!!busy} onclick={checkSetup}
-          >Refresh installation status</button
-        >
+        <button class="button small" disabled={!!busy} onclick={checkSetup}>
+          Refresh installation status
+        </button>
         <p class="helper" style="margin-top: 24px">
           Keep this page open. It will continue when GitHub confirms the installation. Existing pull
           requests are not automatically reviewed.
@@ -598,9 +602,9 @@
           {/if}
         </details>
         <div class="actions" style="margin-top: 16px">
-          <button class="button" onclick={test} disabled={!!busy}
-            >{busy === 'test' ? 'Testing…' : 'Test connections'}</button
-          >
+          <button class="button" onclick={test} disabled={!!busy}>
+            {busy === 'test' ? 'Testing…' : 'Test connections'}
+          </button>
           {#if testsCurrent}
             {#each testRoles as role}
               {#if tests[role]}
@@ -622,16 +626,16 @@
             semantic search.
           </p>
         {/if}
-        <button class="button primary setup-submit" disabled={!!busy || !tested} onclick={finish}
-          >Finish setup</button
-        >
+        <button class="button primary setup-submit" disabled={!!busy || !tested} onclick={finish}>
+          Finish setup
+        </button>
         <p class="helper" style="margin-top: 12px">
           Testing saves this configuration. You can change all model settings later.
         </p>
         <p class="helper">
-          Need to repair an existing configuration? <a class="text-link" href="/settings"
-            >Open settings</a
-          >.
+          Need to repair an existing configuration? <a class="text-link" href="/settings">
+            Open settings
+          </a>.
         </p>
       </section>
       <p class="setup-note">API keys are stored on your server and never shown again.</p>

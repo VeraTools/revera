@@ -139,9 +139,9 @@
           <h2>{plan.job.title}</h2>
           <p>
             {plan.job.repo} ·
-            <a class="text-link" href={plan.job.pr_url} target="_blank" rel="noreferrer"
-              >#{plan.job.pr}</a
-            >
+            <a class="text-link" href={plan.job.pr_url} target="_blank" rel="noreferrer">
+              #{plan.job.pr}
+            </a>
             @ <code title={plan.job.head_sha}>{plan.job.head_sha?.slice(0, 12)}</code>
           </p>
         </div>
@@ -150,19 +150,19 @@
         <h2>Findings to fix</h2>
         <span class="helper">{selected.length} selected</span>
       </div>
-      {#each plan.findings as finding (finding.id)}<label class="plan-finding"
-          ><input
+      {#each plan.findings as finding (finding.id)}<label class="plan-finding">
+          <input
             type="checkbox"
             checked={selected.includes(finding.id)}
             onchange={(event) => select(finding.id, event.currentTarget.checked)}
-          /><span
-            ><span class="finding-top"
-              ><Status status={finding.severity} /><code>{finding.id}</code></span
-            ><strong>{finding.title}</strong><span class="helper mono"
-              >{finding.file}:{finding.start_line}</span
-            ></span
-          ></label
-        >{/each}
+          /><span>
+            <span class="finding-top">
+              <Status status={finding.severity} /><code>{finding.id}</code>
+            </span><strong>{finding.title}</strong><span class="helper mono">
+              {finding.file}:{finding.start_line}
+            </span>
+          </span>
+        </label>{/each}
       <FixDelivery capabilities={plan.delivery} />
       {#if plan.blocked}<Notice message={plan.blocked} />{:else if existing}<div
           class="notice"
@@ -170,8 +170,10 @@
         >
           <span>A request already exists for these findings at this SHA.</span><a
             class="button small"
-            href={`/fixes/${existing.id}`}>Open existing request</a
+            href={`/fixes/${existing.id}`}
           >
+            Open existing request
+          </a>
         </div>{:else}<div class="section actions">
           <button
             class="button primary"
@@ -181,14 +183,18 @@
               selected.length > maxFindings ||
               !plan.sandbox.available}
             onclick={generate}
-            >{busy
+          >
+            {busy
               ? 'Requesting…'
               : plan.execution_enabled
                 ? 'Generate preview'
-                : 'Generate preview (this run only)'}</button
-          >{#if !plan.execution_enabled}<a class="text-link helper" href="/settings?tab=fixes"
-              >Enable fixes in Settings</a
-            >{/if}
+                : 'Generate preview (this run only)'}
+          </button>{#if !plan.execution_enabled}<a
+              class="text-link helper"
+              href="/settings?tab=fixes"
+            >
+              Enable fixes in Settings
+            </a>{/if}
         </div>
         {#if !selected.length}<p class="helper">
             Select at least one finding to fix.

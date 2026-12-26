@@ -150,12 +150,14 @@
           onclick={discover}
           disabled={listDisabled}
           aria-label={`List ${role} models`}
-          title="List models from the saved endpoint"><List size={16} /></button
-        >{/if}
+          title="List models from the saved endpoint"
+        >
+          <List size={16} />
+        </button>{/if}
     </div>
-    <datalist id={`${id}-options`}
-      >{#each models as model}<option value={model}></option>{/each}</datalist
-    >
+    <datalist id={`${id}-options`}>
+      {#each models as model}<option value={model}></option>{/each}
+    </datalist>
   </div>
   {#if !retrieval && !compact}
     <div class="field">
@@ -217,9 +219,9 @@
             ? 'Key not set'
             : `Set in ${source}${source === 'dashboard' && secret?.environment ? ' (overrides environment)' : ''}`}
         />
-        <button class="button small" onclick={editKey}
-          ><KeyRound size={12} />{source === 'missing' ? 'Set key' : 'Replace key'}</button
-        >
+        <button class="button small" onclick={editKey}>
+          <KeyRound size={12} />{source === 'missing' ? 'Set key' : 'Replace key'}
+        </button>
         {#if source === 'dashboard'}
           <button class="button ghost small" onclick={() => removeKey(keyName)}>Remove</button>
         {/if}

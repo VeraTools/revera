@@ -46,13 +46,13 @@
     </div>
   </div>
   {#if policy}
-    <label
-      ><input
+    <label>
+      <input
         type="checkbox"
         bind:checked={policy.tracking_enabled}
         onchange={() => (saved = false)}
-      /> Enable external PR tracking for all users</label
-    >
+      /> Enable external PR tracking for all users
+    </label>
     <p class="muted">
       Off by default. In Reviews, find your open PRs and explicitly select which to track. Disabling
       pauses polling for everyone without changing their selections. Closing or untracking a PR
@@ -69,10 +69,10 @@
         bind:value={policy.poll_minutes}
         oninput={() => (saved = false)}
       />
-      <small
-        >15–1440 minutes; default 60. Runs on the server's reconciliation cadence. Only new heads
-        start reviews.</small
-      >
+      <small>
+        15–1440 minutes; default 60. Runs on the server's reconciliation cadence. Only new heads
+        start reviews.
+      </small>
     </div>
     <p class="muted">
       Up to {policy.max_tracked} tracked PRs, {policy.reviews_per_hour} reviews/hour and {policy.concurrency}
@@ -85,8 +85,10 @@
         !Number.isInteger(policy.poll_minutes) ||
         policy.poll_minutes < 15 ||
         policy.poll_minutes > 1440}
-      onclick={save}>Save external settings</button
+      onclick={save}
     >
+      Save external settings
+    </button>
   {/if}
   {#if saved}<p role="status">External settings saved.</p>{/if}
   {#if error}<Notice message={error} retry={!policy ? load : undefined} />{/if}

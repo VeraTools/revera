@@ -218,13 +218,13 @@
       class="actions"
       style="justify-content: center; margin-top: 20px"
     >
-      <button class="button" disabled={loading} onclick={() => void load(true)}
-        >{loading ? 'Loading…' : 'Load more'}</button
-      >
+      <button class="button" disabled={loading} onclick={() => void load(true)}>
+        {loading ? 'Loading…' : 'Load more'}
+      </button>
     </div>{/if}
 {:else if loading}<div class="loading" role="status">Loading reviews…</div>
 {:else if !error}<div class="empty-state">
-    No jobs match these filters.<br /><button class="button" onclick={clearFilters}
-      >Clear filters</button
-    >
+    No jobs match these filters.<br /><button class="button" onclick={clearFilters}>
+      Clear filters
+    </button>
   </div>{/if}
