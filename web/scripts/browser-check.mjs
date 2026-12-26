@@ -1505,8 +1505,10 @@ try {
   if (!emptyYaml && !process.argv.includes('--screenshots-only'))
     await checkEmbeddingTuningSwitch();
   if (!process.argv.includes('--screenshots-only')) await checkWizardReranker();
-  if (!process.argv.includes('--screenshots-only')) await checkSeparateValidatorSwitch();
-  await checkFallbacksAndWebSearch();
+  if (!process.argv.includes('--screenshots-only')) {
+    await checkSeparateValidatorSwitch();
+    await checkFallbacksAndWebSearch();
+  }
   if (!emptyYaml && !process.argv.includes('--checks-only')) {
     for (const scheme of ['light', 'dark']) {
       await shot(
