@@ -1665,7 +1665,8 @@ async fn openai_responses_system_prompt_is_a_stable_developer_prefix() {
     for (model, reject) in [
         ("qwen3:8b", None),
         ("gpt-oss:20b", None),
-        ("gpt-4", rejection),
+        ("gpt-4", None),
+        ("gpt-5-local", rejection),
     ] {
         let bodies = run(model, reject).await;
         let accepted = &bodies[usize::from(reject.is_some())..];

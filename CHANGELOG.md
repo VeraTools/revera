@@ -2,7 +2,7 @@
 
 ## v0.18.1
 
-- `openai-responses`: the system prompt, including repository guidance, is cached again on GPT-6.2 and later. OpenAI moved `instructions` outside the cached part of the prompt in those models, so Revera now sends it as a `developer` message at the start of `input`. Models that are not OpenAI's keep `instructions`, because some servers reject or ignore `developer` messages.
+- `openai-responses`: the system prompt, including repository guidance, is cached again on GPT-6.2 and later. OpenAI moved `instructions` outside the cached part of the prompt in those models, so Revera now sends it as a `developer` message at the start of `input`. Other models keep `instructions`, because some servers reject or ignore `developer` messages.
 
 ## v0.18.0
 

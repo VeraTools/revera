@@ -79,7 +79,8 @@ fn reasoning_items(state: &Option<Value>) -> impl Iterator<Item = &Value> {
 /// Whether the system prompt goes in a `developer` message at the start of
 /// `input`. OpenAI places `instructions` after `input` from GPT-6.2 on, where
 /// they are never cached. Other servers keep `instructions`: some reject the
-/// `developer` role, and Ollama drops such messages without an error.
+/// `developer` role, and Ollama drops such messages without an error. Local
+/// models are often aliased to GPT-3.5 or GPT-4 names, so those don't count.
 fn takes_developer_role(base: &str, model: &str) -> bool {
     let host = url::Url::parse(base)
         .ok()
@@ -89,7 +90,10 @@ fn takes_developer_role(base: &str, model: &str) -> bool {
     host == "api.openai.com"
         || host.ends_with(".api.openai.com")
         || host.ends_with(".openai.azure.com")
-        || (model.starts_with("gpt-") && !model.starts_with("gpt-oss"))
+        || (model.starts_with("gpt-")
+            && !["gpt-oss", "gpt-3", "gpt-4"]
+                .iter()
+                .any(|local| model.starts_with(local)))
 }
 
 /// Responses API `input`: system -> returned separately; user/assistant
