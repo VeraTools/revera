@@ -1368,6 +1368,7 @@ async fn fallback_to_responses_sends_full_input_not_previous_response_id() {
         .await;
     let mut route = fallback_route(&primary, &backup);
     route.fallback[0].protocol = Protocol::OpenaiResponses;
+    route.fallback[0].model = "gpt-6.2-sol".into();
     let mut assistant = ChatMessage::user("assistant history");
     assistant.role = Role::Assistant;
     assistant.provider_state = Some(json!([{"type":"thinking","signature":"FOREIGN-STATE"}]));
@@ -1387,9 +1388,10 @@ async fn fallback_to_responses_sends_full_input_not_previous_response_id() {
     let body: serde_json::Value = backup.received_requests().await.unwrap()[0]
         .body_json()
         .unwrap();
-    assert_eq!(body["instructions"], "system history");
-    assert_eq!(body["input"].as_array().unwrap().len(), 3);
-    assert_eq!(body["input"][1]["content"][0]["text"], "assistant history");
+    assert!(body.get("instructions").is_none());
+    assert_eq!(body["input"].as_array().unwrap().len(), 4);
+    assert_eq!(body["input"][0]["content"][0]["text"], "system history");
+    assert_eq!(body["input"][2]["content"][0]["text"], "assistant history");
     assert_eq!(body["store"], false);
     assert!(body.get("previous_response_id").is_none());
     assert!(!body.to_string().contains("FOREIGN-STATE"));
@@ -1560,13 +1562,13 @@ async fn openai_responses_request_shape() {
     Mock::given(method("POST"))
         .and(path("/responses"))
         .and(body_partial_json(json!({
-            "model": "m-resp",
+            "model": "gpt-6.2-sol",
             "tool_choice": "auto",
             "max_output_tokens": 100,
             "store": false,
             "temperature": 0.2,
-            "instructions": "you review",
             "input": [
+                {"role": "developer", "content": [{"type": "input_text", "text": "you review"}]},
                 {"role": "user", "content": [{"type": "input_text", "text": "check this"}]},
                 {"role": "assistant", "content": [{"type": "output_text", "text": "looking"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "read_file",
@@ -1588,7 +1590,7 @@ async fn openai_responses_request_shape() {
         adapter: OpenAiResponsesAdapter::from_route(route_for(
             &server.uri(),
             Protocol::OpenaiResponses,
-            "m-resp",
+            "gpt-6.2-sol",
         ))
         .unwrap(),
         transport: HttpTransport::new(LedgerHandle::new(), 10, 3, "test", 300).unwrap(),
@@ -1598,6 +1600,81 @@ async fn openai_responses_request_shape() {
     assert_eq!(r.message.content.as_deref(), Some("done"));
     assert_eq!(r.usage.prompt_tokens, 5);
     server.verify().await;
+}
+
+#[tokio::test]
+async fn openai_responses_system_prompt_is_a_stable_developer_prefix() {
+    let ok = json!({"output": [
+        {"type": "message", "content": [{"type": "output_text", "text": "done"}]}
+    ]});
+    let run = async |model: &str, reject: Option<&str>| {
+        let server = MockServer::start().await;
+        if let Some(message) = reject {
+            Mock::given(method("POST"))
+                .and(body_partial_json(json!({"input": [{"role": "developer"}]})))
+                .respond_with(ResponseTemplate::new(400).set_body_string(message))
+                .expect(1)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(&ok))
+            .mount(&server)
+            .await;
+        let c = HttpClient {
+            adapter: OpenAiResponsesAdapter::from_route(route_for(
+                &server.uri(),
+                Protocol::OpenaiResponses,
+                model,
+            ))
+            .unwrap(),
+            transport: HttpTransport::new(LedgerHandle::new(), 10, 3, "test", 300).unwrap(),
+        };
+        let (mut messages, tools) = convo();
+        let reply = c.complete(&messages, &tools).await.unwrap();
+        messages.push(reply.message);
+        messages.push(ChatMessage::user("continue"));
+        c.complete(&messages, &tools).await.unwrap();
+        server.verify().await;
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .iter()
+            .map(|r| r.body_json::<serde_json::Value>().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let system = json!({
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "you review"}],
+    });
+    for model in ["gpt-6.2-sol", "openai/gpt-6.3-astra"] {
+        let bodies = run(model, None).await;
+        assert_eq!(bodies.len(), 2);
+        for body in &bodies {
+            assert!(body.get("instructions").is_none());
+            assert_eq!(body["input"][0].to_string(), system.to_string());
+        }
+        // Turn 2 only appends, so turn 1 stays a cacheable prefix.
+        let first = bodies[0]["input"].as_array().unwrap();
+        let second = bodies[1]["input"].as_array().unwrap();
+        assert!(second.starts_with(first));
+    }
+
+    // Other servers may drop the developer role silently, so they keep `instructions`.
+    // A server that rejects the role is asked once and remembered.
+    let rejection = Some("Unexpected message role.");
+    for (model, reject) in [
+        ("qwen3:8b", None),
+        ("gpt-oss:20b", None),
+        ("gpt-4", rejection),
+    ] {
+        let bodies = run(model, reject).await;
+        let accepted = &bodies[usize::from(reject.is_some())..];
+        assert_eq!(accepted.len(), 2, "{model}");
+        for body in accepted {
+            assert_eq!(body["instructions"], "you review");
+            assert_eq!(body["input"][0]["role"], "user");
+        }
+    }
 }
 
 #[tokio::test]
