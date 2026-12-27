@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.18.1
+
+- `openai-responses`: the system prompt, including repository guidance, is cached again on GPT-6.2 and later. OpenAI moved `instructions` outside the cached part of the prompt in those models, so Revera now sends it as a `developer` message at the start of `input`. Models that are not OpenAI's keep `instructions`, because some servers reject or ignore `developer` messages.
+
 ## v0.18.0
 
 - Model presets: save more than one set of models under `model_presets` and choose between them. Select one with `--model-preset`, the Action's `model-preset` input, a PR comment such as `@your-app strong` or `@your-app review deep strong`, or in the dashboard. **Settings → Models** edits presets and sets which one reviews use by default. Existing configurations are unaffected. To go back to an earlier version, first set the default to Primary and remove `model_presets`; older versions reject both settings. See [model presets](docs/configuration.md#model_presets).
