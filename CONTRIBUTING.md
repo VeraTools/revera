@@ -124,8 +124,8 @@ Record each step as passed, failed or skipped.
    and include the **Fix with your coding agent** instructions and the
    **Fix with Revera** offer. A small, exact remedy should appear as a GitHub
    suggested change.
-   If the server has model presets, also comment `@<app-slug> <preset>`: the footer must
-   name that preset's models. Then use **Re-run** on the Revera check on GitHub; the new
+   If the server has model presets, also comment `@<app-slug> <preset>` with one that is not
+   the default: the footer must name that preset's review models. Then use **Re-run** on the Revera check on GitHub; the new
    review must keep the preset.
 5. **Copy the agent prompt.** Open the review from the summary link and use
    **Copy fix instructions** or **Download .md**. They name the reviewed base and head SHAs and the
