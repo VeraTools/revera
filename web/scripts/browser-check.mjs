@@ -517,6 +517,13 @@ async function checkModelPresets() {
   await edit(page, 'model-validator-name', 'strong-validator');
   // Moving the preset to another host must not take the shared key along.
   await edit(page, 'model-investigator-endpoint', 'https://strong.example.com/v1');
+  // A switched-off validator comes back after visiting another preset.
+  const separate = page.getByLabel('Use a different validator model', { exact: true });
+  await separate.click();
+  await choose(page, 'Edit models of', 'Primary');
+  await choose(page, 'Edit models of', 'strong');
+  await separate.click();
+  assert.equal(await page.locator('#model-validator-name').inputValue(), 'strong-validator');
   await choose(page, 'Edit models of', 'Primary');
   assert.equal(await model.inputValue(), 'everyday-model', 'The primary models are untouched');
   assert.equal(await page.locator('#model-validator-name').count(), 0);
@@ -534,6 +541,20 @@ async function checkModelPresets() {
   await edit(page, 'model-investigator-endpoint', 'https://other.example.com/v1');
   doc = await yaml();
   assert.equal(doc.getIn(['models', 'investigator', 'api_key_env']), 'REVERA_INVESTIGATOR_API_KEY');
+  // The same holds when a copied preset already shares the generated name.
+  await page.getByRole('button', { name: 'Add preset', exact: true }).click();
+  await name.fill('copy');
+  await create.click();
+  await choose(page, 'Edit models of', 'Primary');
+  await edit(page, 'model-investigator-endpoint', 'https://third.example.com/v1');
+  doc = await yaml();
+  assert.equal(
+    doc.getIn(['models', 'investigator', 'api_key_env']),
+    'REVERA_INVESTIGATOR_2_API_KEY',
+  );
+  await choose(page, 'Edit models of', 'copy');
+  page.once('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('button', { name: 'Remove this preset', exact: true }).click();
   await choose(page, 'Default for reviews', 'strong');
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await page.getByText('Settings saved.', { exact: true }).waitFor();
@@ -562,13 +583,14 @@ async function checkModelPresets() {
     .first()
     .click();
   await page.getByText('Review with models', { exact: true }).waitFor();
-  await page.getByRole('menuitem', { name: 'strong', exact: true }).click();
+  // Not the default, so the menu choice itself is what gets recorded.
+  await page.getByRole('menuitem', { name: 'Primary', exact: true }).click();
   await page.getByText(/^Review queued for/).waitFor();
   const queued = await page.evaluate(async () => {
     const { api } = await window.importDashboard('/src/lib/api.ts');
     return (await api.jobs()).jobs[0];
   });
-  assert.equal(queued.preset, 'strong');
+  assert.equal(queued.preset, 'primary');
   await page.getByRole('link', { name: 'Settings', exact: true }).click();
   await choose(page, 'Edit models of', 'strong');
   page.once('dialog', (dialog) => void dialog.accept());

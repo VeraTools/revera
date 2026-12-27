@@ -7,11 +7,10 @@ export const modelPresets = $state<ModelPresets>({ presets: [], default: primary
 
 export const presetLabel = (name: string) => (name === primary ? 'Primary' : name);
 
+let generation = 0;
 // Menus only offer presets, so a failed load just hides them.
 export async function loadModelPresets() {
-  try {
-    Object.assign(modelPresets, await api.modelPresets());
-  } catch {
-    /* Retried on the next load. */
-  }
+  const current = ++generation;
+  const next = await api.modelPresets().catch(() => ({ presets: [], default: primary }));
+  if (current === generation) Object.assign(modelPresets, next);
 }

@@ -569,6 +569,7 @@ impl Dashboard {
     pub fn validate_all(&self, yaml: &str) -> Result<()> {
         self.validate(yaml)?;
         let config = self.parse(yaml)?;
+        config.check_trust(true)?;
         self.check_credentials(&config)?;
         for name in config.model_presets.keys() {
             let mut preset = config.clone();

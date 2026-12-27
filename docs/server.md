@@ -241,7 +241,8 @@ To pick one for a single review:
 - Choose **Model preset** when you rerun a review or review a public PR URL.
 
 A repository with its own `revera.yaml` uses the models in that file, not the
-server's default. A preset requested for it must be in that file too.
+server's default. The App offers the preset names in the server configuration; a review
+of such a repository fails if its file has no preset with the requested name.
 If the default preset is removed from the configuration, reviews use `models`.
 Model tests and health on the overview describe the default set. Fixes use the default set as well.
 
@@ -1023,9 +1024,9 @@ Dashboard API writes require an administrator session and CSRF token.
   `POST /api/jobs/:id/rerun` accept optional `{mode?: value}`. Absent or null
   mode uses the repository mode (the previous job's mode for an external rerun).
   Both also accept `preset`, a model preset name or `primary`; absent or null uses the default.
-- `GET /api/model-presets` returns `{presets, default}`; `presets` is empty when none are configured.
   Success returns `{id}`. Off installed repositories return HTTP 409, including
   for manual indexing.
+- `GET /api/model-presets` returns `{presets, default}`; `presets` is empty when none are configured.
 - `GET /api/overview` includes `app.issue_comment_subscribed` (boolean, or
   null when registration metadata is unavailable) and `app.settings_url`.
   Review summaries include `mode` and trigger `mention|auto|manual|rerun|tracking`.

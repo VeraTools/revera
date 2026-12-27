@@ -420,9 +420,14 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         ("deep", Mode::Deep),
         ("review standard", Mode::Standard),
         ("review quick", Mode::Quick),
+        ("strong", Mode::Deep),
+        ("review quick strong", Mode::Quick),
     ] {
         let mock = MockServer::start().await;
         let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+        let models = CONFIG.trim_start_matches("models:").replace('\n', "\n  ");
+        let presets = format!("{CONFIG}model_presets:\n  strong:{}\n", models.trim_end());
+        std::fs::write(&server.config, presets).unwrap();
         {
             let mut dashboard = server.dashboard.lock().await;
             dashboard.preferences.default_trigger = Trigger::Mention;
@@ -469,6 +474,10 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         let review = &queue.pending[&(1, 7, Installed)];
         assert_eq!(review.head(), "current-head-not-webhook-head");
         assert_eq!(review.mode, expected);
+        assert_eq!(
+            review.preset.as_deref(),
+            text.contains("strong").then_some("strong")
+        );
         assert_eq!(review.trigger, "mention");
         assert_eq!(review.comment, Some(33));
         assert!(matches!(

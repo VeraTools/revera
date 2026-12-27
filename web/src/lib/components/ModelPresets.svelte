@@ -71,8 +71,9 @@
           : 'Save a second set of models, such as a stronger one for important pull requests.'}
       </p>
     </div>
-    {#if !adding}<button class="button small" onclick={() => (adding = true)}>Add preset</button
-      >{/if}
+    {#if !adding}<button class="button small" onclick={() => (adding = true)}>
+        Add preset
+      </button>{/if}
   </div>
   {#if adding}
     <form onsubmit={add}>

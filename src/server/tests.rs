@@ -2423,6 +2423,11 @@ async fn model_presets_select_reviews_tests_and_the_server_default() {
         .0,
         422
     );
+    // `models` gets the same trust check while a preset is the default.
+    let insecure = yaml.replace("https://api.example.com", "http://api.example.com");
+    assert_ne!(insecure, yaml);
+    let insecure = json!({"yaml": insecure});
+    assert_eq!(send("PUT", "/api/settings/config", insecure).await.0, 422);
     // Removing the default preset from the configuration falls back to `models`.
     let bare = format!("{CONFIG}vera:\n  enabled: false\n");
     assert_eq!(

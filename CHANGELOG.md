@@ -3,6 +3,7 @@
 ## v0.18.0
 
 - Model presets: save more than one set of models under `model_presets` and choose between them. Select one with `--model-preset`, the Action's `model-preset` input, a PR comment such as `@your-app strong` or `@your-app review deep strong`, or in the dashboard. **Settings → Models** edits presets and sets which one reviews use by default. Existing configurations are unaffected. To go back to an earlier version, first set the default to Primary and remove `model_presets`; older versions reject both settings. See [model presets](docs/configuration.md#model_presets).
+- Dashboard: switching off **Use a different validator** right after adding one now removes it. Before, the switch showed off but the new validator stayed in the configuration.
 
 ## v0.17.0
 

@@ -39,8 +39,8 @@ export class ConfigDocument {
   // API-only embedding tuning set aside while an on-device backend is selected,
   // so switching back to the API before reloading keeps it.
   private stashedTuning: Pair[] = [];
-  // The validator route set aside while the validator inherits the investigator.
-  private stashedValidator?: Pair;
+  // Validator routes set aside while the validator inherits the investigator, by preset.
+  private stashedValidators = new Map<string, Pair>();
   yaml = $state('');
   errors = $state<string[]>([]);
   // The model preset being edited; empty edits `models`. Every `models` path
@@ -52,7 +52,7 @@ export class ConfigDocument {
   replace(yaml: string) {
     this.document = parseDocument(yaml);
     this.stashedTuning = [];
-    this.stashedValidator = undefined;
+    this.stashedValidators.clear();
     this.yaml = yaml;
     this.errors = this.document.errors.map((error) => error.message);
     if (!this.presets().includes(this.preset)) this.preset = '';
@@ -84,7 +84,6 @@ export class ConfigDocument {
   }
   selectPreset(name: string) {
     this.preset = name;
-    this.stashedValidator = undefined;
   }
   // A new preset starts as a copy of the models being edited.
   addPreset(name: string) {
@@ -101,6 +100,7 @@ export class ConfigDocument {
   removePreset(name: string) {
     if (this.errors.length) return;
     this.document.deleteIn(['model_presets', name]);
+    this.stashedValidators.delete(name);
     if (!this.presets().length) this.document.deleteIn(['model_presets']);
     if (this.preset === name) this.selectPreset('');
     this.yaml = this.document.toString();
@@ -217,24 +217,28 @@ export class ConfigDocument {
     const origin = this.routeOrigin(path);
     if (!origin || origin === originBefore) return false;
     const key = this.get([...path, 'api_key_env'], '');
-    const own = `REVERA_${this.preset ? `${this.preset.replaceAll('-', '_')}_` : ''}${role}_API_KEY`;
-    const ownKey = own.toUpperCase();
-    if (!key || key === ownKey) return false;
+    if (!key) return false;
     const edited = this.at(path).join('/');
-    const shared = [['models'], ...this.presets().map((name) => ['model_presets', name])]
-      .flatMap((block) =>
-        ['investigator', 'validator', 'fixer', 'fix_verifier'].map((other) => [...block, other]),
-      )
-      .some((route) => {
-        const value = (field: string) => this.document.getIn([...route, field]) ?? undefined;
-        return (
-          route.join('/') !== edited &&
-          value('api_key_env') === key &&
-          this.origin(value('base_url'), String(value('protocol') ?? '')) !== origin
-        );
-      });
-    if (shared) this.set([...path, 'api_key_env'], ownKey);
-    return shared;
+    // Keys other routes send to a different host.
+    const taken = new Set(
+      [['models'], ...this.presets().map((name) => ['model_presets', name])]
+        .flatMap((block) =>
+          ['investigator', 'validator', 'fixer', 'fix_verifier'].map((other) => [...block, other]),
+        )
+        .filter((route) => {
+          const protocol = String(this.document.getIn([...route, 'protocol']) ?? '');
+          const url = this.document.getIn([...route, 'base_url']) ?? undefined;
+          return route.join('/') !== edited && this.origin(url, protocol) !== origin;
+        })
+        .map((route) => this.document.getIn([...route, 'api_key_env'])),
+    );
+    if (!taken.has(key)) return false;
+    const preset = this.preset ? `${this.preset.replaceAll('-', '_')}_` : '';
+    const own = `REVERA_${preset}${role}`.toUpperCase();
+    let name = `${own}_API_KEY`;
+    for (let n = 2; taken.has(name); n++) name = `${own}_${n}_API_KEY`;
+    this.set([...path, 'api_key_env'], name);
+    return true;
   }
   remove(path: ConfigPath) {
     if (this.errors.length) return;
@@ -247,16 +251,20 @@ export class ConfigDocument {
     if (this.errors.length) return;
     const path = ['models', 'validator'];
     const models = this.getIn(['models']);
+    const stashed = this.stashedValidators.get(this.preset);
     if (!isMap(models)) return;
     if (!enabled) {
       // Keep the whole pair, so comments on the key survive too.
-      const pair = models.items.find((p) => isScalar(p.key) && p.key.value === 'validator');
+      // Keys added by this editor are plain strings, parsed ones are scalar nodes.
+      const pair = models.items.find(
+        (p) => (isScalar(p.key) ? p.key.value : (p.key as unknown)) === 'validator',
+      );
       if (!pair) return;
-      this.stashedValidator = pair;
+      this.stashedValidators.set(this.preset, pair);
       this.remove(path);
-    } else if (this.stashedValidator && !this.has(path)) {
-      models.items.push(this.stashedValidator);
-      this.stashedValidator = undefined;
+    } else if (stashed && !this.has(path)) {
+      models.items.push(stashed);
+      this.stashedValidators.delete(this.preset);
       this.yaml = this.document.toString();
       this.revision++;
     }
@@ -311,7 +319,7 @@ export class ConfigDocument {
   }
   private syncEmbeddingTuning() {
     if (this.errors.length || !this.has(['vera'])) return;
-    const name = (pair: Pair) => (isScalar(pair.key) ? String(pair.key.value) : '');
+    const name = (pair: Pair) => String(isScalar(pair.key) ? pair.key.value : pair.key);
     const embedding = this.getIn(['vera', 'embedding']);
     if (this.get(['vera', 'backend'], 'local') === 'api') {
       if (!this.stashedTuning.length) return;

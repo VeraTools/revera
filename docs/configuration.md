@@ -198,7 +198,8 @@ hyphens, and cannot be a word that is already a command: `primary`, `review`, `q
 `standard`, `deep`, `fix`, `help`, `all`, `status` or `cancel`.
 
 A review needs only the keys of the selected models. The App checks every preset's keys when you
-save the configuration. As with any other model change, reviewing the same
+save the configuration. As elsewhere, every `${VAR}` in the file must be set, including those in
+presets you don't use. As with any other model change, reviewing the same
 commit with another preset runs a new review.
 
 ## `review`
