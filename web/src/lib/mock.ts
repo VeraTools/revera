@@ -498,6 +498,11 @@ function references() {
       settings.secrets.push({ name, source: 'missing', environment: false });
 }
 let jobSequence = 0;
+function checkPreset(preset?: string | null) {
+  const presets = parseDocument(settings.yaml).toJS()?.model_presets ?? {};
+  if (preset && preset !== 'primary' && !(preset in presets))
+    throw new Error(`Unknown model preset "${preset}".`);
+}
 function enqueue(
   repo: string,
   pr?: number,
@@ -505,6 +510,7 @@ function enqueue(
   trigger: JobSummary['trigger'] = 'manual',
   preset?: string | null,
 ) {
+  checkPreset(preset);
   const repository = repos.find((item) => item.full_name === repo);
   if (repository?.trigger === 'off') throw new Error('Reviews are off for this repository.');
   const job: JobSummary = {
@@ -550,6 +556,7 @@ function externalEnqueue(
   trigger: JobSummary['trigger'] = 'manual',
   preset?: string | null,
 ) {
+  checkPreset(preset);
   const target = externalTarget(url);
   const job: JobSummary = {
     id: `external-${++jobSequence}`,

@@ -108,6 +108,9 @@
           if (session.setup.stage === 'configure' && !config) {
             const data = await api.settings();
             config = new ConfigDocument(data.yaml);
+            // The connection tests use the default preset, so edit that one.
+            const preset = data.server.default_preset;
+            if (preset && config.presets().includes(preset)) config.selectPreset(preset);
             secrets = data.secrets;
             separateValidator = config.has(['models', 'validator']);
             initializeApiReranker();

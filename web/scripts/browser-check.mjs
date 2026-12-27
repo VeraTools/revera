@@ -591,6 +591,20 @@ async function checkModelPresets() {
     return (await api.jobs()).jobs[0];
   });
   assert.equal(queued.preset, 'primary');
+  // Setup tests the default preset, so it must edit that preset too.
+  await page.evaluate(async () => {
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    setMockStage('configure');
+    const link = document.createElement('a');
+    link.href = '/setup';
+    document.body.append(link);
+    link.click();
+    link.remove();
+  });
+  await page.getByRole('heading', { name: 'Connect your review models', exact: true }).waitFor();
+  assert.equal(await model.inputValue(), 'strong-model');
+  await page.getByRole('link', { name: 'Open settings', exact: true }).click();
+  await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor();
   await page.getByRole('link', { name: 'Settings', exact: true }).click();
   await choose(page, 'Edit models of', 'strong');
   page.once('dialog', (dialog) => void dialog.accept());
