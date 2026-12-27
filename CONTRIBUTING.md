@@ -82,7 +82,9 @@ otherwise).
    The proof's "Binary SHA-256" is the extracted `revera` binary; the
    release's `.sha256` file is the tarball's checksum. If a run fails because
    a model call errored rather than because the defect was missed, amend the
-   fixture commit (keeping `[skip ci]`), force-push and dispatch again.
+   fixture commit (keeping `[skip ci]`), force-push and dispatch again. The
+   same applies when the rerank probe times out: on a head that was already
+   reviewed, Revera builds no index, so the probe has nothing to search.
 5. For releases that change the App server, run the
    [App server smoke test](#app-server-smoke-test) on the `X.Y.Z` image.
 6. Dispatch `release-promote.yml` with the tag. It moves `vX`, marks the
