@@ -4,7 +4,7 @@ Read the JSON report (`report-path` output or `--out`). Key fields:
 
 | field | meaning |
 |---|---|
-| `status` | `complete`, `partial` (budget/provider/coverage problem) or `failed` (no model call succeeded, or setup error) |
+| `status` | `complete`, `partial` (budget/provider/coverage problem) or `failed` (every model call failed, or setup error) |
 | `stats.validation` | `fresh`, `reused` (identical content, `stats.reused: true`), `not needed` (nothing reviewable in the diff) or `disabled` |
 | `stats.accepted` / `rejected` / `uncertain` / `unvalidated` | verdict counts |
 | `coverage_gaps` | files not reviewed (content policy, `max_diff_bytes`, budget) |

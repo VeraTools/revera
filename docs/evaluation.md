@@ -1,8 +1,8 @@
 # Evaluation
 
 What has been measured, how, and what the numbers do and do not show. All
-of it is evidence gathered while building Revera on small synthetic corpora
-with 1–2 runs per cell; none of it is a benchmark.
+of it is evidence gathered while building Revera, mostly on small synthetic
+corpora with 1–2 runs per cell; none of it is a benchmark.
 
 These are historical results, not a new evaluation of every release. TP
 means a true defect found, FN a missed defect, and FP a reported finding

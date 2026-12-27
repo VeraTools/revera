@@ -670,8 +670,8 @@
           <div>
             <h2>Review limits</h2>
             <p>
-              A limit stops the affected stage and marks the review partial, or failed if no model
-              call succeeded.
+              A limit stops the affected stage and marks the review partial, or failed if every
+              model call it made had failed.
             </p>
             <p>
               {#if config.get(['profiles', 'quick'], null) !== null}Quick uses the <code>

@@ -114,10 +114,11 @@ runs or failures before a report was written. A missing or invalid review
 report is treated as `failed`.
 
 A review fails when it called a model and no call succeeded: a wrong API key,
-model or endpoint, an outage, or every request timing out. The step summary,
-report and PR comment give the reason, `findings` is zero, findings from earlier
-reviews are kept, and the next run reviews again. If any call succeeded, or the
-review needed none (such as a skipped fork), it is `partial` as before.
+model or endpoint, an outage, or every request timing out. The step summary and
+report give the reason, and so does the PR comment with `publish: comment`.
+`findings` is zero, findings from earlier reviews are kept, and the next run
+reviews again. An incomplete review is still `partial` if any call succeeded or
+none was made, as for a skipped fork.
 
 `fail-on: failed` fails the step only on failure. `partial` also fails it on
 incomplete work. `never` leaves the step successful for these review outcomes;

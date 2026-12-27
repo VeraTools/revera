@@ -871,6 +871,16 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### From 0.16.1 to 0.17.0
+
+No change is required. A review in which every model call fails, for example
+because of a wrong API key, now fails instead of ending as `partial`, so its
+GitHub check turns red.
+
+The image ships Vera 3.1.0. If your YAML sets `vera.version` explicitly, update
+it to `"3.1.0"`. Repositories with `.rst` files get one full index rebuild on
+their next review.
+
 ### From 0.15.0 to 0.16.0
 
 No change is required. Validators now make at most 12 tool calls each. To keep
@@ -887,8 +897,8 @@ Two settings may need an edit first:
 - `${VAR}` now expands only in string values. Write literal values for boolean
   and number settings such as `vera.enabled` and `budget.retries`.
 
-The image ships Vera 3.1.0. If your YAML sets `vera.version` explicitly, update
-it to `"3.1.0"`.
+The image ships Vera 3.0.1. If your YAML sets `vera.version` explicitly, update
+it to `"3.0.1"`.
 
 ### From 0.13.0 to 0.14.0
 
@@ -1073,15 +1083,15 @@ Dashboard API writes require an administrator session and CSRF token.
 
 ## Uninstall
 
-Delete the GitHub App in its GitHub settings (**Advanced → Delete GitHub
-App**), then remove the container, its image and its data:
-
-```sh
-podman rm -f revera
-podman rmi ghcr.io/veratools/revera:0
-podman unshare rm -r data
-```
-
-The data directory belongs to the container's user, so a plain `rm` fails
-under rootless Podman. With Docker, use `sudo rm -r data`. Deleting it removes
-the App credentials, saved model keys and review history.
+1. Delete the GitHub App in its GitHub settings (**Advanced → Delete GitHub App**).
+2. Stop and remove the server:
+   - Compose: `docker compose down` in the folder with the Compose file.
+   - Quadlet: `sudo systemctl stop revera`, delete
+     `/etc/containers/systemd/revera.container` and the env file
+     (`/srv/revera/revera.env`), then `sudo systemctl daemon-reload`.
+   - Plain `podman run`: `podman rm -f revera`.
+3. Remove the image with `podman rmi ghcr.io/veratools/revera:0`, or `docker rmi`.
+4. Delete the data directory you mounted at `/data`, or passed as `--data-dir`.
+   It holds the App credentials, saved model keys and review history. It belongs
+   to the container's user, so use `sudo rm -r <path>`, or
+   `podman unshare rm -r <path>` with rootless Podman.

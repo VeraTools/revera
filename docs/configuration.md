@@ -183,7 +183,7 @@ both per route and in the totals.
 | `publish_uncertain` | `false` | list `uncertain` verdicts in the summary as unconfirmed |
 | `concurrency` | `4` | concurrent lanes / validations |
 | `max_tool_output_bytes` | `12000` | truncation cap on each tool result |
-| `max_diff_bytes` | `200000` | cumulative diff budget; files that do not fit are omitted with a note and mark the review `partial`. Lockfiles and generated files are dropped first, then deleted files. A validator whose file has a larger diff than this gets only the hunks around the cited lines |
+| `max_diff_bytes` | `200000` | cumulative diff budget; files that do not fit are omitted with a note and mark the review `partial`. Lockfiles and generated files have the lowest priority, then deleted files. A validator whose file has a larger diff than this gets only the hunks around the cited lines |
 | `guidance` | `off` | `off` · `review` · `agents` · `skills`; see below |
 | `guidance_max_bytes` | `16384` | cap on repository guidance text |
 | `notes` | `""` | operator review focus/instructions; at most 8000 characters |
@@ -217,8 +217,8 @@ accept as review policy.
 ## `budget`
 
 Hard limits. Breaching one ends the affected stage and marks the run
-`partial` with the reason in the summary. If no model call had succeeded by
-then, the run is `failed` instead.
+`partial` with the reason in the summary. If every model call made by then had
+failed, the run is `failed` instead.
 
 | key | default | notes |
 |---|---|---|

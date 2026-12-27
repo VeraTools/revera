@@ -31,7 +31,8 @@ could not settle. Nothing was posted to those projects.
 
 ## Quick start: GitHub Action
 
-This reviews every pull request in one repository, without a server.
+This reviews pull requests in one repository, without a server. Pull requests from
+forks are skipped unless you allow them.
 
 1. Add `revera.yaml` to your default branch, with your provider's endpoint and
    model ID:

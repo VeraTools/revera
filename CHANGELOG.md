@@ -9,10 +9,10 @@
 - A local `revera review` prints each accepted finding in full: what is wrong, when it happens and the suggested remedy. Before, the terminal showed only titles.
 - `--out` is checked before the review starts, so an unusable path no longer costs a finished review.
 - Paths with spaces are read correctly for deleted, binary and mode-only changes.
-- When `api_key_env` or `github.token_env` is not a valid variable name, such as a pasted `sk-...` key, `doctor` and errors no longer print it.
-- Binary files and mode-only changes are listed as not checked. The review status is unchanged.
+- When `api_key_env` or `github.token_env` is not a valid variable name, such as a pasted `sk-...` key, `doctor` and errors no longer print it. Errors about a `${VAR}` setting quote the placeholder, not its value.
+- Binary files and mode-only changes are listed as not checked, also when an identical review is reused. The review status is unchanged.
 - When one file has a diff larger than `review.max_diff_bytes`, validators receive the hunks around the cited lines instead of the whole file diff. Smaller diffs are sent as before.
-- When a diff exceeds `review.max_diff_bytes`, deleted files are omitted before surviving ones. Lockfiles and generated files still go first.
+- When a diff exceeds `review.max_diff_bytes`, deleted files are omitted before surviving ones. Lockfiles and generated files still have the lowest priority.
 - The Action and the Docker image install [Vera 3.1.0](https://github.com/VeraTools/Vera/releases/tag/v3.1.0). Repositories with `.rst` files get one full index rebuild on their next review.
 
 ## v0.16.1
