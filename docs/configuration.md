@@ -199,8 +199,9 @@ hyphens, and cannot be a word that is already a command: `primary`, `review`, `q
 
 A review needs only the keys of the selected models. The App checks every preset's keys when you
 save the configuration. As elsewhere, every `${VAR}` in the file must be set, including those in
-presets you don't use. As with any other model change, reviewing the same
-commit with another preset runs a new review.
+presets you don't use. Reviewing the same commit
+with a preset that uses different models or settings runs a new review. Presets that differ only
+in API keys or header values count as the same review; use `--force` to run it again.
 
 ## `review`
 

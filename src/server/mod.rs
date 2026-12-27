@@ -493,7 +493,7 @@ impl Server {
                 self.close((repo, number, events::Source::Installed))
                     .await?
             }
-            events::Event::Rerequest(repo, number) => {
+            events::Event::Rerequest(repo, number, job) => {
                 let admission = self.queue.lock().await.review_admission((
                     repo.id,
                     number,
@@ -534,13 +534,29 @@ impl Server {
                         .await
                         .preferences
                         .mode(&repo.full_name);
+                    // GitHub's re-run offers no choices, so repeat the review's models
+                    // unless that preset is gone.
+                    let mut preset = match &job {
+                        Some(id) => self
+                            .dashboard
+                            .lock()
+                            .await
+                            .jobs
+                            .get(id)
+                            .filter(|job| job.repo == repo.full_name && job.pr == Some(number))
+                            .and_then(|job| job.preset.clone()),
+                        None => None,
+                    };
+                    if self.check_preset(preset.as_deref()).await.is_err() {
+                        preset = None;
+                    }
                     self.enqueue_inner(
                         events::Job {
                             id: uuid::Uuid::new_v4().simple().to_string(),
                             trigger: "rerun".into(),
                             comment: None,
                             mode,
-                            preset: None,
+                            preset,
                             repo,
                             kind: events::Kind::Review {
                                 number,
@@ -1163,7 +1179,7 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     let Ok(mapped_event) = mapped else {
         return StatusCode::BAD_REQUEST;
     };
-    let delivery_id = if matches!(mapped_event, events::Event::Rerequest(_, _))
+    let delivery_id = if matches!(mapped_event, events::Event::Rerequest(..))
         && let Some(delivery) = headers
             .get("X-GitHub-Delivery")
             .and_then(|h| h.to_str().ok())
@@ -1203,7 +1219,7 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     // Apply ordinary queue mutations in delivery order; only API work is detached.
     if matches!(
         mapped_event,
-        events::Event::Rerequest(_, _) | events::Event::Mention(_)
+        events::Event::Rerequest(..) | events::Event::Mention(_)
     ) {
         let server = server.clone();
         tokio::spawn(async move {

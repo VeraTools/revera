@@ -133,7 +133,12 @@ fn event_mapping() {
     v["check_run"] = json!({"name": "Revera", "external_id": "7", "app": {"id": 42}});
     assert!(matches!(
         events::map("check_run", &v, 42).unwrap(),
-        events::Event::Rerequest(_, 7)
+        events::Event::Rerequest(_, 7, None)
+    ));
+    v["check_run"]["external_id"] = json!("7:job");
+    assert!(matches!(
+        events::map("check_run", &v, 42).unwrap(),
+        events::Event::Rerequest(_, 7, Some(job)) if job == "job"
     ));
     v["check_run"]["app"]["id"] = json!(99);
     assert!(matches!(

@@ -549,12 +549,53 @@ async fn close_during_check_rerequest_or_manual_fetch_rejects_late_review() {
             task.abort();
         } else {
             server
-                .handle(&test_app(), events::Event::Rerequest(repo, 7))
+                .handle(&test_app(), events::Event::Rerequest(repo, 7, None))
                 .await
                 .unwrap();
         }
         assert!(server.queue.lock().await.pending.is_empty());
         assert!(server.dashboard.lock().await.jobs.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn check_reruns_keep_the_review_preset() {
+    for (saved, pull, expected) in [
+        ("strong", 7, Some("strong")),
+        ("primary", 7, Some("primary")),
+        ("removed", 7, None),
+        ("strong", 8, None),
+    ] {
+        let mock = MockServer::start().await;
+        let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+        let route = "{investigator: {protocol: openai-chat, model: m, base_url: 'http://127.0.0.1:9/v1', api_key_env: K}}";
+        std::fs::write(
+            &server.config,
+            format!("models: {route}\nmodel_presets:\n  strong: {route}\n"),
+        )
+        .unwrap();
+        let original = job("head");
+        let mut summary = JobSummary::queued(&original);
+        summary.pr = Some(pull);
+        summary.preset = Some(saved.into());
+        summary.set_state("failed", None);
+        server.update_job(summary).await.unwrap();
+        Mock::given(method("POST"))
+            .and(path("/app/installations/9/access_tokens"))
+            .respond_with(ResponseTemplate::new(201).set_body_json(json!({"token": "t"})))
+            .mount(&mock)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/owner/repo/pulls/7"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(pr("head")))
+            .mount(&mock)
+            .await;
+        let event = events::Event::Rerequest(original.repo.clone(), 7, Some(original.id.clone()));
+        server.handle(&test_app(), event).await.unwrap();
+        let queue = server.queue.lock().await;
+        assert_eq!(queue.pending.len(), 1);
+        let queued = queue.pending.values().next().unwrap();
+        assert_eq!(queued.preset.as_deref(), expected, "{saved}");
     }
 }
 

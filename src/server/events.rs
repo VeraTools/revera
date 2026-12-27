@@ -259,7 +259,8 @@ pub enum Event {
     Job(Job),
     Retarget(Job),
     Close(u64, u64),
-    Rerequest(Repo, u64),
+    /// The pull request, and the job whose check is re-run when known.
+    Rerequest(Repo, u64, Option<String>),
     Mention(super::mentions::Request),
     RemoveInstallation(u64),
     RemoveRepos(Vec<Repo>),
@@ -380,13 +381,17 @@ pub fn map_with_preferences(
                 && v["check_run"]["name"].as_str() == Some("Revera")
                 && v["check_run"]["app"]["id"].as_u64() == Some(app_id) =>
         {
-            let number = v["check_run"]["external_id"]
+            let mut external_id = v["check_run"]["external_id"]
                 .as_str()
-                .and_then(|s| s.split(':').next())
+                .unwrap_or_default()
+                .splitn(2, ':');
+            let number = external_id
+                .next()
                 .and_then(|s| s.parse::<u64>().ok())
                 .filter(|n| *n > 0)
                 .context("check missing PR external_id")?;
-            return Ok(Event::Rerequest(repo, number));
+            let job = external_id.next().map(str::to_owned);
+            return Ok(Event::Rerequest(repo, number, job));
         }
         _ => {}
     }
