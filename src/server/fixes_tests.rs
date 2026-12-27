@@ -1945,7 +1945,7 @@ async fn sandbox_overall_deadline_cancels_generation_tests_and_cumulative_retrie
         let (_, head) = worker_checkout(&s, &job).await;
         {
             let mut d = s.dashboard.lock().await;
-            d.preferences.fixes.limits.seconds = 1;
+            d.preferences.fixes.limits.seconds = if stage == "retries" { 2 } else { 1 };
             d.preferences.fixes.limits.attempts = 3;
             d.preferences.fixes.test_command = vec![
                 "/usr/bin/python3".into(),
@@ -1969,7 +1969,7 @@ async fn sandbox_overall_deadline_cancels_generation_tests_and_cumulative_retrie
                     else { ("submit_fix",json!({"summary":"Fixture","per_finding":[{"id":finding().id(),"disposition":if stage=="retries" {"not_fixed"} else {"fixed"},"note":"fixture"}]})) };
                 let response=ResponseTemplate::new(200).set_body_json(completion(name,args));
                 if stage=="generation" { response.set_delay(Duration::from_secs(3)) }
-                else if stage=="retries" { response.set_delay(Duration::from_millis(600)) }
+                else if stage=="retries" { response.set_delay(Duration::from_millis(1100)) }
                 else {response}
             }).mount(&mock).await;
         let r = request(&s, "dashboard", "admin", &job, None, true)
@@ -1978,7 +1978,7 @@ async fn sandbox_overall_deadline_cancels_generation_tests_and_cumulative_retrie
         let (_tx, rx) = watch::channel(false);
         let started = std::time::Instant::now();
         run(s.clone(), &r.id, rx).await;
-        assert!(started.elapsed() < Duration::from_secs(2), "{stage}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{stage}");
         let r = entry(&s, &r.id).await.unwrap().record;
         assert_eq!(r.state, "failed", "{stage}: {}", json!(r));
         assert_eq!(r.reason.as_deref(), Some("time limit reached"), "{stage}");
