@@ -1647,7 +1647,7 @@ mod git_retry_tests {
                 crate::fsutil::create_private(dir.path(), "log.txt").unwrap(),
             )));
             let mut attempts = 0;
-            let result = retry_git(dir.path(), "fetch", anonymous, log, || {
+            let result = retry_git(dir.path(), "fetch", anonymous, log.clone(), || {
                 attempts += 1;
                 std::future::ready(Ok(i32::from(attempts < succeed_at)))
             })
@@ -1662,6 +1662,7 @@ mod git_retry_tests {
                     format!("{prefix} fetch failed after 3 attempts (see job log)")
                 );
             }
+            log.lock().await.flush().await.unwrap();
             let text = std::fs::read_to_string(dir.path().join("log.txt")).unwrap();
             assert!(text.contains("retrying in 3s (attempt 2 of 3)"));
             assert_eq!(
