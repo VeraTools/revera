@@ -231,6 +231,7 @@ let repos: Repository[] = [
     mode: 'standard',
     trigger_override: null,
     mode_override: null,
+    preset_override: null,
     has_override: false,
     index: { state: 'ready', updated_at: ago(34) },
     last_job: jobs[0],
@@ -250,6 +251,7 @@ let repos: Repository[] = [
     mode: 'quick',
     trigger_override: 'auto',
     mode_override: 'quick',
+    preset_override: null,
     has_override: true,
     index: { state: 'ready', updated_at: ago(68) },
     last_job: jobs[3],
@@ -269,6 +271,7 @@ let repos: Repository[] = [
     mode: 'deep',
     trigger_override: null,
     mode_override: 'deep',
+    preset_override: null,
     has_override: false,
     index: { state: 'building' },
     last_job: jobs[2],
@@ -288,6 +291,7 @@ let repos: Repository[] = [
     mode: 'standard',
     trigger_override: 'off',
     mode_override: null,
+    preset_override: null,
     has_override: false,
     index: { state: 'none' },
     pushed_at: ago(45 * 1440),
@@ -306,6 +310,7 @@ let repos: Repository[] = [
     mode: 'standard',
     trigger_override: 'auto',
     mode_override: null,
+    preset_override: null,
     has_override: false,
     index: { state: 'none', retry_at: new Date(Date.now() + 5 * 60000).toISOString() },
     pushed_at: ago(10 * 1440),
@@ -325,6 +330,7 @@ let repos: Repository[] = [
       mode: i === 0 ? 'deep' : 'standard',
       trigger_override: i === 6 ? 'off' : i === 3 ? 'auto' : null,
       mode_override: i === 0 ? 'deep' : null,
+      preset_override: null,
       has_override: i === 0,
       index: {
         state: i === 6 ? 'none' : 'ready',
@@ -529,7 +535,7 @@ function enqueue(
     kind: pr ? 'review' : 'index',
     trigger,
     mode: mode || repository?.mode || settings.server.default_mode,
-    preset: pr ? preset || defaultPreset() : undefined,
+    preset: pr ? preset || settings.server.repos[repo]?.preset || defaultPreset() : undefined,
     status: 'queued',
     findings: { total: 0, high: 0, medium: 0, low: 0 },
     queued_at: ago(0),
@@ -998,7 +1004,7 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       !names.length ||
       names.length > 1000 ||
       !data ||
-      !('trigger' in data || 'mode' in data)
+      !('trigger' in data || 'mode' in data || 'preset' in data)
     )
       throw new Error('Choose 1–1000 repositories and at least one setting.');
     if (names.some((name) => !repos.some((repo) => repo.full_name === name)))
@@ -1016,6 +1022,7 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       const override = { ...settings.server.repos[name] };
       if ('trigger' in data) override.trigger = data.trigger as Trigger | null;
       if ('mode' in data) override.mode = data.mode as ReviewMode | null;
+      if ('preset' in data) override.preset = data.preset as string | null;
       settings.server.repos[name] = override;
     }
     syncRepos();
@@ -1034,6 +1041,7 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       if (data) applyMockGuidance(override, data);
       if (data && 'trigger' in data) override.trigger = data.trigger as Trigger | null;
       if (data && 'mode' in data) override.mode = data.mode as ReviewMode | null;
+      if (data && 'preset' in data) override.preset = data.preset as string | null;
       settings.server.repos[name] = override;
       syncRepos();
       emit('repos');
@@ -1140,9 +1148,15 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
   }
   if (url.pathname === '/api/model-presets') {
     const names = Object.keys(parseDocument(settings.yaml).toJS()?.model_presets ?? {});
+    const presets = names.length ? [...names, 'primary'] : [];
     return {
-      presets: names.length ? [...names, 'primary'] : [],
+      presets,
       default: defaultPreset() ?? 'primary',
+      repos: Object.fromEntries(
+        Object.entries(settings.server.repos).flatMap(([repo, { preset }]) =>
+          preset && presets.includes(preset) ? [[repo, preset]] : [],
+        ),
+      ),
     };
   }
   if (url.pathname === '/api/settings/models')
@@ -1155,6 +1169,7 @@ function syncRepos() {
     const override = settings.server.repos[repo.full_name];
     repo.trigger_override = override?.trigger ?? null;
     repo.mode_override = override?.mode ?? null;
+    repo.preset_override = override?.preset ?? null;
     repo.trigger = repo.trigger_override ?? settings.server.default_trigger;
     repo.mode = repo.mode_override ?? settings.server.default_mode;
     repo.guidance = override?.guidance ?? null;

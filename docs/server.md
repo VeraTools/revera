@@ -230,7 +230,8 @@ A closed PR gets a reply instead. Allowed-owner and off settings still apply.
 
 A preset is a second set of models, for example a stronger one for important
 pull requests. In **Settings → Models**, click **Add preset**, name it and choose its
-models. **Default for reviews** switches which set every review uses.
+models. **Default for reviews** switches which set every review uses. To use another
+set for one repository, choose its **Model preset** in **Repositories**.
 
 To pick one for a single review:
 
@@ -241,9 +242,10 @@ To pick one for a single review:
 - Choose **Model preset** when you rerun a review or review a public PR URL.
 
 A repository with its own `revera.yaml` uses the models in that file, not the
-server's default. The App offers the preset names in the server configuration; a review
+server's default or the preset chosen for it in **Repositories**. The App offers the preset names in the server configuration; a review
 of such a repository fails if its file has no preset with the requested name.
-If the default preset is removed from the configuration, reviews use `models`.
+If the default preset is removed from the configuration, reviews use `models`. A repository
+whose preset is removed uses the default.
 Model tests and health on the overview describe the default set. Fixes use the default set as well.
 
 ### Enable mentions on an existing GitHub App
@@ -273,11 +275,11 @@ for existing apps.
 
 The top bar shows the running Revera version and links to its release notes.
 
-**Repositories** has independent Trigger and Mode controls; choose Default in
-either to inherit the server setting. Search by name, filter by trigger or
+**Repositories** has independent Trigger and Mode controls, and Model preset when you
+have [presets](#model-presets); choose Default to inherit the server setting. Search by name, filter by trigger or
 recent activity, and sort by activity, name, last review, open PRs or review
-count. Activity uses the latest push or job. Select rows to change their trigger
-or mode together, or click **Index now** for the selection (off repositories and
+count. Activity uses the latest push or job. Select rows to change these
+settings together, or click **Index now** for the selection (off repositories and
 already-building indexes are skipped). The view stays in the URL. Rows show the
 last push, open PRs and a `revera.yaml` badge for repository configuration;
 the row menu's **View reviews** opens that repository's history.
@@ -893,6 +895,11 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### Going back from 0.18.3
+
+Set every repository's **Model preset** to Default first. Older versions do not start
+with that setting.
+
 ### From 0.17.0 to 0.18.0
 
 No change is required. To use [model presets](#model-presets), add one in
@@ -1003,9 +1010,9 @@ Dashboard API writes require an administrator session and CSRF token.
   modes are `quick|standard|deep`. `index_on_push` is a boolean, default `false`.
   `default_preset` names a model preset. In a `PUT`, null selects `models` and leaving
   the field out keeps the saved value.
-  `repos` maps full repository names to `{trigger: value|null, mode: value|null}`.
+  `repos` maps full repository names to `{trigger: value|null, mode: value|null, preset?: name|null}`.
 - `GET /api/repos` includes effective `trigger` and `mode`, nullable
-  `trigger_override` and `mode_override`, and index/job metadata. A waiting
+  `trigger_override`, `mode_override` and `preset_override`, and index/job metadata. A waiting
   index retry has `index.retry_at` (only when `index_on_push` is on).
   `pushed_at` is the last push as an RFC 3339
   UTC timestamp, omitted when unknown or invalid. `open_prs` is the open PR count
@@ -1013,12 +1020,12 @@ Dashboard API writes require an administrator session and CSRF token.
   inventories that have no count. `review_count` counts review jobs in retained
   history; `finding_count` sums their findings, excluding index jobs.
   `last_job` is the newest job of any kind; `last_review` is the newest review job.
-- `PATCH /api/repos/:owner/:repo` accepts `{trigger?: value|null, mode?: value|null}`.
+- `PATCH /api/repos/:owner/:repo` accepts `{trigger?: value|null, mode?: value|null, preset?: name|null}`.
   Omitted fields are unchanged; null inherits. Legacy `{enabled: false}` maps
   to off and `{enabled: true}` clears the trigger override.
-- `PATCH /api/repos` applies the same trigger/mode changes to a batch:
+- `PATCH /api/repos` applies the same trigger, mode and preset changes to a batch:
   `{"repos": ["owner/a", "owner/b"], "mode": "deep"}`. Include 1–1000 known
-  repository names and at least one of `trigger` or `mode`. Omitted fields stay
+  repository names and at least one of `trigger`, `mode` or `preset`. Omitted fields stay
   unchanged; null clears the override. An unknown repository returns HTTP 404;
   an empty/oversized batch or missing settings returns HTTP 422. Invalid batches
   change nothing. Success saves preferences once, sends one `repos` live event
@@ -1026,10 +1033,12 @@ Dashboard API writes require an administrator session and CSRF token.
 - `POST /api/repos/:owner/:repo/pulls/:number/review` and
   `POST /api/jobs/:id/rerun` accept optional `{mode?: value}`. Absent or null
   mode uses the repository mode (the previous job's mode for an external rerun).
-  Both also accept `preset`, a model preset name or `primary`; absent or null uses the default.
+  Both also accept `preset`, a model preset name or `primary`; absent or null uses the
+  repository's preset, or the server default if it has none.
   Success returns `{id}`. Off installed repositories return HTTP 409, including
   for manual indexing.
-- `GET /api/model-presets` returns `{presets, default}`; `presets` is empty when none are configured.
+- `GET /api/model-presets` returns `{presets, default, repos}`. `presets` is empty when none are
+  configured; `repos` maps repositories to the preset chosen for them.
 - `GET /api/overview` includes `app.issue_comment_subscribed` (boolean, or
   null when registration metadata is unavailable) and `app.settings_url`.
   Review summaries include `mode` and trigger `mention|auto|manual|rerun|tracking`.

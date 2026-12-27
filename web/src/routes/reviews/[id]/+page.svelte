@@ -507,7 +507,11 @@
               ? detail.job.mode
               : repository?.mode || 'standard'}
           />
-          <ModelPresetField id="rerun-preset" bind:value={reviewPreset} />
+          <ModelPresetField
+            id="rerun-preset"
+            repo={detail.job.source === 'installed' ? detail.job.repo : undefined}
+            bind:value={reviewPreset}
+          />
           {#if repository?.trigger === 'off'}<p class="helper">
               Reviews are off for this repository.
             </p>{/if}

@@ -98,7 +98,7 @@ pub struct Job {
     pub id: String,
     pub trigger: String,
     pub mode: Mode,
-    /// Requested model preset; `None` uses the server's default.
+    /// Requested model preset; `None` uses the repository's or server's default.
     pub preset: Option<String>,
     pub comment: Option<u64>,
     pub repo: Repo,

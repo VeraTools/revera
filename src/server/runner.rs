@@ -420,8 +420,8 @@ pub(super) async fn config(
     }
 }
 
-/// The model preset a review runs with, recorded on the job. The server default
-/// only fits the server's own configuration, so a repository's `revera.yaml`
+/// The model preset a review runs with, recorded on the job. The repository's
+/// preset and the server default only fit the server's own configuration, so a repository's `revera.yaml`
 /// keeps its `models` unless the request names a preset.
 pub(super) async fn review_preset(
     server: &Server,
@@ -437,7 +437,12 @@ pub(super) async fn review_preset(
         // Named even when it is `primary`, so a re-run repeats these models after
         // the default changes.
         None if server_config && !config.model_presets.is_empty() => {
-            let active = server.dashboard.lock().await.active_preset(config);
+            let dashboard = server.dashboard.lock().await;
+            let active = if job.repo.source() == super::events::Source::Installed {
+                dashboard.repo_preset(config, &job.repo.full_name)
+            } else {
+                dashboard.active_preset(config)
+            };
             Some(active.unwrap_or_else(|| crate::config::PRIMARY_MODELS.to_owned()))
         }
         None => None,

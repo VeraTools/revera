@@ -185,6 +185,7 @@ export interface Repository extends RepositoryGuidanceSummary {
   mode: ReviewMode;
   trigger_override: Trigger | null;
   mode_override: ReviewMode | null;
+  preset_override: string | null;
   has_override: boolean;
   pushed_at?: string;
   open_prs?: number;
@@ -328,7 +329,11 @@ export interface ServerSettings {
   default_preset?: string | null;
   repos: Record<
     string,
-    { trigger?: Trigger | null; mode?: ReviewMode | null } & RepoGuidanceSettings
+    {
+      trigger?: Trigger | null;
+      mode?: ReviewMode | null;
+      preset?: string | null;
+    } & RepoGuidanceSettings
   >;
   review_drafts: boolean;
   index_on_push: boolean;
@@ -389,6 +394,8 @@ export interface Settings {
 export interface ModelPresets {
   presets: string[];
   default: string;
+  // Repositories with a preset of their own.
+  repos: Record<string, string>;
 }
 export interface TestResult {
   ok: boolean;

@@ -132,11 +132,15 @@ export const api = {
     ),
   bulkRepoSettings: (
     repos: string[],
-    settings: { trigger?: Trigger | null; mode?: ReviewMode | null },
+    settings: { trigger?: Trigger | null; mode?: ReviewMode | null; preset?: string | null },
   ) => request<{ ok: boolean; updated: number }>('/api/repos', 'PATCH', { repos, ...settings }),
   repoSettings: (
     repo: string,
-    settings: { trigger?: Trigger | null; mode?: ReviewMode | null } & RepoGuidanceSettings,
+    settings: {
+      trigger?: Trigger | null;
+      mode?: ReviewMode | null;
+      preset?: string | null;
+    } & RepoGuidanceSettings,
   ) => request<void>(`/api/repos/${repoPath(repo)}`, 'PATCH', settings),
   index: (repo: string) => request<void>(`/api/repos/${repoPath(repo)}/index`, 'POST'),
   // Installed pull-request inbox and conversation.

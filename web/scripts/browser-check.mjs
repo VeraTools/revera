@@ -601,6 +601,23 @@ async function checkModelPresets() {
     return (await api.jobs()).jobs[0];
   });
   assert.equal(queued.preset, 'primary');
+  // A repository can use its own preset; a revera.yaml brings its own models.
+  await page.getByRole('link', { name: 'Repositories', exact: true }).click();
+  await choose(page, 'Model preset for northstar/api', 'Primary');
+  await page.getByText('northstar/api: model preset saved.', { exact: true }).waitFor();
+  assert.equal(
+    await page.getByLabel('Model preset for northstar/billing', { exact: true }).count(),
+    0,
+  );
+  await page.getByRole('button', { name: 'Actions for northstar/api', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Review a pull request', exact: true }).click();
+  await page.getByText('Default (Primary)', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByLabel('Select northstar/api', { exact: true }).check();
+  await page.getByLabel('Select northstar/docs', { exact: true }).check();
+  await choose(page, 'Set model preset for selected repositories', 'strong');
+  await page.getByText('Model preset set to strong for 2 repositories.', { exact: true }).waitFor();
+  await page.screenshot({ path: join(output, 'repositories-presets.png') });
   // Setup tests the default preset, so it must edit that preset too.
   await page.evaluate(async () => {
     const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');

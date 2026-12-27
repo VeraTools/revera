@@ -68,6 +68,9 @@ pub struct Preferences {
 pub struct RepoPreference {
     pub trigger: Option<Trigger>,
     pub mode: Option<Mode>,
+    /// `None` uses the server's default preset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub fixes: Option<super::fixes::Override>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guidance: Option<crate::config::GuidanceMode>,
@@ -80,6 +83,7 @@ pub struct RepoPreference {
 struct RepoPreferenceFile {
     trigger: Option<Trigger>,
     mode: Option<Mode>,
+    preset: Option<String>,
     enabled: Option<bool>,
     fixes: Option<super::fixes::Override>,
     guidance: Option<crate::config::GuidanceMode>,
@@ -93,6 +97,7 @@ impl From<RepoPreferenceFile> for RepoPreference {
                 .trigger
                 .or_else(|| (file.enabled == Some(false)).then_some(Trigger::Off)),
             mode: file.mode,
+            preset: file.preset,
             fixes: file.fixes,
             guidance: file.guidance,
             notes: file
@@ -590,6 +595,20 @@ impl Dashboard {
             .default_preset
             .clone()
             .filter(|name| config.model_presets.contains_key(name))
+    }
+    /// The preset for a repository's reviews: its own, or the default when it has
+    /// none or the configuration no longer has it.
+    pub fn repo_preset(&self, config: &crate::config::Config, repo: &str) -> Option<String> {
+        match self
+            .preferences
+            .repos
+            .get(repo)
+            .and_then(|repo| repo.preset.as_deref())
+        {
+            Some(crate::config::PRIMARY_MODELS) => None,
+            Some(name) if config.model_presets.contains_key(name) => Some(name.to_owned()),
+            _ => self.active_preset(config),
+        }
     }
     /// The configuration reviews use by default, checked for readiness.
     pub fn validate(&self, yaml: &str) -> Result<crate::config::Config> {

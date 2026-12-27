@@ -2,9 +2,10 @@
   import { modelPresets, presetLabel } from '#lib/presets.svelte';
   import SelectField from './SelectField.svelte';
 
-  let { id, value = $bindable('') }: { id: string; value?: string } = $props();
+  let { id, repo, value = $bindable('') }: { id: string; repo?: string; value?: string } = $props();
+  const inherited = $derived((repo && modelPresets.repos[repo]) || modelPresets.default);
   const options = $derived([
-    { value: '', label: `Default (${presetLabel(modelPresets.default)})` },
+    { value: '', label: `Default (${presetLabel(inherited)})` },
     ...modelPresets.presets.map((name) => ({ value: name, label: presetLabel(name) })),
   ]);
 </script>
