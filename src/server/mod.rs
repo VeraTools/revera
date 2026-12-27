@@ -117,6 +117,35 @@ impl Server {
         read_config(&self.settings, &self.config)
     }
 
+    async fn check_preset(&self, preset: Option<&str>) -> Result<()> {
+        let Some(preset) = preset else {
+            return Ok(());
+        };
+        let known = self.model_presets().await;
+        if preset != crate::config::PRIMARY_MODELS && !known.iter().any(|name| name == preset) {
+            bail!("unknown model preset {preset:?}");
+        }
+        Ok(())
+    }
+
+    /// Names a review command or request can use, or none without presets.
+    async fn model_presets(&self) -> Vec<String> {
+        let Ok(Some(yaml)) = self.config_yaml() else {
+            return vec![];
+        };
+        let Ok(config) = self.dashboard.lock().await.parse(&yaml) else {
+            return vec![];
+        };
+        if config.model_presets.is_empty() {
+            return vec![];
+        }
+        config
+            .model_presets
+            .into_keys()
+            .chain([crate::config::PRIMARY_MODELS.to_string()])
+            .collect()
+    }
+
     fn allowed(&self, app: &app::App, owner: &str) -> bool {
         app.owner.eq_ignore_ascii_case(owner) || self.allowed.contains(&owner.to_ascii_lowercase())
     }
@@ -511,6 +540,7 @@ impl Server {
                             trigger: "rerun".into(),
                             comment: None,
                             mode,
+                            preset: None,
                             repo,
                             kind: events::Kind::Review {
                                 number,
@@ -1124,7 +1154,8 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
         return StatusCode::ACCEPTED;
     }
     let mapped = if event == "issue_comment" {
-        mentions::event(&payload, &app.slug, &preferences)
+        let presets = server.model_presets().await;
+        mentions::event(&payload, &app.slug, &preferences, &presets)
             .map(|request| request.map_or(events::Event::Ignore, events::Event::Mention))
     } else {
         events::map_with_preferences(event, &payload, app.id, &preferences)

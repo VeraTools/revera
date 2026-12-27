@@ -44,7 +44,8 @@ impl Recent {
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Command {
-    Review(Option<Mode>),
+    /// Mode and model preset; `None` keeps the configured default.
+    Review(Option<Mode>, Option<String>),
     Fix(FixCommand),
     Help,
 }
@@ -66,7 +67,8 @@ pub struct Request {
 }
 
 /// Only ordinary text can issue commands, not quotations or Markdown code.
-pub fn command(body: &str, slug: &str) -> Option<Command> {
+/// `presets` lists the model preset names a review command accepts.
+pub fn command(body: &str, slug: &str, presets: &[String]) -> Option<Command> {
     let mention = format!("@{}", slug.to_ascii_lowercase());
     let mut fence = None;
     let mut inline = 0;
@@ -117,24 +119,32 @@ pub fn command(body: &str, slug: &str) -> Option<Command> {
             if before.is_some_and(identifier) || rest.chars().next().is_some_and(identifier) {
                 continue;
             }
-            // Read the command word and an optional mode, so trailing prose or
-            // punctuation ("review this, please.") still works.
+            // Read the command word, then any mode and preset, so trailing prose
+            // or punctuation ("review this, please.") still works.
             let words: Vec<_> = rest
                 .split_whitespace()
                 .map(|word| word.trim_matches(|c: char| !c.is_alphanumeric()))
                 .filter(|word| !word.is_empty())
                 .take(102)
                 .collect();
-            let mode = |word: Option<&&str>| match word.copied() {
-                Some("quick") => Some(Mode::Quick),
-                Some("deep") => Some(Mode::Deep),
-                Some("standard") => Some(Mode::Standard),
-                _ => None,
+            let preset = |word: &str| presets.iter().any(|name| name == word);
+            let review = |words: &[&str]| {
+                let (mut mode, mut models) = (None, None);
+                for word in words {
+                    match *word {
+                        "quick" if mode.is_none() => mode = Some(Mode::Quick),
+                        "deep" if mode.is_none() => mode = Some(Mode::Deep),
+                        "standard" if mode.is_none() => mode = Some(Mode::Standard),
+                        name if models.is_none() && preset(name) => models = Some(name.into()),
+                        _ => break,
+                    }
+                }
+                Command::Review(mode, models)
             };
             return Some(match words.first().copied() {
-                Some("review") => Command::Review(mode(words.get(1))),
-                Some("quick") => Command::Review(Some(Mode::Quick)),
-                Some("deep") => Command::Review(Some(Mode::Deep)),
+                Some("review") => review(&words[1..]),
+                Some("quick" | "deep") => review(&words),
+                Some(word) if preset(word) => review(&words),
                 Some("fix") => Command::Fix(match words.get(1).copied() {
                     None | Some("all") if words.len() <= 2 => FixCommand::Request(None),
                     Some("status") if words.len() == 2 => FixCommand::Status,
@@ -156,7 +166,12 @@ pub fn command(body: &str, slug: &str) -> Option<Command> {
     None
 }
 
-pub fn event(value: &Value, slug: &str, preferences: &Preferences) -> Result<Option<Request>> {
+pub fn event(
+    value: &Value,
+    slug: &str,
+    preferences: &Preferences,
+    presets: &[String],
+) -> Result<Option<Request>> {
     let comment = &value["comment"];
     let login = comment["user"]["login"].as_str().unwrap_or("");
     if value["action"] != "created"
@@ -169,7 +184,7 @@ pub fn event(value: &Value, slug: &str, preferences: &Preferences) -> Result<Opt
     {
         return Ok(None);
     }
-    let Some(command) = command(comment["body"].as_str().unwrap_or(""), slug) else {
+    let Some(command) = command(comment["body"].as_str().unwrap_or(""), slug, presets) else {
         return Ok(None);
     };
     // Fix authorization is live, not an author_association claim. Keep the
@@ -242,6 +257,17 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
         )
         .await?;
     if request.command == Command::Help {
+        let presets = server.model_presets().await;
+        let presets = if presets.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\n\nAdd a model preset to any review command, as in `@{} review {}`. Presets: `{}`.",
+                app.slug,
+                presets[0],
+                presets.join("`, `")
+            )
+        };
         return reply(
             server,
             &request,
@@ -249,7 +275,7 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
             &format!(
                 "Commands: `@{} review` (repository mode), `@{} quick`, `@{} deep`, \
              `@{} review quick|standard|deep`, `@{} fix [all|<ids>]`, `@{} fix status`, \
-             `@{} fix cancel`, `@{} help`.",
+             `@{} fix cancel`, `@{} help`.{presets}",
                 app.slug, app.slug, app.slug, app.slug, app.slug, app.slug, app.slug, app.slug
             ),
         )
@@ -280,7 +306,7 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
         )
         .await;
     }
-    let Command::Review(override_mode) = request.command else {
+    let Command::Review(override_mode, preset) = request.command else {
         unreachable!()
     };
     let repo_for_reaction = request.repo.clone();
@@ -295,6 +321,7 @@ pub async fn handle(server: &Server, app: &app::App, request: Request) -> Result
         "mention",
     );
     job.mode = override_mode.unwrap_or(mode);
+    job.preset = preset;
     job.comment = Some(comment_id);
     if !server.enqueue_inner(job, Some(&admission)).await {
         confused(server, &repo_for_reaction, comment_id, &token).await;

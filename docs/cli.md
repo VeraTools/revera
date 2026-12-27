@@ -70,6 +70,9 @@ Add `--profile quick` for a smaller budget or `--profile deep` for a larger
 one. Both keep validation on; `deep` also switches a baseline review to a five-lane panel. User-defined profiles
 can override them. See [profiles](configuration.md#profiles).
 
+Add `--model-preset <name>` to review with a saved set of models instead of the
+default ones. See [model presets](configuration.md#model_presets).
+
 The CLI exits `0` for `complete`, `2` for `partial`, and another code for
 failure. A partial review with no findings is not a clean verdict. A review in
 which no model call succeeded (wrong key, model or endpoint, outage or timeouts)

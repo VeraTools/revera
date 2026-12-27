@@ -77,6 +77,7 @@ through `env:` using the names in your configuration.
 |---|---|---|
 | `config` | `revera.yaml` | Configuration path |
 | `profile` | none | Named profile, including built-in `quick` and `deep` |
+| `model-preset` | none | Entry of [`model_presets`](configuration.md#model_presets) to use instead of `models` |
 | `strategy` | from configuration | Override `baseline`, `delegated` or `panel` |
 | `publish` | `comment` | `dry-run` prints the plan without posting |
 | `fail-on` | `failed` | `failed`, `partial` or `never` |

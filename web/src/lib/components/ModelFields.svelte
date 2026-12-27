@@ -61,7 +61,10 @@
       input.value = String(config.get([...path, field], fallback));
   }
   const isolated = $derived(
-    !retrieval && !routePath && ['validator', 'fixer', 'fix_verifier'].includes(role),
+    !retrieval &&
+      !routePath &&
+      (['validator', 'fixer', 'fix_verifier'].includes(role) ||
+        (role === 'investigator' && config.presets().length > 0)),
   );
   // Origin before the current endpoint or protocol edit; inputs write on every keystroke.
   let originBeforeEdit: string | undefined;

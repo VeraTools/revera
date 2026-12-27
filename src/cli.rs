@@ -43,6 +43,8 @@ enum Cmd {
         #[arg(long)]
         profile: Option<String>,
         #[arg(long)]
+        model_preset: Option<String>,
+        #[arg(long)]
         strategy: Option<StrategyArg>,
         #[arg(long)]
         publish: Option<PublishArg>,
@@ -101,9 +103,10 @@ pub async fn run() -> i32 {
             repo,
             config,
             profile,
+            model_preset,
             strategy,
             publish,
-        } => doctor(repo, config, profile, strategy, publish).await,
+        } => doctor(repo, config, profile, model_preset, strategy, publish).await,
         Cmd::CacheInfo { repo } => cache_info(&repo),
         Cmd::CacheKey {
             config,
@@ -130,6 +133,9 @@ struct ReviewArgs {
     config: Option<PathBuf>,
     #[arg(long)]
     profile: Option<String>,
+    /// Use a `model_presets` entry instead of `models`.
+    #[arg(long)]
+    model_preset: Option<String>,
     /// Override the repository guidance level (base commit only).
     #[arg(long, value_enum)]
     guidance: Option<crate::config::GuidanceMode>,
@@ -191,6 +197,12 @@ fn load_cfg_unvalidated(
         c.apply_profile(pr).map_err(|e| format!("{e:#}"))?;
     }
     Ok((p, c))
+}
+
+fn select_models(cfg: &mut Config, preset: Option<&str>) -> Result<(), String> {
+    preset.map_or(Ok(()), |name| {
+        cfg.apply_model_preset(name).map_err(|e| format!("{e:#}"))
+    })
 }
 
 /// True when the server runner is enforcing a per-repo isolated Vera home.
@@ -491,6 +503,10 @@ async fn review(a: ReviewArgs) -> i32 {
                 .map(|(p, c)| (ConfigOrigin::WorkingTree(p), c)),
         }
     };
+    let loaded = loaded.and_then(|(origin, mut cfg)| {
+        select_models(&mut cfg, a.model_preset.as_deref())?;
+        Ok((origin, cfg))
+    });
     let (origin, mut cfg) = match loaded {
         Ok(c) => c,
         Err(err) => {
@@ -968,6 +984,7 @@ async fn doctor(
     repo: PathBuf,
     config: Option<PathBuf>,
     profile: Option<String>,
+    model_preset: Option<String>,
     strategy: Option<StrategyArg>,
     publish: Option<PublishArg>,
 ) -> i32 {
@@ -976,7 +993,12 @@ async fn doctor(
     let overridden = strategy_override.is_some();
     // credentials are reported per-route below with `next:` hints; only
     // parse/shape/profile failures are config: FAIL
-    let (path, cfg) = match load_cfg_unvalidated(config.as_deref(), profile.as_deref()) {
+    let loaded =
+        load_cfg_unvalidated(config.as_deref(), profile.as_deref()).and_then(|(path, mut cfg)| {
+            select_models(&mut cfg, model_preset.as_deref())?;
+            Ok((path, cfg))
+        });
+    let (path, cfg) = match loaded {
         Ok(c) => c,
         Err(e) => {
             println!("config: FAIL — {}", crate::redact::diagnostic(&e));
@@ -1007,6 +1029,9 @@ async fn doctor(
     }
     if let Some(p) = &profile {
         notes.push_str(&format!(" (profile {p})"));
+    }
+    if let Some(p) = &model_preset {
+        notes.push_str(&format!(" (model preset {p})"));
     }
     println!(
         "strategy: {}{}",

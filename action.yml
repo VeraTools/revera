@@ -12,6 +12,9 @@ inputs:
   profile:
     description: Config profile to apply
     default: ""
+  model-preset:
+    description: Entry of model_presets in the config to review with
+    default: ""
   strategy:
     description: Review strategy override
     default: ""
@@ -141,6 +144,7 @@ runs:
         GITHUB_TOKEN: ${{ inputs.github-token }}
         CONFIG: ${{ inputs.config }}
         PROFILE: ${{ inputs.profile }}
+        MODEL_PRESET: ${{ inputs.model-preset }}
         STRATEGY: ${{ inputs.strategy }}
         PUBLISH: ${{ inputs.publish }}
         KEY_FAILED: ${{ steps.key.outputs.failed }}
@@ -167,6 +171,7 @@ runs:
         else
           args=(review --event "$GITHUB_EVENT_PATH" --config "$CONFIG" --publish "$PUBLISH" --out .revera/report.json)
           if [ -n "$STRATEGY" ]; then args+=(--strategy "$STRATEGY"); fi
+          if [ -n "$MODEL_PRESET" ]; then args+=(--model-preset "$MODEL_PRESET"); fi
         fi
         if [ -n "$PROFILE" ]; then args+=(--profile "$PROFILE"); fi
         set +e

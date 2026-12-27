@@ -483,6 +483,108 @@ async function checkSeparateValidatorSwitch() {
   await context.close();
 }
 
+async function checkModelPresets() {
+  const { context, page } = await open('/settings?tab=advanced');
+  const editor = page.getByLabel('Review configuration YAML');
+  await editor.waitFor();
+  await editor.fill(`models:
+  investigator:
+    protocol: openai-chat
+    base_url: https://api.example.com/v1
+    api_key_env: REVERA_MODEL_API_KEY
+    model: everyday-model # Keep this comment
+`);
+  const yaml = async () => {
+    await page.getByRole('tab', { name: 'Advanced', exact: true }).click();
+    const doc = parseDocument(await editor.inputValue());
+    await page.getByRole('tab', { name: 'Models', exact: true }).click();
+    return doc;
+  };
+  await page.getByRole('tab', { name: 'Models', exact: true }).click();
+  await page.getByRole('button', { name: 'Add preset', exact: true }).click();
+  const name = page.getByLabel('Preset name', { exact: true });
+  const create = page.getByRole('button', { name: 'Create preset', exact: true });
+  for (const invalid of ['deep', 'Strong']) {
+    await name.fill(invalid);
+    assert.equal(await create.isEnabled(), false, invalid);
+  }
+  await name.fill('strong');
+  await create.click();
+  const model = page.locator('#model-investigator-name');
+  assert.equal(await model.inputValue(), 'everyday-model', 'A preset starts as a copy');
+  await edit(page, 'model-investigator-name', 'strong-model');
+  await page.getByLabel('Use a different validator model', { exact: true }).click();
+  await edit(page, 'model-validator-name', 'strong-validator');
+  // Moving the preset to another host must not take the shared key along.
+  await edit(page, 'model-investigator-endpoint', 'https://strong.example.com/v1');
+  await choose(page, 'Edit models of', 'Primary');
+  assert.equal(await model.inputValue(), 'everyday-model', 'The primary models are untouched');
+  assert.equal(await page.locator('#model-validator-name').count(), 0);
+  let doc = await yaml();
+  assert.equal(doc.getIn(['model_presets', 'strong', 'investigator', 'model']), 'strong-model');
+  assert.equal(
+    doc.getIn(['model_presets', 'strong', 'investigator', 'api_key_env']),
+    'REVERA_STRONG_INVESTIGATOR_API_KEY',
+  );
+  assert.equal(doc.getIn(['models', 'investigator', 'api_key_env']), 'REVERA_MODEL_API_KEY');
+  assert.equal(doc.getIn(['model_presets', 'strong', 'validator', 'model']), 'strong-validator');
+  assert.equal(doc.hasIn(['models', 'validator']), false);
+  assert.match(doc.toString(), /everyday-model # Keep this comment/);
+  // Nor may the primary models take the preset's key to a new host.
+  await edit(page, 'model-investigator-endpoint', 'https://other.example.com/v1');
+  doc = await yaml();
+  assert.equal(doc.getIn(['models', 'investigator', 'api_key_env']), 'REVERA_INVESTIGATOR_API_KEY');
+  await choose(page, 'Default for reviews', 'strong');
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  await page.evaluate(async () => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    const test = api.test;
+    window.presetCalls = [];
+    api.test = (...args) => {
+      window.presetCalls.push(args);
+      return test(...args);
+    };
+  });
+  const card = page.locator('section[aria-label="investigator"]');
+  for (const preset of ['Primary', 'strong']) {
+    if (preset !== 'Primary') await choose(page, 'Edit models of', preset);
+    await card.getByRole('button', { name: 'Test connection', exact: true }).first().click();
+    await card.getByText('342 ms', { exact: true }).waitFor();
+  }
+  assert.deepEqual(
+    (await page.evaluate(() => window.presetCalls)).map((call) => call[2]),
+    ['primary', 'strong'],
+  );
+  await page.getByRole('link', { name: 'Pull requests', exact: true }).click();
+  await page
+    .getByRole('button', { name: /^Actions for northstar/ })
+    .first()
+    .click();
+  await page.getByText('Review with models', { exact: true }).waitFor();
+  await page.getByRole('menuitem', { name: 'strong', exact: true }).click();
+  await page.getByText(/^Review queued for/).waitFor();
+  const queued = await page.evaluate(async () => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    return (await api.jobs()).jobs[0];
+  });
+  assert.equal(queued.preset, 'strong');
+  await page.getByRole('link', { name: 'Settings', exact: true }).click();
+  await choose(page, 'Edit models of', 'strong');
+  page.once('dialog', (dialog) => void dialog.accept());
+  await page.getByRole('button', { name: 'Remove this preset', exact: true }).click();
+  doc = await yaml();
+  assert.equal(doc.hasIn(['model_presets']), false);
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click();
+  await page.getByText('Settings saved.', { exact: true }).waitFor();
+  const saved = await page.evaluate(async () => {
+    const { api } = await window.importDashboard('/src/lib/api.ts');
+    return (await api.serverSettings()).default_preset;
+  });
+  assert.equal(saved, null, 'Removing the default preset returns to the primary models');
+  await context.close();
+}
+
 async function checkFallbacksAndWebSearch() {
   const { context, page } = await open('/settings?tab=advanced');
   const editor = page.getByLabel('Review configuration YAML');
@@ -1511,6 +1613,7 @@ try {
   if (!process.argv.includes('--screenshots-only')) await checkWizardReranker();
   if (!process.argv.includes('--screenshots-only')) {
     await checkSeparateValidatorSwitch();
+    await checkModelPresets();
     await checkFallbacksAndWebSearch();
   }
   if (!emptyYaml && !process.argv.includes('--checks-only')) {
@@ -1878,7 +1981,7 @@ try {
     console.log(
       'PASS: setup link authorization/copy, labelled keyboard selects in both themes/mobile, ' +
         'empty filters, wizard, YAML/comments/reasoning, secret dialog, server settings, ' +
-        'trigger/mode defaults and overrides, mention notice/commands, fallback editor/tests, ' +
+        'trigger/mode defaults and overrides, mention notice/commands, model presets, fallback editor/tests, ' +
         'web search, manual/rerun modes, live updates, audit settings, repository sorting/filtering/bulk, ' +
         'review search/URL, safe markdown, overview period/sidebar persistence, budget previews, no browser runtime errors.',
     );

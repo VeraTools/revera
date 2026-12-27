@@ -1644,7 +1644,7 @@ async fn sandbox_json() -> Value {
 async fn settings(State(s): State<Arc<Server>>) -> Outcome<Json<Value>> {
     let (p, repos, models) = {
         let d = s.dashboard.lock().await;
-        let cfg = s.config_yaml()?.and_then(|y| d.parse(&y).ok());
+        let cfg = s.config_yaml()?.and_then(|y| d.parse_active(&y).ok());
         (
             d.preferences.fixes.clone(),
             d.preferences
@@ -2141,7 +2141,7 @@ async fn generate_until(
     let (cfg, secrets) = {
         let d = s.dashboard.lock().await;
         let yaml = s.config_yaml()?.context("models are not configured")?;
-        let cfg = d.parse(&yaml)?;
+        let cfg = d.parse_active(&yaml)?;
         cfg.check_trust(true)?;
         (cfg, d.secrets.clone())
     };
@@ -2976,6 +2976,10 @@ async fn followup(s: &Server, id: &str) -> Result<()> {
         "fix",
     );
     job.mode = summary.mode;
+    // The preset may have been renamed or removed since the review.
+    if s.check_preset(summary.preset.as_deref()).await.is_ok() {
+        job.preset.clone_from(&summary.preset);
+    }
     let review_id = job.id.clone();
     change(s,id,|e|{e.record.verify_review=Some(json!({"job":review_id,"state":"queued","resolved":[],"still_open":[],"new_findings":0,"note":""}));e.record.transition("verifying",None,"revera","published");}).await?;
     s.enqueue(job).await;

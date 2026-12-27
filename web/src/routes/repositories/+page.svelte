@@ -25,6 +25,7 @@
   } from '#lib/types';
   import { modes, triggers } from '#lib/config.svelte';
   import SelectField from '#lib/components/SelectField.svelte';
+  import ModelPresetField from '#lib/components/ModelPresetField.svelte';
   import ReviewModeField from '#lib/components/ReviewModeField.svelte';
   import Status from '#lib/components/Status.svelte';
   import Notice from '#lib/components/Notice.svelte';
@@ -44,6 +45,7 @@
   let defaultMode = $state<ReviewMode>('standard');
   let reviewMode = $state<ReviewMode | ''>('');
   let selectedMode = $state<ReviewMode>('standard');
+  let selectedPreset = $state('');
   const notice = createNotices();
   let loading = $state(true);
   let busy = $state('');
@@ -308,6 +310,7 @@
     selectedRepo = repo;
     selected = repo.full_name;
     selectedMode = repo.mode;
+    selectedPreset = '';
     reviewMode = '';
     pulls = [];
     pullError = '';
@@ -331,7 +334,12 @@
     busy = targetRepo;
     reviewError = '';
     try {
-      const result = await api.review(targetRepo, number, reviewMode || null);
+      const result = await api.review(
+        targetRepo,
+        number,
+        reviewMode || null,
+        selectedPreset || null,
+      );
       queuedReviewId = result.id;
       notice.success(`Review queued for ${targetRepo} #${number}.`);
       dialog = false;
@@ -692,6 +700,7 @@
         bind:value={reviewMode}
         defaultMode={selectedMode}
       />
+      <ModelPresetField id="manual-review-preset" bind:value={selectedPreset} />
       {#if pullError}<Notice
           message={pullError}
           retry={selectedRepo ? () => void choosePull(selectedRepo!) : undefined}

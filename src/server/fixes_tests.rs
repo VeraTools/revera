@@ -447,21 +447,21 @@ fn parser_selection_and_permission_roles_are_strict() {
         "    @app fix",
         "~~~\n@app fix\n~~~",
     ] {
-        assert!(command(body, "app").is_none(), "{body}");
+        assert!(command(body, "app", &[]).is_none(), "{body}");
     }
     assert_eq!(
-        command("@app fix all", "app"),
+        command("@app fix all", "app", &[]),
         Some(Command::Fix(FixCommand::Request(None)))
     );
     assert_eq!(
-        command("@app fix abcdef 0123456789ab", "app"),
+        command("@app fix abcdef 0123456789ab", "app", &[]),
         Some(Command::Fix(FixCommand::Request(Some(vec![
             "abcdef".into(),
             "0123456789ab".into()
         ]))))
     );
     for body in ["@app fix abcde", "@app fix unknown", "@app fix status all"] {
-        assert_eq!(command(body, "app"), Some(Command::Help));
+        assert_eq!(command(body, "app", &[]), Some(Command::Help));
     }
     let p = Policy::default();
     assert!(authorized(
@@ -1314,10 +1314,14 @@ fn fix_comment(body: &str, id: u64, actor: &str) -> Value {
 }
 async fn invoke_fix(s: &Server, payload: &Value) {
     let app = super::super::tests::test_app();
-    let command =
-        super::super::mentions::event(payload, &app.slug, &s.dashboard.lock().await.preferences)
-            .unwrap()
-            .unwrap();
+    let command = super::super::mentions::event(
+        payload,
+        &app.slug,
+        &s.dashboard.lock().await.preferences,
+        &[],
+    )
+    .unwrap()
+    .unwrap();
     super::super::mentions::handle(s, &app, command)
         .await
         .unwrap();

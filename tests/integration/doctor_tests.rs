@@ -57,6 +57,30 @@ fn doctor_missing_investigator_key_fails_with_next_hint() {
 }
 
 #[test]
+fn doctor_checks_the_selected_model_preset() {
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/scripts/clean.json");
+    let yaml = format!(
+        "models:\n  investigator: {{protocol: scripted, script: {script}, model: m}}\nmodel_presets:\n  strong:\n    investigator: {{protocol: openai-chat, base_url: http://x, model: m, api_key_env: REVERA_T_UNSET_DOCTOR_PRESET}}\n"
+    );
+    let f = write_tmp(&yaml);
+    let repo = git_dir();
+    let config = f.path().to_str().unwrap();
+    for (preset, code, expected) in [
+        (None, 0, "config: ok"),
+        (Some("primary"), 0, "config: ok"),
+        (Some("strong"), 1, "REVERA_T_UNSET_DOCTOR_PRESET"),
+        (Some("missing"), 1, "unknown model preset"),
+    ] {
+        let mut args = vec!["--config", config];
+        args.extend(preset.iter().flat_map(|name| ["--model-preset", name]));
+        let out = doctor(&args, repo.path());
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(code), "{preset:?}: {stdout}");
+        assert!(stdout.contains(expected), "{preset:?}: {stdout}");
+    }
+}
+
+#[test]
 fn doctor_strategy_override_validates_lead() {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/fixtures/scripts/clean.json");
     let yaml = format!(

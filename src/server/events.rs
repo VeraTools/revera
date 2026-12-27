@@ -98,6 +98,8 @@ pub struct Job {
     pub id: String,
     pub trigger: String,
     pub mode: Mode,
+    /// Requested model preset; `None` uses the server's default.
+    pub preset: Option<String>,
     pub comment: Option<u64>,
     pub repo: Repo,
     pub kind: Kind,
@@ -109,6 +111,7 @@ impl Job {
             id: uuid::Uuid::new_v4().simple().to_string(),
             trigger: trigger.into(),
             mode: Mode::Standard,
+            preset: None,
             comment: None,
             repo,
             kind,
@@ -227,6 +230,7 @@ impl super::Server {
                 };
                 job.trigger = "mention".into();
                 job.mode = previous.mode;
+                job.preset.clone_from(&previous.preset);
             }
         }
         if let Some(previous) = requested
@@ -234,6 +238,7 @@ impl super::Server {
         {
             job.trigger = previous.trigger;
             job.mode = previous.mode;
+            job.preset = previous.preset;
             job.comment = previous.comment;
             if let Kind::Review {
                 force: previous_force,
@@ -337,6 +342,7 @@ pub fn map_with_preferences(
                     id: uuid::Uuid::new_v4().simple().to_string(),
                     trigger: "auto".into(),
                     mode: preferences.mode(&repo.full_name),
+                    preset: None,
                     comment: None,
                     repo,
                     kind: Kind::Review {
@@ -363,6 +369,7 @@ pub fn map_with_preferences(
                 id: uuid::Uuid::new_v4().simple().to_string(),
                 trigger: "webhook".into(),
                 mode: Mode::Standard,
+                preset: None,
                 comment: None,
                 repo,
                 kind: Kind::Index,

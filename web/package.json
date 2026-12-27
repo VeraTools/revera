@@ -11,6 +11,7 @@
     "#lib/mock": "./src/lib/mock.ts",
     "#lib/markdown": "./src/lib/markdown.ts",
     "#lib/notices.svelte": "./src/lib/notices.svelte.ts",
+    "#lib/presets.svelte": "./src/lib/presets.svelte.ts",
     "#lib/profiles": "./src/lib/profiles.ts",
     "#lib/theme.svelte": "./src/lib/theme.svelte.ts",
     "#lib/time": "./src/lib/time.ts",

@@ -377,17 +377,30 @@ pub async fn submit(
     server: &Server,
     url: &str,
     mode: dashboard::Mode,
+    preset: Option<String>,
     trigger: &str,
 ) -> Outcome<Value> {
     let target = PrUrl::parse(url)?;
+    server
+        .check_preset(preset.as_deref())
+        .await
+        .map_err(|e| Failure::new(StatusCode::UNPROCESSABLE_ENTITY, e.to_string()))?;
     let resolved = resolve(server, &target).await?;
-    enqueue(server, resolved, target.number, mode, trigger, None).await
+    enqueue(
+        server,
+        resolved,
+        target.number,
+        (mode, preset),
+        trigger,
+        None,
+    )
+    .await
 }
 async fn enqueue(
     server: &Server,
     resolved: Resolved,
     number: u64,
-    mode: dashboard::Mode,
+    (mode, preset): (dashboard::Mode, Option<String>),
     trigger: &str,
     admission: Option<&super::queue::ReviewAdmission>,
 ) -> Outcome<Value> {
@@ -410,6 +423,7 @@ async fn enqueue(
         trigger,
     );
     job.mode = mode;
+    job.preset = preset;
     let id = job.id.clone();
     if !server.enqueue_inner(job, admission).await {
         // Admissions are reserved before enqueue to serialize the hourly cap.
@@ -474,13 +488,21 @@ struct Review {
     url: String,
     #[serde(default)]
     mode: dashboard::Mode,
+    preset: Option<String>,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Track {
+    url: String,
+    #[serde(default)]
+    mode: dashboard::Mode,
 }
 async fn create(
     State(server): State<Arc<Server>>,
     Json(input): Json<Review>,
 ) -> Outcome<Json<Value>> {
     Ok(Json(
-        submit(&server, &input.url, input.mode, "manual").await?,
+        submit(&server, &input.url, input.mode, input.preset, "manual").await?,
     ))
 }
 async fn staleness(
@@ -573,7 +595,7 @@ async fn discover(
 async fn track(
     State(server): State<Arc<Server>>,
     axum::Extension(session): axum::Extension<auth::Session>,
-    Json(input): Json<Review>,
+    Json(input): Json<Track>,
 ) -> Outcome<Json<Value>> {
     let target = PrUrl::parse(&input.url)?;
     let policy = server.dashboard.lock().await.preferences.external.clone();
@@ -894,7 +916,7 @@ async fn poll_one(
                 server,
                 Resolved { repo, pr },
                 item.number,
-                item.mode,
+                (item.mode, None),
                 "tracking",
                 Some(&admission),
             )

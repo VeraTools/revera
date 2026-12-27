@@ -25,6 +25,7 @@
   import { api, errorMessage } from '#lib/api';
   import { connectEvents } from '#lib/events';
   import { theme, setTheme, type ThemeChoice } from '#lib/theme.svelte';
+  import { loadModelPresets } from '#lib/presets.svelte';
   import type { Session } from '#lib/types';
   import Notice from '#lib/components/Notice.svelte';
 
@@ -105,7 +106,9 @@
     if (type !== 'goto' || !shallow) void load();
   });
   $effect(() => {
-    if (authenticated) return connectEvents();
+    if (!authenticated) return;
+    void loadModelPresets();
+    return connectEvents();
   });
 </script>
 

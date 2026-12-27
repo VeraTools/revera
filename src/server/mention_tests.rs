@@ -12,45 +12,54 @@ fn comment(body: &str) -> Value {
 #[test]
 fn mention_commands_require_boundaries_and_ignore_markdown_code_and_quotes() {
     for (body, expected) in [
-        ("@revera-test review", Command::Review(None)),
+        ("@revera-test review", Command::Review(None, None)),
         (
             "Please @REVERA-TEST quick",
-            Command::Review(Some(Mode::Quick)),
+            Command::Review(Some(Mode::Quick), None),
         ),
-        ("(@Revera-Test deep", Command::Review(Some(Mode::Deep))),
+        (
+            "(@Revera-Test deep",
+            Command::Review(Some(Mode::Deep), None),
+        ),
         (
             "@revera-test review standard",
-            Command::Review(Some(Mode::Standard)),
+            Command::Review(Some(Mode::Standard), None),
         ),
         (
             "@revera-test review quick",
-            Command::Review(Some(Mode::Quick)),
+            Command::Review(Some(Mode::Quick), None),
         ),
         (
             "@revera-test review deep",
-            Command::Review(Some(Mode::Deep)),
+            Command::Review(Some(Mode::Deep), None),
         ),
-        ("@revera-test review this, please.", Command::Review(None)),
-        ("@revera-test review.", Command::Review(None)),
-        ("@revera-test deep!", Command::Review(Some(Mode::Deep))),
+        (
+            "@revera-test review this, please.",
+            Command::Review(None, None),
+        ),
+        ("@revera-test review.", Command::Review(None, None)),
+        (
+            "@revera-test deep!",
+            Command::Review(Some(Mode::Deep), None),
+        ),
         (
             "@revera-test review deep, thanks",
-            Command::Review(Some(Mode::Deep)),
+            Command::Review(Some(Mode::Deep), None),
         ),
         ("@revera-test help", Command::Help),
         ("@revera-test nonsense", Command::Help),
         ("@revera-test", Command::Help),
         (
             "> @revera-test deep\n@revera-test quick",
-            Command::Review(Some(Mode::Quick)),
+            Command::Review(Some(Mode::Quick), None),
         ),
         (
             "`@revera-test deep` @revera-test review",
-            Command::Review(None),
+            Command::Review(None, None),
         ),
     ] {
         assert_eq!(
-            mentions::command(body, "revera-test"),
+            mentions::command(body, "revera-test", &[]),
             Some(expected),
             "{body}"
         );
@@ -71,7 +80,7 @@ fn mention_commands_require_boundaries_and_ignore_markdown_code_and_quotes() {
         "``@revera-test deep``",
         "```\n@revera-test deep",
     ] {
-        assert_eq!(mentions::command(body, "revera-test"), None, "{body}");
+        assert_eq!(mentions::command(body, "revera-test", &[]), None, "{body}");
     }
 }
 
@@ -82,7 +91,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         let mut value = comment("@revera-test review");
         value["comment"]["author_association"] = json!(association);
         assert!(
-            mentions::event(&value, "revera-test", &preferences)
+            mentions::event(&value, "revera-test", &preferences, &[])
                 .unwrap()
                 .is_some()
         );
@@ -97,7 +106,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         let mut value = comment("@revera-test review");
         value["comment"]["author_association"] = json!(association);
         assert!(
-            mentions::event(&value, "revera-test", &preferences)
+            mentions::event(&value, "revera-test", &preferences, &[])
                 .unwrap()
                 .is_none()
         );
@@ -125,7 +134,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         let mut payload = comment("@revera-test review");
         payload[field] = value;
         assert!(
-            mentions::event(&payload, "revera-test", &preferences)
+            mentions::event(&payload, "revera-test", &preferences, &[])
                 .unwrap()
                 .is_none()
         );
@@ -135,7 +144,7 @@ fn mention_events_gate_associations_bots_edits_and_non_pr_comments() {
         ..Default::default()
     };
     assert!(
-        mentions::event(&comment("@revera-test help"), "revera-test", &off)
+        mentions::event(&comment("@revera-test help"), "revera-test", &off, &[])
             .unwrap()
             .is_none()
     );
@@ -158,6 +167,7 @@ async fn invoke(server: &Server, payload: Value) {
         &payload,
         &test_app().slug,
         &server.dashboard.lock().await.preferences,
+        &[],
     )
     .unwrap()
     .unwrap();
@@ -483,6 +493,41 @@ async fn mentions_acknowledge_then_force_current_head_and_ignore_auto_filters() 
         assert_eq!(requests[1].url.path(), "/repos/owner/repo/pulls/7");
         assert!(requests[2].url.path().ends_with("/reactions"));
         task.abort();
+    }
+}
+
+#[test]
+fn mention_commands_accept_known_model_presets_with_or_without_a_mode() {
+    let presets = ["strong".to_string(), "primary".to_string()];
+    let strong = || Some("strong".to_string());
+    for (body, expected) in [
+        ("@app strong", Command::Review(None, strong())),
+        ("@app review strong", Command::Review(None, strong())),
+        (
+            "@app review deep strong, please",
+            Command::Review(Some(Mode::Deep), strong()),
+        ),
+        (
+            "@app Strong quick",
+            Command::Review(Some(Mode::Quick), strong()),
+        ),
+        (
+            "@app review primary",
+            Command::Review(None, Some("primary".into())),
+        ),
+        // Prose after the command is not searched for a preset.
+        (
+            "@app review this strong change",
+            Command::Review(None, None),
+        ),
+        ("@app review weak", Command::Review(None, None)),
+        ("@app weak", Command::Help),
+    ] {
+        assert_eq!(
+            mentions::command(body, "app", &presets),
+            Some(expected),
+            "{body}"
+        );
     }
 }
 
@@ -1081,6 +1126,7 @@ async fn failed_pr_lookup_adds_confused_without_eyes_reaction() {
         &comment("@revera-test review"),
         "revera-test",
         &Preferences::default(),
+        &[],
     )
     .unwrap()
     .unwrap();

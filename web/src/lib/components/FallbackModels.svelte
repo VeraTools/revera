@@ -2,6 +2,7 @@
   import { ArrowUp, ArrowDown, X } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import type { ConfigDocument } from '#lib/config.svelte';
+  import { primary } from '#lib/presets.svelte';
   import type { Role, Secret, TestResult } from '#lib/types';
   import ModelFields from './ModelFields.svelte';
   import Notice from './Notice.svelte';
@@ -34,7 +35,11 @@
     if (testedYaml !== config.yaml) results = {};
     testedYaml = config.yaml;
     try {
-      results[index] = await api.test(role, index);
+      results[index] = await api.test(
+        role,
+        index,
+        config.presets().length ? config.preset || primary : undefined,
+      );
     } catch (cause) {
       error = errorMessage(cause);
     } finally {

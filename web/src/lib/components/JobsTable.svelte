@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { presetLabel } from '#lib/presets.svelte';
   import { relative, duration, severitySplit } from '#lib/time';
   import type { JobSummary } from '#lib/types';
   import { triggerLabel } from '#lib/job-labels';
@@ -29,7 +30,9 @@
                   {job.author}
                 </span>{/if}
               {#if job.kind === 'review'}<span>·</span><span class="review-kind">
-                  {job.mode} · {triggerLabel(job.trigger)}
+                  {job.mode}{job.preset ? ` · ${presetLabel(job.preset)}` : ''} · {triggerLabel(
+                    job.trigger,
+                  )}
                 </span>{:else}<span>·</span><span>{triggerLabel(job.trigger)}</span>{/if}
               {#if job.source === 'external' && job.head_sha}<code title="Reviewed head">
                   {job.head_sha.slice(0, 7)}

@@ -503,6 +503,7 @@ function enqueue(
   pr?: number,
   mode?: ReviewMode | null,
   trigger: JobSummary['trigger'] = 'manual',
+  preset?: string | null,
 ) {
   const repository = repos.find((item) => item.full_name === repo);
   if (repository?.trigger === 'off') throw new Error('Reviews are off for this repository.');
@@ -516,6 +517,7 @@ function enqueue(
     kind: pr ? 'review' : 'index',
     trigger,
     mode: mode || repository?.mode || settings.server.default_mode,
+    preset: preset || settings.server.default_preset || undefined,
     status: 'queued',
     findings: { total: 0, high: 0, medium: 0, low: 0 },
     queued_at: ago(0),
@@ -800,7 +802,15 @@ export async function mockRequest(path: string, method: string, body?: unknown):
         return {
           id: externalEnqueue(job.pr_url!, (data?.mode as ReviewMode) || job.mode, 'rerun').id,
         };
-      return { id: enqueue(job.repo, job.pr, data?.mode as ReviewMode | null, 'rerun').id };
+      return {
+        id: enqueue(
+          job.repo,
+          job.pr,
+          data?.mode as ReviewMode | null,
+          'rerun',
+          data?.preset as string,
+        ).id,
+      };
     }
     if (jobMatch[2] === 'cancel') {
       job.status = 'cancelled';
@@ -1081,6 +1091,13 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
         throw new Error('Fallback model index is out of range.');
     } else if (data?.role === 'investigator' || data?.role === 'validator') stage = 'done';
     return { ok: true, latency_ms: 342 };
+  }
+  if (url.pathname === '/api/model-presets') {
+    const names = Object.keys(parseDocument(settings.yaml).toJS()?.model_presets ?? {});
+    return {
+      presets: names.length ? [...names, 'primary'] : [],
+      default: settings.server.default_preset || 'primary',
+    };
   }
   if (url.pathname === '/api/settings/models')
     return { models: ['model-large', 'model-small', 'model-alternative'] };

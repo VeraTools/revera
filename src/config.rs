@@ -313,6 +313,87 @@ pub struct ModelsConfig {
     pub scouts: Option<Vec<ScoutRoute>>,
 }
 
+impl ModelsConfig {
+    fn finalize(&mut self) {
+        if self.workers.as_ref().is_some_and(|ws| ws.is_empty()) {
+            self.workers = None;
+        }
+        if self.scouts.as_ref().is_some_and(|ss| ss.is_empty()) {
+            self.scouts = None;
+        }
+        let named = [
+            &mut self.fixer,
+            &mut self.fix_verifier,
+            &mut self.validator,
+            &mut self.lead,
+        ];
+        for route in std::iter::once(&mut self.investigator)
+            .chain(named.into_iter().flatten())
+            .chain(self.workers.iter_mut().flatten())
+            .chain(self.scouts.iter_mut().flatten().map(|s| &mut s.route))
+        {
+            finalize_route(route);
+        }
+    }
+
+    fn named_routes(&self) -> Vec<(String, &ModelRoute)> {
+        let mut routes: Vec<(String, &ModelRoute)> =
+            vec![("investigator".into(), &self.investigator)];
+        for (name, r) in [
+            ("validator", &self.validator),
+            ("fixer", &self.fixer),
+            ("fix_verifier", &self.fix_verifier),
+            ("lead", &self.lead),
+        ] {
+            if let Some(r) = r {
+                routes.push((name.into(), r));
+            }
+        }
+        for (i, w) in self.workers.iter().flatten().enumerate() {
+            routes.push((format!("workers[{i}]"), w));
+        }
+        for s in self.scouts.iter().flatten() {
+            routes.push((format!("scouts.{}", s.name), &s.route));
+        }
+        routes
+    }
+}
+
+/// Names the `models` block where a preset name is expected.
+pub const PRIMARY_MODELS: &str = "primary";
+
+/// Preset names double as PR comment commands, so they are lowercase words
+/// that cannot shadow an existing command.
+fn check_preset_name(name: &str) -> Result<()> {
+    let word = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit();
+    if name.is_empty()
+        || name.len() > 32
+        || !name.starts_with(word)
+        || !name.ends_with(word)
+        || !name.chars().all(|c| word(c) || c == '-')
+    {
+        bail!(
+            "model_presets.{name}: use 1 to 32 lowercase letters, digits and hyphens, starting and ending with a letter or digit"
+        );
+    }
+    if matches!(
+        name,
+        PRIMARY_MODELS
+            | "review"
+            | "quick"
+            | "standard"
+            | "deep"
+            | "fix"
+            | "help"
+            | "all"
+            | "status"
+            | "cancel"
+    ) {
+        bail!("model_presets.{name}: this name is reserved for a Revera command");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[derive(Default)]
@@ -615,6 +696,9 @@ pub struct Config {
     #[serde(default)]
     pub budget: BudgetConfig,
     pub models: ModelsConfig,
+    /// Named alternatives to `models`; selecting one replaces the whole block.
+    #[serde(default)]
+    pub model_presets: std::collections::BTreeMap<String, ModelsConfig>,
     #[serde(default)]
     pub vera: VeraConfig,
     #[serde(default)]
@@ -1189,19 +1273,19 @@ fn check_route_shape(name: &str, r: &ModelRoute) -> Result<()> {
         check_route_shape(&format!("{name}.fallback[{i}]"), fallback)?;
     }
     if !(10..=3600).contains(&r.timeout_secs) {
-        bail!("models.{name}: timeout_secs must be between 10 and 3600 seconds");
+        bail!("{name}: timeout_secs must be between 10 and 3600 seconds");
     }
     match r.protocol {
         Protocol::OpenaiChat | Protocol::OpenaiResponses => {
             if r.base_url.as_deref().is_none_or(|s| s.is_empty()) {
-                bail!("models.{name}: protocol {:?} requires base_url", r.protocol);
+                bail!("{name}: protocol {:?} requires base_url", r.protocol);
             }
         }
         // anthropic/gemini have default base_urls
         Protocol::Anthropic | Protocol::Gemini => {}
         Protocol::Scripted => {
             if r.script.is_none() {
-                bail!("models.{name}: protocol scripted requires script path");
+                bail!("{name}: protocol scripted requires script path");
             }
             return Ok(());
         }
@@ -1209,20 +1293,17 @@ fn check_route_shape(name: &str, r: &ModelRoute) -> Result<()> {
     if let Some(h) = &r.session_header
         && (h.trim().is_empty() || reqwest::header::HeaderName::from_bytes(h.as_bytes()).is_err())
     {
-        bail!("models.{name}: session_header {h:?} is not a valid HTTP header name");
+        bail!("{name}: session_header {h:?} is not a valid HTTP header name");
     }
     let mut seen_headers = std::collections::BTreeSet::new();
     for h in r.extra_headers.keys() {
         let lower = h.to_ascii_lowercase();
         if !seen_headers.insert(lower) {
-            bail!("models.{name}: duplicate extra_headers key differing only by case: {h:?}");
+            bail!("{name}: duplicate extra_headers key differing only by case: {h:?}");
         }
     }
     if r.protocol.is_http() && r.api_key_env.as_deref().unwrap_or_default().is_empty() {
-        bail!(
-            "models.{name}: protocol {:?} requires api_key_env",
-            r.protocol
-        );
+        bail!("{name}: protocol {:?} requires api_key_env", r.protocol);
     }
     Ok(())
 }
@@ -1377,69 +1458,61 @@ impl Config {
                 "github.summary_marker must be an HTML comment starting with '<!-- revera' (got {m:?})"
             );
         }
-        if self.models.workers.as_ref().is_some_and(|ws| ws.is_empty()) {
-            self.models.workers = None;
+        for name in self.model_presets.keys() {
+            check_preset_name(name)?;
         }
-        if self.models.scouts.as_ref().is_some_and(|ss| ss.is_empty()) {
-            self.models.scouts = None;
+        self.models.finalize();
+        for models in self.model_presets.values_mut() {
+            models.finalize();
         }
-        finalize_route(&mut self.models.investigator);
-        for r in [
-            &mut self.models.fixer,
-            &mut self.models.fix_verifier,
-            &mut self.models.validator,
-            &mut self.models.lead,
-        ]
-        .into_iter()
-        .flatten()
-        {
-            finalize_route(r);
-        }
-        if let Some(ws) = &mut self.models.workers {
-            for w in ws.iter_mut() {
-                finalize_route(w);
-            }
-        }
-        if let Some(ss) = &mut self.models.scouts {
-            for s in ss.iter_mut() {
-                finalize_route(&mut s.route);
-            }
-        }
-        for (name, r) in self.named_top_routes() {
+        for (name, r) in self.all_named_routes() {
             check_route_shape(&name, r)?;
         }
         Ok(())
     }
 
-    fn named_top_routes(&self) -> Vec<(String, &ModelRoute)> {
-        let mut routes: Vec<(String, &ModelRoute)> =
-            vec![("investigator".into(), &self.models.investigator)];
-        if let Some(v) = &self.models.validator {
-            routes.push(("validator".into(), v));
+    /// Top-level routes of `models` and every preset, with their config paths.
+    fn all_named_routes(&self) -> Vec<(String, &ModelRoute)> {
+        let presets = self
+            .model_presets
+            .iter()
+            .map(|(name, models)| (format!("model_presets.{name}"), models));
+        std::iter::once(("models".to_string(), &self.models))
+            .chain(presets)
+            .flat_map(|(prefix, models)| {
+                models
+                    .named_routes()
+                    .into_iter()
+                    .map(move |(name, route)| (format!("{prefix}.{name}"), route))
+            })
+            .collect()
+    }
+
+    /// Replace `models` with a preset. [`PRIMARY_MODELS`] keeps `models`.
+    pub fn apply_model_preset(&mut self, name: &str) -> Result<()> {
+        if name == PRIMARY_MODELS {
+            return Ok(());
         }
-        for (name, r) in [
-            ("fixer", &self.models.fixer),
-            ("fix_verifier", &self.models.fix_verifier),
-            ("lead", &self.models.lead),
-        ] {
-            if let Some(r) = r {
-                routes.push((name.into(), r));
-            }
-        }
-        for (i, w) in self.models.workers.iter().flatten().enumerate() {
-            routes.push((format!("workers[{i}]"), w));
-        }
-        for s in self.models.scouts.iter().flatten() {
-            routes.push((format!("scouts.{}", s.name), &s.route));
-        }
-        routes
+        let Some(models) = self.model_presets.get(name) else {
+            let known: Vec<_> = self.model_presets.keys().map(String::as_str).collect();
+            bail!(
+                "unknown model preset {name:?} (configured: {})",
+                if known.is_empty() {
+                    "none".into()
+                } else {
+                    known.join(", ")
+                }
+            );
+        };
+        self.models = models.clone();
+        Ok(())
     }
 
     /// Every configured credential environment variable name (including
     /// fallback routes, Vera endpoints, and enabled web search).
     pub fn credential_env_names(&self) -> Vec<String> {
         let mut names = std::collections::BTreeSet::new();
-        for (_, primary) in self.named_top_routes() {
+        for (_, primary) in self.all_named_routes() {
             for route in primary.routes() {
                 if let Some(env) = &route.api_key_env
                     && !env.is_empty()
@@ -1476,7 +1549,7 @@ impl Config {
         for value in &self.interpolated_extra_header_values {
             crate::redact::register(value);
         }
-        for (_, primary) in self.named_top_routes() {
+        for (_, primary) in self.all_named_routes() {
             for route in primary.routes() {
                 for (name, value) in &route.extra_headers {
                     if is_sensitive_header_name(name) {
@@ -1602,12 +1675,12 @@ impl Config {
         if self.web_search.enabled && !self.web_search.api_key_env.is_empty() {
             check_env("web_search.api_key_env", &self.web_search.api_key_env)?;
         }
-        let routes = self.named_top_routes().into_iter().flat_map(|(name, r)| {
+        let routes = self.all_named_routes().into_iter().flat_map(|(name, r)| {
             r.routes().enumerate().map(move |(i, route)| {
                 let name = if i == 0 {
-                    format!("models.{name}")
+                    name.clone()
                 } else {
-                    format!("models.{name}.fallback[{}]", i - 1)
+                    format!("{name}.fallback[{}]", i - 1)
                 };
                 (name, route)
             })
@@ -2043,6 +2116,75 @@ vera: {enabled: false}
         validator.fallback.clear();
         changed.models.validator = Some(validator);
         assert!(changed.effective_validator().fallback.is_empty());
+    }
+
+    const PRESETS: &str = r#"
+models:
+  investigator:
+    protocol: openai-chat
+    base_url: https://primary.example/v1
+    api_key_env: PRIMARY_KEY
+    model: everyday
+model_presets:
+  strong:
+    investigator:
+      protocol: anthropic
+      base_url: https://strong.example
+      api_key_env: STRONG_KEY
+      model: careful
+"#;
+
+    #[test]
+    fn model_presets_replace_the_whole_models_block() {
+        let config = Config::parse(PRESETS, "test").unwrap();
+        assert!(
+            config
+                .credential_env_names()
+                .contains(&"STRONG_KEY".to_string())
+        );
+        let mut primary = config.clone();
+        primary.apply_model_preset("primary").unwrap();
+        assert_eq!(primary.models.investigator.model, "everyday");
+        let mut strong = config.clone();
+        strong.apply_model_preset("strong").unwrap();
+        assert_eq!(strong.models.investigator.model, "careful");
+        assert_eq!(strong.effective_validator().model, "careful");
+        let error = config
+            .clone()
+            .apply_model_preset("missing")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("configured: strong"), "{error}");
+        // Only the selected models need their credential.
+        let only = |name: &'static str| move |env: &str| env == name;
+        config
+            .validate_for_with_env(config.review.strategy, &only("PRIMARY_KEY"))
+            .unwrap();
+        strong
+            .validate_for_with_env(config.review.strategy, &only("STRONG_KEY"))
+            .unwrap();
+    }
+
+    #[test]
+    fn model_presets_get_the_same_checks_as_models() {
+        for name in ["primary", "deep", "help", "Strong", "a b", "-x", ""] {
+            let yaml = PRESETS.replace("  strong:", &format!("  {name:?}:"));
+            assert!(Config::parse(&yaml, "test").is_err(), "{name}");
+        }
+        let nested = PRESETS.replace(
+            "      model: careful\n",
+            "      model: careful\n      base_url: not-a-url\n",
+        );
+        assert!(Config::parse(&nested, "test").is_err());
+        let insecure = PRESETS.replace("https://strong.example", "http://strong.example");
+        let error = match Config::parse(&insecure, "test") {
+            Ok(config) => config.check_trust(true).unwrap_err(),
+            Err(error) => error,
+        };
+        assert!(
+            format!("{error:#}").contains("model_presets.strong.investigator"),
+            "{error:#}"
+        );
     }
 
     #[test]

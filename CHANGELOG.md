@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Model presets: save more than one set of models under `model_presets` and choose between them. Select one with `--model-preset`, the Action's `model-preset` input, a PR comment such as `@your-app strong` or `@your-app review deep strong`, or in the dashboard. **Settings → Models** edits presets and sets which one reviews use by default. Existing configurations are unaffected. To go back to an earlier version, first set the default to Primary and remove `model_presets`; older versions reject both settings. See [model presets](docs/configuration.md#model_presets).
+
 ## v0.17.0
 
 - **Behaviour change:** a review in which every model call fails, such as with a wrong API key, now fails. Before, it was `partial`: the Action step passed under the default `fail-on: failed` and the App's check was neutral. Now the report status is `failed`, the CLI exits `1`, the Action step fails and the App's check concludes `failure`. The summary and report say why. A review stays `partial` when at least one model call succeeded or it needed none. Findings from earlier reviews are kept, and the next run reviews again. To keep the Action step from failing, set `fail-on: never`; this also covers every other review failure.

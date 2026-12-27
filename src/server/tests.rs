@@ -50,6 +50,7 @@ fn pr(head: &str) -> Value {
 
 fn job(head: &str) -> events::Job {
     events::Job {
+        preset: None,
         id: uuid::Uuid::new_v4().simple().to_string(),
         trigger: "webhook".into(),
         comment: None,
@@ -2287,6 +2288,153 @@ async fn setup_stage_requires_active_retrieval_keys() {
             .unwrap();
         assert_eq!(session["setup"]["stage"], expected, "{backend}/{enabled}");
     }
+    task.abort();
+}
+
+#[tokio::test]
+async fn model_presets_select_reviews_tests_and_the_server_default() {
+    let mock = MockServer::start().await;
+    let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let (cookie, csrf) = administrator(&server).await;
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::new();
+    let send = async |method: &str, route: &str, body: Value| {
+        let response = client
+            .request(method.parse().unwrap(), format!("{url}{route}"))
+            .header("Cookie", &cookie)
+            .header("X-Revera-CSRF", &csrf)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        let status = response.status().as_u16();
+        (status, response.json::<Value>().await.unwrap_or_default())
+    };
+    let yaml = format!(
+        "{CONFIG}model_presets:\n  strong:\n    investigator:\n      protocol: openai-chat\n      base_url: {}/v1\n      api_key_env: STRONG_PRESET_KEY\n      model: strong-model\nvera:\n  enabled: false\n",
+        mock.uri()
+    );
+    let secret = json!({"value": "primary-preset-secret"});
+    assert_eq!(
+        send("PUT", "/api/secrets/REVIEW_API_KEY", secret).await.0,
+        200
+    );
+    // Saving checks every preset, so a missing key is found before a review needs it.
+    let (status, body) = send("PUT", "/api/settings/config", json!({"yaml": yaml})).await;
+    assert_eq!(status, 422);
+    assert!(body.to_string().contains("strong"), "{body}");
+    let secret = json!({"value": "strong-preset-secret"});
+    assert_eq!(
+        send("PUT", "/api/secrets/STRONG_PRESET_KEY", secret)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send("PUT", "/api/settings/config", json!({"yaml": yaml}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send("GET", "/api/model-presets", json!({})).await.1,
+        json!({"presets": ["strong", "primary"], "default": "primary"})
+    );
+
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(header("Authorization", "Bearer strong-preset-secret"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "OK"}}]
+        })))
+        .expect(2)
+        .mount(&mock)
+        .await;
+    let test = json!({"role": "investigator", "preset": "strong"});
+    // Testing a preset that reviews don't use by default leaves health alone.
+    assert_eq!(
+        send("POST", "/api/settings/test", test.clone()).await.1["ok"],
+        true
+    );
+    assert!(server.dashboard.lock().await.health.is_empty());
+    // Embeddings are shared by every preset, so their health is always recorded.
+    let embedding = json!({"role": "embedding", "preset": "strong"});
+    send("POST", "/api/settings/test", embedding).await;
+    assert!(
+        server
+            .dashboard
+            .lock()
+            .await
+            .health
+            .contains_key("embedding")
+    );
+    let unknown = json!({"default_preset": "missing"});
+    assert_eq!(send("PUT", "/api/settings/server", unknown).await.0, 422);
+    let default = json!({"default_preset": "strong"});
+    assert_eq!(send("PUT", "/api/settings/server", default).await.0, 200);
+    assert_eq!(send("POST", "/api/settings/test", test).await.1["ok"], true);
+    assert_eq!(
+        server.dashboard.lock().await.health["investigator"]["model"],
+        "strong-model"
+    );
+    // Clients that don't know about presets must not reset the default.
+    assert_eq!(
+        send(
+            "PUT",
+            "/api/settings/server",
+            json!({"review_drafts": true})
+        )
+        .await
+        .0,
+        200
+    );
+
+    // A review records the preset it ran with.
+    let preset = async |requested: Option<&str>, server_config: bool| {
+        let mut job = job("preset-head");
+        job.preset = requested.map(Into::into);
+        let config = {
+            let mut dashboard = server.dashboard.lock().await;
+            let summary = dashboard::JobSummary::queued(&job);
+            dashboard.jobs.insert(job.id.clone(), summary);
+            dashboard.parse(&yaml).unwrap()
+        };
+        let selected = runner::review_preset(&server, &job, &config, server_config).await;
+        let recorded = server.dashboard.lock().await.jobs[&job.id].preset.clone();
+        if let Ok(selected) = &selected {
+            assert_eq!(selected, &recorded);
+        }
+        selected.ok()
+    };
+    assert_eq!(preset(None, true).await, Some(Some("strong".into())));
+    assert_eq!(preset(None, false).await, Some(None));
+    assert_eq!(
+        preset(Some("primary"), true).await,
+        Some(Some("primary".into()))
+    );
+    assert_eq!(preset(Some("missing"), true).await, None);
+    assert_eq!(
+        send(
+            "POST",
+            "/api/external/reviews",
+            json!({"url": "https://github.com/a/b/pull/1", "preset": "missing"})
+        )
+        .await
+        .0,
+        422
+    );
+    // Removing the default preset from the configuration falls back to `models`.
+    let bare = format!("{CONFIG}vera:\n  enabled: false\n");
+    assert_eq!(
+        send("PUT", "/api/settings/config", json!({"yaml": bare}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send("GET", "/api/model-presets", json!({})).await.1,
+        json!({"presets": [], "default": "primary"})
+    );
     task.abort();
 }
 

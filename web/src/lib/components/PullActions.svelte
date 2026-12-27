@@ -4,6 +4,7 @@
   import { MoreHorizontal, ArrowUpRight, GitPullRequest, Square } from '@lucide/svelte';
   import { api, errorMessage } from '../api';
   import { canFix, isOpen, needsReview, type PullTarget } from '../pulls';
+  import { modelPresets, presetLabel } from '#lib/presets.svelte';
   import type { ReviewMode } from '../types';
   let {
     pull,
@@ -30,11 +31,11 @@
         ? 'Reviews are off for this repository'
         : '',
   );
-  async function queue(mode: ReviewMode | null = null) {
+  async function queue(mode: ReviewMode | null = null, preset: string | null = null) {
     if (off || inactive) return;
     busy = true;
     try {
-      const { id } = await api.review(pull.repo, pull.number, mode);
+      const { id } = await api.review(pull.repo, pull.number, mode, preset);
       onqueued(id);
       onsuccess(`Review queued for ${pull.repo} #${pull.number}.`);
       await onrefresh();
@@ -95,7 +96,17 @@
             >
               <GitPullRequest size={14} />{mode[0].toUpperCase() + mode.slice(1)}
             </DropdownMenu.Item>
-          {/each}{/if}
+          {/each}
+          {#if modelPresets.presets.length}<div class="menu-heading helper">Review with models</div>
+            {#each modelPresets.presets as preset}
+              <DropdownMenu.Item
+                class="menu-item"
+                disabled={busy || off}
+                onSelect={() => void queue(null, preset)}
+              >
+                <GitPullRequest size={14} />{presetLabel(preset)}
+              </DropdownMenu.Item>
+            {/each}{/if}{/if}
         {#if hint}<p class="menu-hint helper">{hint}</p>{/if}
         {#if pull.review.latest}<DropdownMenu.Item
             class="menu-item"
