@@ -601,6 +601,23 @@ async function checkModelPresets() {
     return (await api.jobs()).jobs[0];
   });
   assert.equal(queued.preset, 'primary');
+  // A repository can use its own preset; a revera.yaml brings its own models.
+  await page.getByRole('link', { name: 'Repositories', exact: true }).click();
+  await choose(page, 'Model preset for northstar/api', 'Primary');
+  await page.getByText('northstar/api: model preset saved.', { exact: true }).waitFor();
+  assert.equal(
+    await page.getByLabel('Model preset for northstar/billing', { exact: true }).count(),
+    0,
+  );
+  await page.getByRole('button', { name: 'Actions for northstar/api', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Review a pull request', exact: true }).click();
+  await page.getByText('Default (Primary)', { exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await page.getByLabel('Select northstar/api', { exact: true }).check();
+  await page.getByLabel('Select northstar/docs', { exact: true }).check();
+  await choose(page, 'Set model preset for selected repositories', 'strong');
+  await page.getByText('Model preset set to strong for 2 repositories.', { exact: true }).waitFor();
+  await page.screenshot({ path: join(output, 'repositories-presets.png') });
   // Setup tests the default preset, so it must edit that preset too.
   await page.evaluate(async () => {
     const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
@@ -623,6 +640,17 @@ async function checkModelPresets() {
   assert.equal(doc.hasIn(['model_presets']), false);
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await page.getByText('Settings saved.', { exact: true }).waitFor();
+  // A repository's choice of the deleted preset is still shown and can be cleared.
+  await page.evaluate(async () => {
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    setMockStage('done');
+  });
+  await page.getByRole('link', { name: 'Repositories', exact: true }).click();
+  const deleted = page.getByLabel('Model preset for northstar/api', { exact: true });
+  await deleted.getByText('strong (deleted)', { exact: true }).waitFor();
+  await choose(page, 'Model preset for northstar/api', 'Default (Primary)');
+  await page.getByText('northstar/api: model preset saved.', { exact: true }).waitFor();
+  await deleted.getByText('Default (Primary)', { exact: true }).waitFor();
   const saved = await page.evaluate(async () => {
     const { api } = await window.importDashboard('/src/lib/api.ts');
     return (await api.serverSettings()).default_preset;
@@ -1733,6 +1761,9 @@ try {
     }
     {
       const { context, page } = await open('/', 'dark', { width: 390, height: 844 });
+      const version = page.getByRole('link', { name: /^Revera \d+\.\d+\.\d+$/ });
+      await version.waitFor();
+      assert.match(await version.getAttribute('href'), /\/releases\/tag\/v\d+\.\d+\.\d+$/);
       await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
       assert.equal(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),

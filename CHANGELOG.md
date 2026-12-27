@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.18.3
+
+- Model presets can be set per repository: choose **Model preset** in **Repositories**, for one repository or several at once. A preset named in a comment or picked for a single review still wins. Before going back to an earlier version, set these to Default; older versions don't start with the setting. See [model presets](docs/server.md#model-presets).
+- Dashboard: the top bar shows the running Revera version on every page and links to its release notes.
+
 ## v0.18.2
 
 - Validators that check findings in the same file now reuse its cached diff and system prompt, which lowers token cost on reviews with several findings per file. The first validator of a file starts a few seconds before the others.

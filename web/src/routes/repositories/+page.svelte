@@ -24,6 +24,7 @@
     Installation,
   } from '#lib/types';
   import { modes, triggers } from '#lib/config.svelte';
+  import { modelPresets, presetLabel } from '#lib/presets.svelte';
   import SelectField from '#lib/components/SelectField.svelte';
   import ModelPresetField from '#lib/components/ModelPresetField.svelte';
   import ReviewModeField from '#lib/components/ReviewModeField.svelte';
@@ -41,6 +42,7 @@
   let selection = $state<string[]>([]);
   let bulkTrigger = $state('');
   let bulkMode = $state('');
+  let bulkPreset = $state('');
   let defaultTrigger = $state<Trigger>('mention');
   let defaultMode = $state<ReviewMode>('standard');
   let reviewMode = $state<ReviewMode | ''>('');
@@ -201,6 +203,20 @@
     { value: '', label: `Default (${modes.find((item) => item.value === defaultMode)?.label})` },
     ...modes,
   ]);
+  const presetOptions = $derived([
+    { value: '', label: `Default (${presetLabel(modelPresets.default)})` },
+    ...modelPresets.presets.map((name) => ({ value: name, label: presetLabel(name) })),
+  ]);
+  // A deleted preset stays selected, marked, so that it can be cleared.
+  const showPresets = $derived(
+    modelPresets.presets.length > 0 || repos.some((repo) => repo.preset_override),
+  );
+  const repoPresetOptions = (chosen: string | null) =>
+    chosen && !modelPresets.presets.includes(chosen)
+      ? [...presetOptions, { value: chosen, label: `${chosen} (deleted)`, disabled: true }]
+      : presetOptions;
+  type RepoField = 'trigger' | 'mode' | 'preset';
+  const fieldLabels = { trigger: 'Trigger', mode: 'Mode', preset: 'Model preset' };
   let loadGeneration = 0;
   let pullGeneration = 0;
   let selectedRepo = $state<Repository>();
@@ -232,11 +248,11 @@
       void load();
     }
   });
-  async function update(repo: Repository, field: 'trigger' | 'mode', value: string) {
+  async function update(repo: Repository, field: RepoField, value: string) {
     busy = repo.full_name;
     try {
       await api.repoSettings(repo.full_name, { [field]: value || null });
-      notice.success(`${repo.full_name}: ${field} saved.`);
+      notice.success(`${repo.full_name}: ${fieldLabels[field].toLowerCase()} saved.`);
       await load();
     } catch (cause) {
       notice.failure(errorMessage(cause));
@@ -256,19 +272,26 @@
       busy = '';
     }
   }
-  async function bulkSettings(field: 'trigger' | 'mode', value: string) {
+  async function bulkSettings(field: RepoField, value: string) {
     if (!value) return;
     busy = 'bulk';
     try {
       const result = await api.bulkRepoSettings([...selection], {
         [field]: value === 'default' ? null : value,
       });
+      const defaults = {
+        trigger: defaultTrigger,
+        mode: defaultMode,
+        preset: presetLabel(modelPresets.default),
+      };
       const label =
         value === 'default'
-          ? `Default (${field === 'trigger' ? defaultTrigger : defaultMode})`
-          : value[0].toUpperCase() + value.slice(1);
+          ? `Default (${defaults[field]})`
+          : field === 'preset'
+            ? presetLabel(value)
+            : value[0].toUpperCase() + value.slice(1);
       notice.success(
-        `${field === 'trigger' ? 'Trigger' : 'Mode'} set to ${label} for ${result.updated} ${result.updated === 1 ? 'repository' : 'repositories'}.`,
+        `${fieldLabels[field]} set to ${label} for ${result.updated} ${result.updated === 1 ? 'repository' : 'repositories'}.`,
       );
       await load();
     } catch (cause) {
@@ -277,6 +300,7 @@
       busy = '';
       bulkTrigger = '';
       bulkMode = '';
+      bulkPreset = '';
     }
   }
   async function bulkIndex() {
@@ -479,7 +503,7 @@
     <a class="text-link" href={`/reviews/${queuedReviewId}`}>Open queued review</a>
   </p>{/if}
 {#if filtered.length}<div class="table-scroll">
-    <table class="repos-table" style="min-width: 940px">
+    <table class="repos-table" style="min-width: 1080px">
       <thead>
         <tr>
           <th class="selection-cell">
@@ -493,9 +517,11 @@
                   ? filtered.map((repo) => repo.full_name)
                   : [])}
             />
-          </th><th>Repository</th><th>Trigger</th><th>Mode</th><th>Last review</th><th>
-            Last push
-          </th><th>Search index</th><th><span class="sr-only">Actions</span></th>
+          </th><th>Repository</th><th>Trigger</th><th>Mode</th>{#if showPresets}<th>
+              Model preset
+            </th>{/if}<th>Last review</th><th> Last push </th><th>Search index</th><th>
+            <span class="sr-only">Actions</span>
+          </th>
         </tr>
       </thead><tbody>
         {#each filtered as repo (repo.full_name)}<tr
@@ -548,7 +574,21 @@
                     </span>{/if}
                   {#if repo.has_notes}<span class="badge">Notes</span>{/if}
                 </div>{/if}
-            </td><td>
+            </td>{#if showPresets}<td>
+                {#if repo.has_override && !repo.preset_override}<span
+                    class="muted"
+                    title="Reviews use the models in this repository's revera.yaml"
+                  >
+                    From revera.yaml
+                  </span>{:else}<SelectField
+                    id={`preset-${repo.full_name}`}
+                    label={`Model preset for ${repo.full_name}`}
+                    value={repo.preset_override || ''}
+                    options={repoPresetOptions(repo.preset_override)}
+                    disabled={!!busy}
+                    onchange={(value) => void update(repo, 'preset', value)}
+                  />{/if}
+              </td>{/if}<td>
               {#if repo.last_review}<a href={`/reviews/${repo.last_review.id}`}>
                   <Status status={repo.last_review.status} />
                   <div class="row-meta">
@@ -683,6 +723,17 @@
         disabled={!!busy}
         onchange={(value) => void bulkSettings('mode', value)}
       />
+      {#if showPresets}<SelectField
+          id="bulk-preset"
+          label="Set model preset for selected repositories"
+          bind:value={bulkPreset}
+          options={[
+            { value: '', label: 'Set model preset…', disabled: true },
+            ...presetOptions.map((item) => ({ ...item, value: item.value || 'default' })),
+          ]}
+          disabled={!!busy}
+          onchange={(value) => void bulkSettings('preset', value)}
+        />{/if}
       <button class="button small" disabled={!!busy} onclick={bulkIndex}>Index now</button>
       <button class="button small" disabled={!!busy} onclick={() => (selection = [])}>Clear</button>
     </div>
@@ -700,7 +751,7 @@
         bind:value={reviewMode}
         defaultMode={selectedMode}
       />
-      <ModelPresetField id="manual-review-preset" bind:value={selectedPreset} />
+      <ModelPresetField id="manual-review-preset" repo={selected} bind:value={selectedPreset} />
       {#if pullError}<Notice
           message={pullError}
           retry={selectedRepo ? () => void choosePull(selectedRepo!) : undefined}

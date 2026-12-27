@@ -1483,6 +1483,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(public["authenticated"], false);
     assert!(public.get("csrf").is_none());
+    assert!(public.get("version").is_none());
     let session: Value = client
         .get(format!("{url}/api/session"))
         .header("Cookie", &cookie)
@@ -1494,6 +1495,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(session["authenticated"], true);
     assert_eq!(session["csrf"], csrf);
+    assert_eq!(session["version"], env!("CARGO_PKG_VERSION"));
     let endpoint = format!("{url}/api/secrets/REVIEW_API_KEY");
     assert_eq!(
         client
@@ -2343,7 +2345,7 @@ async fn model_presets_select_reviews_tests_and_the_server_default() {
     );
     assert_eq!(
         send("GET", "/api/model-presets", json!({})).await.1,
-        json!({"presets": ["strong", "primary"], "default": "primary"})
+        json!({"presets": ["strong", "primary"], "default": "primary", "repos": {}})
     );
 
     Mock::given(method("POST"))
@@ -2417,6 +2419,39 @@ async fn model_presets_select_reviews_tests_and_the_server_default() {
 
     assert_eq!(preset(None, true).await, Some(Some("strong".into())));
     assert_eq!(preset(None, false).await, Some(None));
+    // A repository's own preset replaces the default, but not a requested one.
+    server.dashboard.lock().await.repos.insert(
+        "owner/repo".into(),
+        dashboard::RepoInfo {
+            repo: events::Repo::parse(&repository(), 9).unwrap(),
+            private: false,
+            has_override: false,
+            html_url: String::new(),
+            open_prs: None,
+        },
+    );
+    let one = "/api/repos/owner/repo";
+    let missing = json!({"preset": "missing"});
+    assert_eq!(send("PATCH", one, missing).await.0, 422);
+    let own = json!({"preset": "primary"});
+    assert_eq!(send("PATCH", one, own).await.0, 200);
+    assert_eq!(preset(None, true).await, Some(Some("primary".into())));
+    assert_eq!(
+        preset(Some("strong"), true).await,
+        Some(Some("strong".into()))
+    );
+    assert_eq!(preset(None, false).await, Some(None));
+    assert_eq!(
+        send("GET", "/api/model-presets", json!({})).await.1["repos"],
+        json!({"owner/repo": "primary"})
+    );
+    assert_eq!(
+        send("GET", "/api/repos", json!({})).await.1[0]["preset_override"],
+        "primary"
+    );
+    let inherit = json!({"repos": ["owner/repo"], "preset": null});
+    assert_eq!(send("PATCH", "/api/repos", inherit).await.0, 200);
+    assert_eq!(preset(None, true).await, Some(Some("strong".into())));
     assert_eq!(
         preset(Some("primary"), true).await,
         Some(Some("primary".into()))
@@ -2437,7 +2472,10 @@ async fn model_presets_select_reviews_tests_and_the_server_default() {
     assert_ne!(insecure, yaml);
     let insecure = json!({"yaml": insecure});
     assert_eq!(send("PUT", "/api/settings/config", insecure).await.0, 422);
-    // Removing the default preset from the configuration falls back to `models`.
+    // Removing a preset from the configuration falls back to `models`, also for a
+    // repository that had chosen it.
+    let own = json!({"preset": "strong"});
+    assert_eq!(send("PATCH", one, own).await.0, 200);
     let bare = format!("{CONFIG}vera:\n  enabled: false\n");
     assert_eq!(
         send("PUT", "/api/settings/config", json!({"yaml": bare}))
@@ -2447,7 +2485,7 @@ async fn model_presets_select_reviews_tests_and_the_server_default() {
     );
     assert_eq!(
         send("GET", "/api/model-presets", json!({})).await.1,
-        json!({"presets": [], "default": "primary"})
+        json!({"presets": [], "default": "primary", "repos": {}})
     );
     task.abort();
 }

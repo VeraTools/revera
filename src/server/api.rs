@@ -268,6 +268,7 @@ async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Json<
     if let Some(session) = session {
         value["user"] = json!(session.user);
         value["csrf"] = json!(session.csrf);
+        value["version"] = json!(env!("CARGO_PKG_VERSION"));
         if let Some(app) = server.setup.lock().await.app.as_ref() {
             value["app_name"] = json!(if app.name.is_empty() {
                 &app.slug
@@ -1336,6 +1337,8 @@ async fn repos(State(server): State<Arc<Server>>) -> Json<Value> {
                 .and_then(|r| r.trigger),
             "mode_override": preferences.repos.get(&info.repo.full_name)
                 .and_then(|r| r.mode),
+            "preset_override": preferences.repos.get(&info.repo.full_name)
+                .and_then(|r| r.preset.as_ref()),
             "guidance": preferences.repos.get(&info.repo.full_name)
                 .and_then(|r| r.guidance),
             "has_notes": preferences.repos.get(&info.repo.full_name)
@@ -1374,6 +1377,8 @@ struct RepoSettings {
     #[serde(deserialize_with = "nullable")]
     mode: Option<Option<Mode>>,
     #[serde(deserialize_with = "nullable")]
+    preset: Option<Option<String>>,
+    #[serde(deserialize_with = "nullable")]
     guidance: Option<Option<crate::config::GuidanceMode>>,
     #[serde(deserialize_with = "nullable")]
     notes: Option<Option<String>>,
@@ -1395,6 +1400,8 @@ struct BulkRepoSettings {
     trigger: Option<Option<Trigger>>,
     #[serde(deserialize_with = "nullable")]
     mode: Option<Option<Mode>>,
+    #[serde(deserialize_with = "nullable")]
+    preset: Option<Option<String>>,
 }
 
 async fn bulk_repo_settings(
@@ -1404,9 +1411,15 @@ async fn bulk_repo_settings(
     if input.repos.is_empty() || input.repos.len() > 1000 {
         return Err(invalid(anyhow::anyhow!("repos must contain 1–1000 names")));
     }
-    if input.trigger.is_none() && input.mode.is_none() {
-        return Err(invalid(anyhow::anyhow!("trigger or mode is required")));
+    if input.trigger.is_none() && input.mode.is_none() && input.preset.is_none() {
+        return Err(invalid(anyhow::anyhow!(
+            "trigger, mode or preset is required"
+        )));
     }
+    server
+        .check_preset(input.preset.as_ref().and_then(Option::as_deref))
+        .await
+        .map_err(invalid)?;
     let mut dashboard = server.dashboard.lock().await;
     if input
         .repos
@@ -1424,6 +1437,9 @@ async fn bulk_repo_settings(
         }
         if let Some(mode) = input.mode {
             settings.mode = mode;
+        }
+        if let Some(preset) = &input.preset {
+            settings.preset.clone_from(preset);
         }
     }
     dashboard::write_preferences(&server.settings.data_dir, &preferences)?;
@@ -1455,6 +1471,10 @@ async fn repo_settings(
     let notes = input.notes.map(normalize_notes).transpose()?;
     let full_name = format!("{owner}/{name}");
     repo(&server, &full_name).await?;
+    server
+        .check_preset(input.preset.as_ref().and_then(Option::as_deref))
+        .await
+        .map_err(invalid)?;
     let mut dashboard = server.dashboard.lock().await;
     let mut preferences = dashboard.preferences.clone();
     let settings = preferences.repos.entry(full_name).or_default();
@@ -1465,6 +1485,9 @@ async fn repo_settings(
     }
     if let Some(mode) = input.mode {
         settings.mode = mode;
+    }
+    if let Some(preset) = input.preset {
+        settings.preset = preset;
     }
     if let Some(guidance) = input.guidance {
         settings.guidance = guidance;
@@ -1669,6 +1692,21 @@ async fn server_settings(
             let value = json!({"id": 1, "full_name": name});
             Repo::parse(&value, 1).map_err(invalid)?;
             settings.notes = normalize_notes(settings.notes.take())?;
+            let saved = server
+                .dashboard
+                .lock()
+                .await
+                .preferences
+                .repos
+                .get(name)
+                .and_then(|repo| repo.preset.clone());
+            // A saved name may have left the configuration since.
+            if settings.preset != saved {
+                server
+                    .check_preset(settings.preset.as_deref())
+                    .await
+                    .map_err(invalid)?;
+            }
         }
     }
     let _guard = server.reconcile_lock.lock().await;
@@ -1857,16 +1895,18 @@ async fn delete_secret(State(server): State<Arc<Server>>, Path(name): Path<Strin
 /// Preset names for review menus; empty when the configuration has none.
 async fn model_presets(State(server): State<Arc<Server>>) -> Json<Value> {
     let presets = server.model_presets().await;
-    let default = server
-        .dashboard
-        .lock()
-        .await
-        .preferences
+    let preferences = server.dashboard.lock().await.preferences.clone();
+    let default = preferences
         .default_preset
-        .clone()
         .filter(|name| presets.contains(name))
         .unwrap_or_else(|| crate::config::PRIMARY_MODELS.into());
-    output(json!({"presets": presets, "default": default}))
+    let repos: std::collections::BTreeMap<_, _> = preferences
+        .repos
+        .into_iter()
+        .filter_map(|(repo, settings)| Some((repo, settings.preset?)))
+        .filter(|(_, name)| presets.contains(name))
+        .collect();
+    output(json!({"presets": presets, "default": default, "repos": repos}))
 }
 
 #[derive(Deserialize)]
