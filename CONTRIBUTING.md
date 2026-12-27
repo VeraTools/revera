@@ -81,8 +81,10 @@ otherwise).
    `vera search --rerank-status` probe the workflow runs after the review.
    The proof's "Binary SHA-256" is the extracted `revera` binary; the
    release's `.sha256` file is the tarball's checksum. If a run fails because
-   a model call errored rather than because the defect was missed, amend the
-   fixture commit (keeping `[skip ci]`), force-push and dispatch again.
+   a model call errored or the rerank probe timed out, rather than because
+   the defect was missed, close the fixture PR and open a new one from a new
+   branch. Revera reuses a review of identical content and then builds no
+   index, so the probe would have nothing to search.
 5. For releases that change the App server, run the
    [App server smoke test](#app-server-smoke-test) on the `X.Y.Z` image.
 6. Dispatch `release-promote.yml` with the tag. It moves `vX`, marks the
