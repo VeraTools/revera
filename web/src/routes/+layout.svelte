@@ -23,7 +23,7 @@
     Check,
   } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
-  import { connectEvents } from '#lib/events';
+  import { connectEvents, live } from '#lib/events';
   import { theme, setTheme, type ThemeChoice } from '#lib/theme.svelte';
   import { loadModelPresets } from '#lib/presets.svelte';
   import type { Session } from '#lib/types';
@@ -107,8 +107,12 @@
   });
   $effect(() => {
     if (!authenticated) return;
-    void loadModelPresets();
     return connectEvents();
+  });
+  // Another tab can change the default or a repository's preset.
+  $effect(() => {
+    live.repos;
+    if (authenticated) void loadModelPresets();
   });
 </script>
 

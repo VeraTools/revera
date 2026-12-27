@@ -640,6 +640,17 @@ async function checkModelPresets() {
   assert.equal(doc.hasIn(['model_presets']), false);
   await page.getByRole('button', { name: 'Save changes', exact: true }).click();
   await page.getByText('Settings saved.', { exact: true }).waitFor();
+  // A repository's choice of the deleted preset is still shown and can be cleared.
+  await page.evaluate(async () => {
+    const { setMockStage } = await window.importDashboard('/src/lib/mock.ts');
+    setMockStage('done');
+  });
+  await page.getByRole('link', { name: 'Repositories', exact: true }).click();
+  const deleted = page.getByLabel('Model preset for northstar/api', { exact: true });
+  await deleted.getByText('strong (deleted)', { exact: true }).waitFor();
+  await choose(page, 'Model preset for northstar/api', 'Default (Primary)');
+  await page.getByText('northstar/api: model preset saved.', { exact: true }).waitFor();
+  await deleted.getByText('Default (Primary)', { exact: true }).waitFor();
   const saved = await page.evaluate(async () => {
     const { api } = await window.importDashboard('/src/lib/api.ts');
     return (await api.serverSettings()).default_preset;

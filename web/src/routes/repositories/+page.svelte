@@ -24,7 +24,7 @@
     Installation,
   } from '#lib/types';
   import { modes, triggers } from '#lib/config.svelte';
-  import { loadModelPresets, modelPresets, presetLabel } from '#lib/presets.svelte';
+  import { modelPresets, presetLabel } from '#lib/presets.svelte';
   import SelectField from '#lib/components/SelectField.svelte';
   import ModelPresetField from '#lib/components/ModelPresetField.svelte';
   import ReviewModeField from '#lib/components/ReviewModeField.svelte';
@@ -207,6 +207,14 @@
     { value: '', label: `Default (${presetLabel(modelPresets.default)})` },
     ...modelPresets.presets.map((name) => ({ value: name, label: presetLabel(name) })),
   ]);
+  // A deleted preset stays selected, marked, so that it can be cleared.
+  const showPresets = $derived(
+    modelPresets.presets.length > 0 || repos.some((repo) => repo.preset_override),
+  );
+  const repoPresetOptions = (chosen: string | null) =>
+    chosen && !modelPresets.presets.includes(chosen)
+      ? [...presetOptions, { value: chosen, label: `${chosen} (deleted)`, disabled: true }]
+      : presetOptions;
   type RepoField = 'trigger' | 'mode' | 'preset';
   const fieldLabels = { trigger: 'Trigger', mode: 'Mode', preset: 'Model preset' };
   let loadGeneration = 0;
@@ -216,11 +224,7 @@
   async function load() {
     const current = ++loadGeneration;
     try {
-      const [items, defaults] = await Promise.all([
-        api.repos(),
-        api.serverSettings(),
-        loadModelPresets(),
-      ]);
+      const [items, defaults] = await Promise.all([api.repos(), api.serverSettings()]);
       if (current !== loadGeneration) return;
       repos = items;
       defaultTrigger = defaults.default_trigger;
@@ -513,7 +517,7 @@
                   ? filtered.map((repo) => repo.full_name)
                   : [])}
             />
-          </th><th>Repository</th><th>Trigger</th><th>Mode</th>{#if modelPresets.presets.length}<th>
+          </th><th>Repository</th><th>Trigger</th><th>Mode</th>{#if showPresets}<th>
               Model preset
             </th>{/if}<th>Last review</th><th> Last push </th><th>Search index</th><th>
             <span class="sr-only">Actions</span>
@@ -570,8 +574,8 @@
                     </span>{/if}
                   {#if repo.has_notes}<span class="badge">Notes</span>{/if}
                 </div>{/if}
-            </td>{#if modelPresets.presets.length}<td>
-                {#if repo.has_override}<span
+            </td>{#if showPresets}<td>
+                {#if repo.has_override && !repo.preset_override}<span
                     class="muted"
                     title="Reviews use the models in this repository's revera.yaml"
                   >
@@ -579,8 +583,8 @@
                   </span>{:else}<SelectField
                     id={`preset-${repo.full_name}`}
                     label={`Model preset for ${repo.full_name}`}
-                    value={modelPresets.repos[repo.full_name] || ''}
-                    options={presetOptions}
+                    value={repo.preset_override || ''}
+                    options={repoPresetOptions(repo.preset_override)}
                     disabled={!!busy}
                     onchange={(value) => void update(repo, 'preset', value)}
                   />{/if}
@@ -719,7 +723,7 @@
         disabled={!!busy}
         onchange={(value) => void bulkSettings('mode', value)}
       />
-      {#if modelPresets.presets.length}<SelectField
+      {#if showPresets}<SelectField
           id="bulk-preset"
           label="Set model preset for selected repositories"
           bind:value={bulkPreset}
