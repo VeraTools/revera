@@ -999,7 +999,8 @@ Dashboard API writes require an administrator session and CSRF token.
   index_on_push, skip_authors, external}`; preserve fields from GET when updating. Owner identity
   and revocation records are server-managed. Triggers are `mention|auto|off`;
   modes are `quick|standard|deep`. `index_on_push` is a boolean, default `false`.
-  `default_preset` names a model preset; null or absent uses `models`.
+  `default_preset` names a model preset. In a `PUT`, null selects `models` and leaving
+  the field out keeps the saved value.
   `repos` maps full repository names to `{trigger: value|null, mode: value|null}`.
 - `GET /api/repos` includes effective `trigger` and `mode`, nullable
   `trigger_override` and `mode_override`, and index/job metadata. A waiting

@@ -196,7 +196,10 @@
         configSaved = true;
       }
       if (saveServer) {
-        await api.saveServer(pendingServer);
+        // Another tab may have changed the default since this one loaded.
+        const { default_preset, ...others } = pendingServer;
+        const changed = default_preset !== JSON.parse(savedServer).default_preset;
+        await api.saveServer(changed ? pendingServer : others);
         savedServer = pendingServerJson;
       }
       if (saveFixes && pendingFixes) {
@@ -275,8 +278,10 @@
     busy = role;
     error = '';
     try {
-      modelLists[role] = (await api.models(role, presetName())).models;
-      if (!modelLists[role]?.length)
+      const lists = modelLists;
+      const found = (await api.models(role, presetName())).models;
+      lists[role] = found;
+      if (!found.length)
         message = 'This endpoint did not return a model list. Enter the model name manually.';
     } catch (cause) {
       error = errorMessage(cause);

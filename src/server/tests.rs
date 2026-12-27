@@ -2373,27 +2373,6 @@ async fn model_presets_select_reviews_tests_and_the_server_default() {
             .health
             .contains_key("embedding")
     );
-    let unknown = json!({"default_preset": "missing"});
-    assert_eq!(send("PUT", "/api/settings/server", unknown).await.0, 422);
-    let default = json!({"default_preset": "strong"});
-    assert_eq!(send("PUT", "/api/settings/server", default).await.0, 200);
-    assert_eq!(send("POST", "/api/settings/test", test).await.1["ok"], true);
-    assert_eq!(
-        server.dashboard.lock().await.health["investigator"]["model"],
-        "strong-model"
-    );
-    // Clients that don't know about presets must not reset the default.
-    assert_eq!(
-        send(
-            "PUT",
-            "/api/settings/server",
-            json!({"review_drafts": true})
-        )
-        .await
-        .0,
-        200
-    );
-
     // A review records the preset it ran with.
     let preset = async |requested: Option<&str>, server_config: bool| {
         let mut job = job("preset-head");
@@ -2411,6 +2390,31 @@ async fn model_presets_select_reviews_tests_and_the_server_default() {
         }
         selected.ok()
     };
+    let unknown = json!({"default_preset": "missing"});
+    assert_eq!(send("PUT", "/api/settings/server", unknown).await.0, 422);
+    let default = json!({"default_preset": "strong"});
+    // Without a default, reviews record that they ran with the primary models.
+    assert_eq!(preset(None, true).await, Some(Some("primary".into())));
+    assert_eq!(send("PUT", "/api/settings/server", default).await.0, 200);
+    // Earlier connection tests say nothing about the new default.
+    assert!(server.dashboard.lock().await.health.is_empty());
+    assert_eq!(send("POST", "/api/settings/test", test).await.1["ok"], true);
+    assert_eq!(
+        server.dashboard.lock().await.health["investigator"]["model"],
+        "strong-model"
+    );
+    // Clients that don't know about presets must not reset the default.
+    assert_eq!(
+        send(
+            "PUT",
+            "/api/settings/server",
+            json!({"review_drafts": true})
+        )
+        .await
+        .0,
+        200
+    );
+
     assert_eq!(preset(None, true).await, Some(Some("strong".into())));
     assert_eq!(preset(None, false).await, Some(None));
     assert_eq!(

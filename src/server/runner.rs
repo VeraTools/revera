@@ -434,7 +434,12 @@ pub(super) async fn review_preset(
             config.clone().apply_model_preset(name)?;
             Some(name.to_owned())
         }
-        None if server_config => server.dashboard.lock().await.active_preset(config),
+        // Named even when it is `primary`, so a re-run repeats these models after
+        // the default changes.
+        None if server_config && !config.model_presets.is_empty() => {
+            let active = server.dashboard.lock().await.active_preset(config);
+            Some(active.unwrap_or_else(|| crate::config::PRIMARY_MODELS.to_owned()))
+        }
         None => None,
     };
     server

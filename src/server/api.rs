@@ -1758,7 +1758,20 @@ async fn server_settings(
     }
     dashboard::write_preferences(&server.settings.data_dir, &input)?;
     dashboard.preferences = input;
+    let default_changed = dashboard.preferences.default_preset != previous.default_preset;
+    if default_changed {
+        // Connection tests cover the default models, so they start over.
+        let yaml = server.config_yaml()?;
+        dashboard.sync_health(
+            &server.settings.data_dir,
+            yaml.as_deref(),
+            &server.session_key,
+        )?;
+    }
     drop(dashboard);
+    if default_changed {
+        *server.stage_cache.lock().await = None;
+    }
     if !removed.is_empty() || !added.is_empty() {
         let app = server.setup.lock().await.app.clone();
         if let Some(app) = app {

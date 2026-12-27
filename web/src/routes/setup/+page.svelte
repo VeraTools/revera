@@ -13,6 +13,7 @@
   } from '@lucide/svelte';
   import { api, errorMessage } from '#lib/api';
   import { ConfigDocument, backends } from '#lib/config.svelte';
+  import { primary } from '#lib/presets.svelte';
   import type { Session, SetupStage, Secret, Role, TestResult, Installations } from '#lib/types';
   import Notice from '#lib/components/Notice.svelte';
   import ModelFields from '#lib/components/ModelFields.svelte';
@@ -282,13 +283,15 @@
       busy = '';
     }
   }
+  // The default can change in another tab, so requests name the preset shown here.
+  const presetName = () => (config?.presets().length ? config.preset || primary : undefined);
   async function discover() {
     if (!config) return;
     busy = 'models';
     error = '';
     try {
       await api.saveConfig(config.yaml);
-      models = (await api.models('investigator')).models;
+      models = (await api.models('investigator', presetName())).models;
       if (!models.length) message = 'No model list is available. Enter the model name manually.';
     } catch (cause) {
       error = errorMessage(cause);
@@ -306,8 +309,8 @@
     const testEmbedding = embeddingRequired;
     try {
       await api.saveConfig(yaml);
-      tests.investigator = await api.test('investigator');
-      tests.validator = await api.test('validator');
+      tests.investigator = await api.test('investigator', undefined, presetName());
+      tests.validator = await api.test('validator', undefined, presetName());
       if (testEmbedding) tests.embedding = await api.test('embedding');
       testedYaml = yaml;
       if (!tests.investigator.ok || !tests.validator.ok || tests.embedding?.ok === false)

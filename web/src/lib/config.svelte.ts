@@ -219,39 +219,23 @@ export class ConfigDocument {
     const key = this.get([...path, 'api_key_env'], '');
     if (!key) return false;
     const edited = this.at(path).join('/');
-    type Route = Record<string, unknown> & { fallback?: Route[] };
-    type Models = Record<string, Route | undefined>;
-    const root = this.document.toJS() as {
-      models?: Models;
-      model_presets?: Record<string, Models>;
-    };
-    const blocks: [string, Models | undefined][] = [
-      ['models', root.models],
-      ...Object.entries(root.model_presets ?? {}).map(([name, models]): [string, Models] => [
-        `model_presets/${name}`,
-        models,
-      ]),
-    ];
-    // Keys other routes, including fallbacks, send to a different host.
+    // Keys other model routes send to a different host. Routes are found by shape, so
+    // strategy routes and fallbacks count too.
     const taken = new Set<unknown>();
-    for (const [block, models] of blocks)
-      for (const role of ['investigator', 'validator', 'fixer', 'fix_verifier']) {
-        const main = models?.[role];
-        if (!main) continue;
-        const routes: [string, Route][] = [
-          [`${block}/${role}`, main],
-          ...(main.fallback ?? []).map((route, index): [string, Route] => [
-            `${block}/${role}/fallback/${index}`,
-            route,
-          ]),
-        ];
-        for (const [name, route] of routes)
-          if (
-            name !== edited &&
-            this.origin(route.base_url ?? undefined, String(route.protocol ?? '')) !== origin
-          )
-            taken.add(route.api_key_env);
-      }
+    const visit = (value: unknown, at: string) => {
+      if (!value || typeof value !== 'object') return;
+      const route = value as Record<string, unknown>;
+      if (
+        route.api_key_env &&
+        at !== edited &&
+        this.origin(route.base_url ?? undefined, String(route.protocol ?? '')) !== origin
+      )
+        taken.add(route.api_key_env);
+      for (const [name, child] of Object.entries(route)) visit(child, `${at}/${name}`);
+    };
+    const root = this.document.toJS() as Record<string, unknown>;
+    visit(root.models, 'models');
+    visit(root.model_presets, 'model_presets');
     if (!taken.has(key)) return false;
     const own = ['REVERA', this.preset, ...path.slice(1)]
       .filter((part) => part !== '')

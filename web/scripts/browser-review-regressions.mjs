@@ -453,6 +453,11 @@ export async function checkReviewRegressions({ open, choose, edit }) {
       gemini.set(['models', 'validator', 'protocol'], 'gemini');
       gemini.isolateRouteKey(['models', 'validator'], before);
       out.protocolHost = gemini.get(['models', 'validator', 'api_key_env'], '');
+      const worker = new ConfigDocument(
+        'models:\n  investigator: {protocol: openai, api_key_env: MAIN, fallback: {}}\n  workers: [{protocol: anthropic, api_key_env: SHARED}]\nmodel_presets:\n  strong:\n    investigator: {protocol: anthropic, api_key_env: SHARED}\n',
+      );
+      worker.selectPreset('strong');
+      out.worker = move(worker, 'investigator', 'https://other.example/v1');
       out.emptyIsNotNative = new ConfigDocument(
         'models:\n  investigator: {protocol: anthropic, base_url: "", api_key_env: K, model: m}\n',
       ).routeOrigin(['models', 'investigator']);
@@ -465,6 +470,7 @@ export async function checkReviewRegressions({ open, choose, edit }) {
       fixVerifier: 'REVERA_FIX_VERIFIER_API_KEY',
       sameOriginEdit: 'SHARED',
       protocolHost: 'REVERA_VALIDATOR_API_KEY',
+      worker: 'REVERA_STRONG_INVESTIGATOR_API_KEY',
       emptyIsNotNative: '',
     });
     // Toggling a skill keeps a comment above `enabled:` and long descriptions unfolded.

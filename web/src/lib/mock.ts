@@ -498,6 +498,12 @@ function references() {
       settings.secrets.push({ name, source: 'missing', environment: false });
 }
 let jobSequence = 0;
+function defaultPreset() {
+  const presets = parseDocument(settings.yaml).toJS()?.model_presets ?? {};
+  const name = settings.server.default_preset;
+  if (name && name in presets) return name;
+  return Object.keys(presets).length ? 'primary' : undefined;
+}
 function checkPreset(preset?: string | null) {
   const presets = parseDocument(settings.yaml).toJS()?.model_presets ?? {};
   if (preset && preset !== 'primary' && !(preset in presets))
@@ -523,7 +529,7 @@ function enqueue(
     kind: pr ? 'review' : 'index',
     trigger,
     mode: mode || repository?.mode || settings.server.default_mode,
-    preset: pr ? preset || settings.server.default_preset || undefined : undefined,
+    preset: pr ? preset || defaultPreset() : undefined,
     status: 'queued',
     findings: { total: 0, high: 0, medium: 0, low: 0 },
     queued_at: ago(0),
@@ -569,7 +575,7 @@ function externalEnqueue(
     kind: 'review',
     trigger,
     mode,
-    preset: preset || settings.server.default_preset || undefined,
+    preset: preset || defaultPreset(),
     status: 'queued',
     pr_url: url,
     head_sha: 'a'.repeat(40),
@@ -1124,14 +1130,18 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
           : String(data.role);
       if (!doc.hasIn([...block, role, 'fallback', Number(data.fallback)]))
         throw new Error('Fallback model index is out of range.');
-    } else if (data?.role === 'investigator' || data?.role === 'validator') stage = 'done';
+    } else if (
+      (data?.role === 'investigator' || data?.role === 'validator') &&
+      (!data.preset || data.preset === (defaultPreset() ?? 'primary'))
+    )
+      stage = 'done';
     return { ok: true, latency_ms: 342 };
   }
   if (url.pathname === '/api/model-presets') {
     const names = Object.keys(parseDocument(settings.yaml).toJS()?.model_presets ?? {});
     return {
       presets: names.length ? [...names, 'primary'] : [],
-      default: settings.server.default_preset || 'primary',
+      default: defaultPreset() ?? 'primary',
     };
   }
   if (url.pathname === '/api/settings/models')
