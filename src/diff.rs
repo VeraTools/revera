@@ -76,6 +76,16 @@ impl DiffSet {
         self.hunk_containing_bounded(path, line, None)
     }
 
+    /// The line number a citation uses: the head side, or the old side in a
+    /// deleted file, which has no other.
+    fn cited_no(f: &FileDiff, l: &DiffLine) -> Option<u32> {
+        match l.kind {
+            DiffLineKind::Del if f.status == FileStatus::Deleted => l.old_no,
+            DiffLineKind::Del => None,
+            _ => l.new_no,
+        }
+    }
+
     fn hunk_containing_bounded(
         &self,
         path: &str,
@@ -84,10 +94,7 @@ impl DiffSet {
     ) -> Option<String> {
         let f = self.file(path)?;
         for h in &f.hunks {
-            let in_range = h
-                .lines
-                .iter()
-                .any(|l| l.new_no == Some(line) && l.kind != DiffLineKind::Del);
+            let in_range = h.lines.iter().any(|l| Self::cited_no(f, l) == Some(line));
             if in_range {
                 return Some(Self::render_hunk_around(f, h, Some(line), max_bytes));
             }
@@ -255,12 +262,14 @@ impl DiffSet {
             let c = h
                 .lines
                 .iter()
-                .position(|l| l.new_no == Some(line))
+                .position(|l| Self::cited_no(f, l) == Some(line))
                 .unwrap_or_else(|| {
                     h.lines
                         .iter()
                         .enumerate()
-                        .min_by_key(|(_, l)| l.new_no.map_or(u32::MAX, |n| n.abs_diff(line)))
+                        .min_by_key(|(_, l)| {
+                            Self::cited_no(f, l).map_or(u32::MAX, |n| n.abs_diff(line))
+                        })
                         .map_or(0, |(i, _)| i)
                 });
             center = Some(c);
@@ -544,7 +553,9 @@ impl DiffSet {
     /// Bounded stand-in for a `file_excerpt` too large to send: the hunks
     /// around `lines` (head side), each with an equal share of `max_bytes`.
     pub fn excerpt_around(&self, path: &str, lines: &[u32], max_bytes: usize) -> String {
-        let share = max_bytes / lines.len().max(1);
+        const NOTE: &str = "[file diff too large to show whole; only the hunks around the cited lines follow, others are available through diff_context]\n";
+        let count = lines.len().max(1);
+        let share = max_bytes.saturating_sub(NOTE.len() + count) / count;
         let mut parts: Vec<String> = vec![];
         for &line in lines {
             let part = self
@@ -554,10 +565,7 @@ impl DiffSet {
                 parts.push(part);
             }
         }
-        format!(
-            "[file diff too large to show whole; only the hunks around the cited lines follow, others are available through diff_context]\n{}",
-            parts.join("\n")
-        )
+        truncate_string(format!("{NOTE}{}", parts.join("\n")), max_bytes)
     }
 }
 

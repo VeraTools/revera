@@ -425,10 +425,26 @@ fn deleted_files_yield_the_budget_to_surviving_ones() {
     assert_eq!(d.render_truncated(whole.len()), whole);
     // lockfiles go first, then deleted source, then surviving source
     assert_eq!(d.omitted_files(whole.len() - 1), ["Cargo.lock"]);
-    let limit = removed.len();
+    // room for the deleted file alone: it would fit if it came first
+    let limit = d.file_excerpt("src/legacy.rs").len();
     assert!(
         d.omitted_files(limit)
             .contains(&"src/legacy.rs".to_string())
     );
     assert!(d.render_truncated(limit).contains("+fn new() {}"));
+}
+
+#[test]
+fn excerpts_of_a_large_deleted_file_show_the_cited_old_lines() {
+    let removed: String = (1..=600).map(|n| format!("-old {n}\n")).collect();
+    let d = parse_unified(&format!(
+        "diff --git a/a.rs b/a.rs\ndeleted file mode 100644\n--- a/a.rs\n+++ /dev/null\n@@ -1,600 +0,0 @@\n{removed}"
+    ));
+    let excerpt = d.excerpt_around("a.rs", &[500, 20], 2000);
+    for line in ["old 500\n", "old 499\n", "old 20\n"] {
+        assert!(excerpt.contains(line), "{excerpt}");
+    }
+    for cap in [0, 50, 400, 2000] {
+        assert!(d.excerpt_around("a.rs", &[500, 20], cap).len() <= cap);
+    }
 }
