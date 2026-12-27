@@ -1137,7 +1137,6 @@ fn index_summary_line(summary: &Value) -> String {
 mod tests {
     #[tokio::test]
     async fn incompatible_index_also_drops_saved_embeddings() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         for path in [".vera", ".vera.resume", ".revera"] {
@@ -1150,12 +1149,10 @@ mod tests {
         )
         .unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  index) [ -e .vera.resume/embeddings.db ] && exit 1; mkdir .vera; echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe;
         client.backend = "api".into();
@@ -1166,19 +1163,16 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_build_from_another_identity_is_not_resumed() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".vera.resume")).unwrap();
         std::fs::write(root.join(".vera.resume/embeddings.db"), "old").unwrap();
         std::fs::write(root.join(".vera.resume/revera-index-key"), "old").unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  index) [ -e .vera.resume/embeddings.db ] && exit 1; [ \"$(cat .vera.resume/revera-index-key)\" = new ] || exit 1; mkdir .vera; echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe;
         client.backend = "api".into();
@@ -1188,19 +1182,16 @@ mod tests {
 
     #[tokio::test]
     async fn interrupted_build_with_the_same_identity_is_resumed() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(root.join(".vera.resume")).unwrap();
         std::fs::write(root.join(".vera.resume/embeddings.db"), "saved").unwrap();
         std::fs::write(root.join(".vera.resume/revera-index-key"), "same").unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  index) [ -e .vera.resume/embeddings.db ] || exit 1; mkdir .vera; echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe;
         client.backend = "api".into();
@@ -1210,15 +1201,12 @@ mod tests {
 
     #[tokio::test]
     async fn index_cap_also_bounds_the_health_check() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  index) mkdir .vera; echo '{}';;\n  stats) sleep 5;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let mut client = super::VeraClient::disabled(dir.path());
         client.exe = exe;
         client.backend = "api".into();
@@ -1255,7 +1243,6 @@ mod tests {
 
     #[tokio::test]
     async fn index_errors_omit_exclude_flags_and_note_saved_resume_embeddings() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         for path in [".vera", ".vera.resume", ".revera"] {
@@ -1269,12 +1256,10 @@ mod tests {
         )
         .unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  update) echo 'HTTP 429 rate limit' >&2; exit 1;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe.clone();
@@ -1287,7 +1272,7 @@ mod tests {
         assert!(err.contains("HTTP 429 rate limit"), "{err}");
         assert!(!err.contains("--exclude"), "{err}");
 
-        std::fs::write(&exe, "#!/bin/sh\ncase $1 in\n  update) sleep 5;;\nesac\n").unwrap();
+        crate::fsutil::write_script(&exe, "#!/bin/sh\ncase $1 in\n  update) sleep 5;;\nesac\n");
         let err = format!(
             "{:#}",
             client
@@ -1305,17 +1290,14 @@ mod tests {
 
     #[tokio::test]
     async fn existing_index_without_cache_metadata_is_rebuilt() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  update) exit 1;;\n  index) mkdir -p .vera; touch .vera/fresh; echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\n  --version) echo 'vera 2.4.1';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe;
@@ -1335,7 +1317,6 @@ mod tests {
 
     #[tokio::test]
     async fn update_reindex_error_rebuilds_index_while_transient_error_keeps_warm_index() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         for path in [".vera", ".revera"] {
@@ -1348,12 +1329,10 @@ mod tests {
         )
         .unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  update) echo 'Error: update failed: Index format version mismatch (expected 2, found Some(\"1\")).' >&2; exit 1;;\n  index) mkdir -p .vera; touch .vera/rebuilt; echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\n  --version) echo 'vera 2.4.1';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe.clone();
@@ -1364,11 +1343,10 @@ mod tests {
         assert!(root.join(".vera/rebuilt").exists());
 
         std::fs::write(root.join(".vera/warm"), "keep").unwrap();
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  update) echo 'HTTP 429' >&2; exit 1;;\nesac\n",
-        )
-        .unwrap();
+        );
         assert!(client.ensure_index().await.is_err());
         assert!(root.join(".vera/warm").exists());
         assert!(super::VeraClient::cache_info_path(&root).exists());
@@ -1376,17 +1354,14 @@ mod tests {
 
     #[tokio::test]
     async fn unhealthy_index_is_removed_with_cache_metadata() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         std::fs::create_dir_all(&root).unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  index) mkdir -p .vera; touch .vera/bad; echo '{}';;\n  stats) echo '{\"chunk_count\":0}';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe;
@@ -1399,15 +1374,13 @@ mod tests {
 
     #[tokio::test]
     async fn non_directory_or_symlink_vera_paths_are_replaced() {
-        use std::os::unix::fs::{PermissionsExt, symlink};
+        use std::os::unix::fs::symlink;
         let dir = tempfile::tempdir().unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  update) exit 1;;\n  index) mkdir -p .vera; touch .vera/built; echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\n  --version) echo 'vera 2.4.1';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         // 1. Regular file at .vera and .vera.resume
         let root1 = dir.path().join("repo-file");
@@ -1458,7 +1431,6 @@ mod tests {
 
     #[tokio::test]
     async fn health_check_timeout_preserves_warm_index_and_metadata() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         for path in [".vera", ".revera"] {
@@ -1471,12 +1443,10 @@ mod tests {
         )
         .unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  update) echo '{}';;\n  stats) sleep 5;;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe;
@@ -1496,7 +1466,6 @@ mod tests {
 
     #[tokio::test]
     async fn cold_build_and_discard_clear_vera_old_and_build_dirs() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         for path in [".vera.old", ".vera.build"] {
@@ -1505,12 +1474,10 @@ mod tests {
         std::fs::write(root.join(".vera.old/stale"), "old").unwrap();
         std::fs::write(root.join(".vera.build/tmp"), "partial").unwrap();
         let exe = dir.path().join("vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  index) [ -e .vera.old ] && exit 1; [ -e .vera.build ] && exit 1; mkdir -p .vera; touch .vera/fresh; echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\n  --version) echo 'vera 2.5.0';;\nesac\n",
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let mut client = super::VeraClient::disabled(&root);
         client.exe = exe;
@@ -1523,10 +1490,8 @@ mod tests {
     }
 
     fn script_client(dir: &std::path::Path, body: &str) -> super::VeraClient {
-        use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("vera");
-        std::fs::write(&exe, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::fsutil::write_script(&exe, format!("#!/bin/sh\n{body}\n"));
         let mut client = super::VeraClient::disabled(dir);
         client.exe = exe;
         client.backend = "api".into();

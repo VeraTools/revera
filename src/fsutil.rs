@@ -215,3 +215,24 @@ fn output_target(root: &Path, out: &Path) -> Result<(PathBuf, String)> {
     }
     repo_target(root, out)
 }
+
+#[cfg(all(test, unix))]
+/// Writes an executable test script from a child process. If the test process wrote
+/// it, a process started by another test at that moment could inherit the open file,
+/// and running the script would then fail with "Text file busy".
+pub(crate) fn write_script(path: &std::path::Path, body: impl AsRef<[u8]>) {
+    use std::io::Write;
+    let mut child = std::process::Command::new("sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(body.as_ref())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+}
