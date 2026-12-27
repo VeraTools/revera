@@ -890,6 +890,12 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### From 0.17.0 to 0.18.0
+
+No change is required. To use [model presets](#model-presets), add one in
+**Settings → Models**. Before going back to 0.17.0, set **Default for reviews** to
+Primary and remove `model_presets`; 0.17.0 does not start with those settings.
+
 ### From 0.16.1 to 0.17.0
 
 No change is required. A review in which every model call fails, for example
