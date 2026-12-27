@@ -420,6 +420,8 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             .filter(|c| c.severity >= cfg.review.inline_min_severity)
             .count();
         let lower: Vec<&Finding> = reused_summary_findings[..lower_len].iter().collect();
+        let mut coverage_gaps = policy_gaps;
+        coverage_gaps.extend(diff.opaque_changes());
         let summary = summary_markdown(&Summary {
             // counted in the headline; listed once, under their own heading
             findings: &reused_summary_findings,
@@ -430,6 +432,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             publish_uncertain: cfg.review.publish_uncertain,
             reused: true,
             carried_open,
+            coverage_gaps: &coverage_gaps,
             ..Default::default()
         });
         let rep = RunReport {
@@ -448,7 +451,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             },
             ledger: ledger_report(&ledger.0.lock().unwrap(), wall.elapsed().as_millis() as u64),
             publication: Default::default(),
-            coverage_gaps: vec![],
+            coverage_gaps,
             timing: timing.finish(wall),
             stats: RunStats {
                 reused: true,
@@ -694,6 +697,8 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     // the investigator never sees diffs omitted by max_diff_bytes: that is
     // unchecked scope, not a clean result
     let mut coverage_gaps = policy_gaps;
+    // listed without making the run partial, like policy exclusions
+    coverage_gaps.extend(diff.opaque_changes());
     let omitted = diff.omitted_files(cfg.review.max_diff_bytes);
     if !omitted.is_empty() {
         partial_reasons.push(format!(
@@ -1021,7 +1026,26 @@ pub async fn finish(
             ));
         }
     }
-    let status = if prep.partial_reasons.is_empty() {
+    // A bad key, wrong endpoint or outage answers no call: nothing was
+    // reviewed. A reply the adapter could not use, such as a truncated one,
+    // counts as answered. Runs that made no call at all are not failures.
+    let no_call_succeeded = {
+        let ledger = prep.ledger.0.lock().unwrap();
+        !ledger.entries.is_empty()
+            && ledger.entries.iter().all(|e| {
+                e.error.is_some()
+                    && !e.unusable_reply
+                    && e.prompt_tokens == 0
+                    && e.completion_tokens == 0
+            })
+    };
+    if no_call_succeeded {
+        prep.partial_reasons
+            .insert(0, "no model call succeeded".into());
+    }
+    let status = if no_call_succeeded {
+        RunStatus::Failed
+    } else if prep.partial_reasons.is_empty() {
         RunStatus::Complete
     } else {
         RunStatus::Partial
@@ -1377,6 +1401,42 @@ mod tests {
         assert_eq!(report.status, RunStatus::Partial);
         assert_eq!(report.coverage_gaps.len(), 1);
         assert!(!state.open_findings().is_empty());
+    }
+
+    #[tokio::test]
+    async fn binary_and_mode_only_changes_are_listed_and_stay_complete() {
+        let (dir, cfg, mut req) = carried_fixture();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(dir.path())
+                .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+                .args(["-c", "commit.gpgsign=false"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+        };
+        std::fs::write(dir.path().join("my lib.jar"), b"\0\x01").unwrap();
+        git(&["add", "."]);
+        git(&["update-index", "--chmod=+x", "bug.rs"]);
+        git(&["commit", "-qm", "binary and mode"]);
+        git(&["checkout", "-q", "--", "."]);
+        req.base = "HEAD~1".into();
+        let PrepareOut::Ready(prep) = prepare(&cfg, &req, "baseline").await.unwrap() else {
+            panic!()
+        };
+        let (report, _) = finish(&cfg, prep, vec![], &[]).await.unwrap();
+        assert_eq!(report.status, RunStatus::Complete);
+        assert_eq!(
+            report.coverage_gaps,
+            ["`bug.rs` file mode change", "`my lib.jar` binary change"]
+        );
+        let md = &report.plan.summary_markdown;
+        assert!(
+            md.contains("- not checked: `my lib.jar` binary change"),
+            "{md}"
+        );
     }
 
     #[tokio::test]

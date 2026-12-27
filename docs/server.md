@@ -619,7 +619,9 @@ Each job runs the CLI in a separate process with a 55-minute hard limit.
 
 The **Revera** check is successful for a complete review with no findings,
 neutral for accepted findings or partial work, and failed for execution
-failure. Cancelled work gets a cancelled check. Only validator-accepted
+failure. A review in which no model call succeeded, for example because of a
+wrong API key, fails the check. Its summary comment and check give the reason,
+and findings from earlier reviews are kept. Cancelled work gets a cancelled check. Only validator-accepted
 findings count toward check and dashboard totals. Re-running the App's check
 forces a fresh review even when the patch is unchanged.
 
@@ -869,6 +871,16 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### From 0.16.1 to 0.17.0
+
+No change is required. A review in which every model call fails, for example
+because of a wrong API key, now fails instead of ending as `partial`, so its
+GitHub check turns red.
+
+The image ships Vera 3.1.0. If your YAML sets `vera.version` explicitly, update
+it to `"3.1.0"`. Repositories with `.rst` files get one full index rebuild on
+their next review.
+
 ### From 0.15.0 to 0.16.0
 
 No change is required. Validators now make at most 12 tool calls each. To keep
@@ -1068,3 +1080,18 @@ Dashboard API writes require an administrator session and CSRF token.
 | Partial or failed review | Provider, budget, key name, or fork skip | Open the redacted job log in **Reviews** and inspect stop reason, key names, and endpoints. |
 | Vera retrieval failure | Missing `vera` binary, missing key (for `backend: api`), or shared `vera.home` | Confirm `vera` is on `PATH`, embedding keys are set (for `backend: api`), and never share `vera.home`/`REVERA_VERA_HOME` across concurrent repos. |
 | Webhook 401 | Signature mismatch, proxy body rewrite, or wrong `app.json` | Check webhook secret, reverse-proxy raw body forwarding, and that `/data/app.json` matches this App. |
+
+## Uninstall
+
+1. Delete the GitHub App in its GitHub settings (**Advanced → Delete GitHub App**).
+2. Stop and remove the server:
+   - Compose: `docker compose down` in the folder with the Compose file.
+   - Quadlet: `sudo systemctl stop revera`, delete
+     `/etc/containers/systemd/revera.container` and the env file
+     (`/srv/revera/revera.env`), then `sudo systemctl daemon-reload`.
+   - Plain `podman run`: `podman rm -f revera`.
+3. Remove the image with `podman rmi ghcr.io/veratools/revera:0`, or `docker rmi`.
+4. Delete the data directory you mounted at `/data`, or passed as `--data-dir`.
+   It holds the App credentials, saved model keys and review history. It belongs
+   to the container's user, so use `sudo rm -r <path>`, or
+   `podman unshare rm -r <path>` with rootless Podman.

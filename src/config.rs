@@ -993,6 +993,53 @@ fn expand_env_checked(
     Ok(out)
 }
 
+/// `(expanded, written)` for each string that `${VAR}` expansion changed,
+/// longest first.
+fn expanded_strings(
+    written: &serde_json::Value,
+    expanded: &serde_json::Value,
+    out: &mut Vec<(String, String)>,
+) {
+    use serde_json::Value;
+    match (written, expanded) {
+        (Value::String(w), Value::String(e)) if w != e => out.push((e.clone(), w.clone())),
+        (Value::Array(w), Value::Array(e)) => {
+            for (w, e) in w.iter().zip(e) {
+                expanded_strings(w, e, out);
+            }
+        }
+        (Value::Object(w), Value::Object(e)) => {
+            for (k, w) in w {
+                if let Some(e) = e.get(k) {
+                    expanded_strings(w, e, out);
+                }
+            }
+        }
+        _ => {}
+    }
+    out.sort_by_key(|(e, _)| std::cmp::Reverse(e.len()));
+}
+
+/// Config errors quote the offending value. Quote `${VAR}` as written instead
+/// of its expansion, which may be a credential nothing has registered yet.
+fn hide_expanded(error: anyhow::Error, expanded: &[(String, String)]) -> anyhow::Error {
+    let shown = format!("{error:#}");
+    let mut safe = shown.clone();
+    for (value, written) in expanded {
+        safe = safe
+            .replace(&format!("{value:?}"), &format!("{written:?}"))
+            .replace(&format!("`{value}`"), &format!("`{written}`"));
+        if value.len() >= 8 {
+            safe = safe.replace(value.as_str(), written);
+        }
+    }
+    if safe == shown {
+        error
+    } else {
+        anyhow::Error::msg(safe)
+    }
+}
+
 fn expand_json_strings(
     value: &mut serde_json::Value,
     env: &dyn Fn(&str) -> Option<String>,
@@ -1088,7 +1135,10 @@ pub fn is_env_name(s: &str) -> bool {
 /// Shared policy for model credentials and dashboard-managed environment names.
 pub fn check_credential_env(what: &str, name: &str, github_env: &str) -> Result<()> {
     if !is_env_name(name) {
-        bail!("{what}: {name:?} is not a valid environment variable name");
+        // The value may be a pasted key, so don't echo it.
+        bail!(
+            "{what}: use the name of an environment variable (letters, digits and _, not starting with a digit), not the key itself"
+        );
     }
     if name == github_env || matches!(name, "GITHUB_TOKEN" | "ACTIONS_RUNTIME_TOKEN") {
         bail!("{what}: {name} is reserved for GitHub and cannot be sent to a model provider");
@@ -1263,6 +1313,7 @@ impl Config {
         {
             *slot = serde_json::Value::String(github_env.clone());
         }
+        let written = raw.clone();
         let mut interpolated_headers = Vec::new();
         expand_json_strings(
             &mut raw,
@@ -1272,10 +1323,14 @@ impl Config {
             true,
             &mut interpolated_headers,
         )?;
-        let mut cfg: Config =
-            serde_json::from_value(raw).with_context(|| format!("invalid config {label}"))?;
+        let mut expanded = Vec::new();
+        expanded_strings(&written, &raw, &mut expanded);
+        let mut cfg: Config = serde_json::from_value(raw)
+            .with_context(|| format!("invalid config {label}"))
+            .map_err(|e| hide_expanded(e, &expanded))?;
         cfg.interpolated_extra_header_values = interpolated_headers;
-        cfg.expand_and_validate()?;
+        cfg.expand_and_validate()
+            .map_err(|e| hide_expanded(e, &expanded))?;
         Ok(cfg)
     }
 
@@ -1539,7 +1594,10 @@ impl Config {
         let check_env =
             |what: &str, env: &str| -> Result<()> { check_credential_env(what, env, gh) };
         if !is_env_name(gh) {
-            bail!("github.token_env: {gh:?} is not a valid environment variable name");
+            // The value may be a pasted token, so don't echo it.
+            bail!(
+                "github.token_env: use the name of an environment variable (letters, digits and _, not starting with a digit), not the token itself"
+            );
         }
         if self.web_search.enabled && !self.web_search.api_key_env.is_empty() {
             check_env("web_search.api_key_env", &self.web_search.api_key_env)?;

@@ -374,3 +374,77 @@ fn diff_context_bounded_caps_markers_prefix_and_wide_target_line() {
         unbounded
     );
 }
+
+#[test]
+fn header_paths_keep_their_spaces() {
+    let d = parse_unified(
+        "diff --git a/old file.rs b/old file.rs
+deleted file mode 100644
+--- a/old file.rs\t
++++ /dev/null
+@@ -1 +0,0 @@
+-x
+diff --git a/libs/my lib.jar b/libs/my lib.jar
+Binary files a/libs/my lib.jar and b/libs/my lib.jar differ
+diff --git a/my .env b/moved to.env
+similarity index 100%
+rename from my .env
+rename to moved to.env
+diff --git \"a/t\\tb c\" \"b/t\\tb c\"
+old mode 100644
+new mode 100755
+",
+    );
+    let paths: Vec<_> = d
+        .files
+        .iter()
+        .map(|f| (f.old_path.as_str(), f.new_path.as_str()))
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            ("old file.rs", "old file.rs"),
+            ("libs/my lib.jar", "libs/my lib.jar"),
+            ("my .env", "moved to.env"),
+            ("t\tb c", "t\tb c"),
+        ]
+    );
+}
+
+#[test]
+fn deleted_files_yield_the_budget_to_surviving_ones() {
+    let removed = "-old line\n".repeat(100);
+    let raw = format!(
+        "diff --git a/src/legacy.rs b/src/legacy.rs\ndeleted file mode 100644\n--- a/src/legacy.rs\n+++ /dev/null\n@@ -1,100 +0,0 @@\n{removed}\
+         diff --git a/src/new.rs b/src/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/src/new.rs\n@@ -0,0 +1 @@\n+fn new() {{}}\n\
+         diff --git a/Cargo.lock b/Cargo.lock\n--- a/Cargo.lock\n+++ b/Cargo.lock\n@@ -1 +1 @@\n-old\n+new\n"
+    );
+    let d = parse_unified(&raw);
+    let whole = d.render();
+    // within budget the order and content do not change
+    assert_eq!(d.render_truncated(whole.len()), whole);
+    // lockfiles go first, then deleted source, then surviving source
+    assert_eq!(d.omitted_files(whole.len() - 1), ["Cargo.lock"]);
+    // room for the deleted file alone: it would fit if it came first
+    let limit = d.file_excerpt("src/legacy.rs").len();
+    assert!(
+        d.omitted_files(limit)
+            .contains(&"src/legacy.rs".to_string())
+    );
+    assert!(d.render_truncated(limit).contains("+fn new() {}"));
+}
+
+#[test]
+fn excerpts_of_a_large_deleted_file_show_the_cited_old_lines() {
+    let removed: String = (1..=600).map(|n| format!("-old {n}\n")).collect();
+    let d = parse_unified(&format!(
+        "diff --git a/a.rs b/a.rs\ndeleted file mode 100644\n--- a/a.rs\n+++ /dev/null\n@@ -1,600 +0,0 @@\n{removed}"
+    ));
+    let excerpt = d.excerpt_around("a.rs", &[500, 20], 2000);
+    for line in ["old 500\n", "old 499\n", "old 20\n"] {
+        assert!(excerpt.contains(line), "{excerpt}");
+    }
+    for cap in [0, 50, 400, 2000] {
+        assert!(d.excerpt_around("a.rs", &[500, 20], cap).len() <= cap);
+    }
+}

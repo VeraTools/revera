@@ -284,7 +284,10 @@ pub async fn publish(
     };
     if let Some(reason) = moved {
         pubn.skipped_reason = Some(reason.clone());
-        report.status = crate::report::RunStatus::Partial;
+        // a failed review stays failed: partial would pass the Action
+        if report.status != crate::report::RunStatus::Failed {
+            report.status = crate::report::RunStatus::Partial;
+        }
         crate::report::mark_incomplete_summary(report);
         state.mark_publication_incomplete();
         report.reason = Some(match report.reason.take() {

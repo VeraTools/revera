@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.17.0
+
+- **Behaviour change:** a review in which every model call fails, such as with a wrong API key, now fails. Before, it was `partial`: the Action step passed under the default `fail-on: failed` and the App's check was neutral. Now the report status is `failed`, the CLI exits `1`, the Action step fails and the App's check concludes `failure`. The summary and report say why. A review stays `partial` when at least one model call succeeded or it needed none. Findings from earlier reviews are kept, and the next run reviews again. To keep the Action step from failing, set `fail-on: never`; this also covers every other review failure.
+- CLI config errors include the cause, such as the unknown field and the fields it could be.
+- A review stopped by a failed model call says why in the summary and the report (authentication, model or endpoint not found, connection, timeout, rate limit, quota) with a next step, instead of `ProviderError`.
+- Repeated dry runs list the findings still open from earlier runs instead of only counting them.
+- A local `revera review` prints each accepted finding in full: what is wrong, when it happens and the suggested remedy. Before, the terminal showed only titles.
+- `--out` is checked before the review starts, so an unusable path no longer costs a finished review.
+- Paths with spaces are read correctly for deleted, binary and mode-only changes.
+- When `api_key_env` or `github.token_env` is not a valid variable name, such as a pasted `sk-...` key, `doctor` and errors no longer print it. Errors about a `${VAR}` setting quote the placeholder, not its value.
+- Binary files and mode-only changes are listed as not checked, also when an identical review is reused. The review status is unchanged.
+- When one file has a diff larger than `review.max_diff_bytes`, validators receive the hunks around the cited lines instead of the whole file diff. Smaller diffs are sent as before.
+- When a diff exceeds `review.max_diff_bytes`, deleted files are omitted before surviving ones. Lockfiles and generated files still have the lowest priority.
+- The Action and the Docker image install [Vera 3.1.0](https://github.com/VeraTools/Vera/releases/tag/v3.1.0). Repositories with `.rst` files get one full index rebuild on their next review.
+
 ## v0.16.1
 
 - The dashboard no longer sends administrators back to setup when a server that has already completed a review is restarted or reconfigured while a model connection test is stale or failing, for example while a provider is out of quota.

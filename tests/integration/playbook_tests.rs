@@ -451,7 +451,14 @@ async fn queued_lanes_respect_investigation_deadline(strategy: &str, seconds: u6
             .all(|p| p.start_ms + p.duration_ms < investigation_ms + 800),
         "lanes must leave the validation reserve untouched: {lanes:?}"
     );
-    assert_eq!(report.status, revera::report::RunStatus::Partial);
+    // every panel scout call is cancelled, so no call succeeds; the
+    // delegated lead's plan answered
+    let expected = if strategy == "panel" {
+        revera::report::RunStatus::Failed
+    } else {
+        revera::report::RunStatus::Partial
+    };
+    assert_eq!(report.status, expected);
     // A running lane must have passed admission before the investigation
     // cutoff, even if the runtime resumes its timeout late.
     assert!(

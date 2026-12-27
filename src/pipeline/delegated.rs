@@ -265,7 +265,7 @@ async fn delegated_candidates(
         .record("plan", "lead", plan_start, prep.wall, plan_outcome);
     if run.stopped != crate::agent::StopReason::Terminal {
         prep.partial_reasons
-            .push(format!("lead planner stopped early: {:?}", run.stopped));
+            .push(format!("lead planner stopped early: {}", run.stopped));
     }
     let mut questions: Vec<PlanQuestion> = {
         if let Some(c) = run.final_call.as_ref() {
@@ -486,7 +486,7 @@ async fn delegated_candidates(
                         WorkerReport {
                             question_id: qid.clone(),
                             result: "blocked".into(),
-                            answer: format!("worker stopped without submitting ({:?})", r.stopped),
+                            answer: format!("worker stopped without submitting ({})", r.stopped),
                             raw: String::new(),
                             findings: vec![],
                             gaps: vec![format!("question {qid}: worker did not submit")],
@@ -687,7 +687,7 @@ async fn delegated_candidates(
         }
         other => {
             prep.partial_reasons
-                .push(format!("lead synthesis stopped early: {other:?}"));
+                .push(format!("lead synthesis stopped early: {other}"));
             // fall back to the workers' raw candidates rather than lose them
             for r in reports {
                 candidates.extend(r.findings);
@@ -850,7 +850,10 @@ vera: {}
         )
         .await
         .unwrap();
-        assert_eq!(run.stopped, crate::agent::StopReason::ProviderError);
+        assert!(matches!(
+            run.stopped,
+            crate::agent::StopReason::ProviderError(_)
+        ));
         assert_eq!(run.final_call.unwrap().arguments, args);
     }
 

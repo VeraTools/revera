@@ -166,14 +166,29 @@ struct ReviewArgs {
     fix_url: Option<String>,
 }
 
+/// Report an unusable `--out` before any state is saved or model is called.
+async fn output_usable(repo: &std::path::Path, out: &std::path::Path) -> bool {
+    if crate::git::is_repo(repo).await
+        && let Err(e) = crate::fsutil::check_output(repo, out)
+    {
+        eprintln!(
+            "error: cannot write {}: {}",
+            out.display(),
+            crate::redact::diagnostic(&format!("{e:#}"))
+        );
+        return false;
+    }
+    true
+}
+
 fn load_cfg_unvalidated(
     path: Option<&std::path::Path>,
     profile: Option<&str>,
 ) -> Result<(PathBuf, Config), String> {
-    let p = Config::find(path).map_err(|e| e.to_string())?;
-    let mut c = Config::load(&p).map_err(|e| e.to_string())?;
+    let p = Config::find(path).map_err(|e| format!("{e:#}"))?;
+    let mut c = Config::load(&p).map_err(|e| format!("{e:#}"))?;
     if let Some(pr) = profile {
-        c.apply_profile(pr).map_err(|e| e.to_string())?;
+        c.apply_profile(pr).map_err(|e| format!("{e:#}"))?;
     }
     Ok((p, c))
 }
@@ -322,7 +337,7 @@ pub async fn load_event_config(
         ),
     };
     if let Some(pr) = profile {
-        cfg.apply_profile(pr).map_err(|e| e.to_string())?;
+        cfg.apply_profile(pr).map_err(|e| format!("{e:#}"))?;
     }
     Ok((origin, cfg))
 }
@@ -628,6 +643,10 @@ async fn review(a: ReviewArgs) -> i32 {
             None => None,
         }
     });
+    let out = a
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
     let (base, head, title, pr_body) = match &ev {
         Some(e) => {
             let current = match crate::git::current_head(&repo).await {
@@ -654,6 +673,9 @@ async fn review(a: ReviewArgs) -> i32 {
                     "event: checked out PR head {} (was {})",
                     e.head_sha, current
                 );
+            }
+            if !output_usable(&repo, &out).await {
+                return 1;
             }
             // Seed state from our managed summary comment. In comment mode, fail
             // closed if GitHub comments cannot be read so we never overwrite
@@ -732,6 +754,10 @@ async fn review(a: ReviewArgs) -> i32 {
         }
     };
 
+    if ev.is_none() && !output_usable(&repo, &out).await {
+        return 1;
+    }
+
     let req = ReviewRequest {
         repo: a.repo.clone(),
         base,
@@ -805,7 +831,10 @@ async fn review(a: ReviewArgs) -> i32 {
                             &report.timing,
                         );
                         eprintln!("error: publish failed: {safe_err}");
-                        report.status = RunStatus::Partial;
+                        // a failed review stays failed: partial would pass
+                        if report.status != RunStatus::Failed {
+                            report.status = RunStatus::Partial;
+                        }
                         crate::report::mark_incomplete_summary(&mut report);
                         report.reason = Some(match report.reason.take() {
                             Some(r) => format!("{r}; publish failed: {safe_err}"),
@@ -815,10 +844,14 @@ async fn review(a: ReviewArgs) -> i32 {
                     }
                 }
             }
-            print!("{}", crate::redact::text(&report.plan.summary_markdown));
-            let out = a
-                .out
-                .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
+            let show = |s: &str| print!("{}", crate::text::printable(&crate::redact::text(s)));
+            show(&report.plan.summary_markdown);
+            if publish == PublishMode::DryRun {
+                if ev.is_none() {
+                    show(&crate::report::details_section(&report));
+                }
+                show(&crate::report::carried_section(&report));
+            }
             if let Err(e) = write_report(&repo, &out, &report) {
                 eprintln!(
                     "error: cannot write {}: {}",
@@ -850,10 +883,10 @@ async fn review(a: ReviewArgs) -> i32 {
                 );
             }
             match report.status {
+                RunStatus::Failed => 1,
                 _ if publish_failed => 2,
                 RunStatus::Complete => 0,
                 RunStatus::Partial => 2,
-                RunStatus::Failed => 1,
             }
         }
         Err(e) => {
@@ -1027,6 +1060,13 @@ async fn doctor(
                     println!("{name}: FAIL — api_key_env not set for an HTTP route");
                     println!("  next: set api_key_env = \"YOUR_PROVIDER_KEY\" on the route");
                     ok = false;
+                } else if !crate::config::is_env_name(&env) {
+                    // The value may be a pasted key, so don't echo it.
+                    println!("{name}: FAIL — api_key_env is not an environment variable name");
+                    println!(
+                        "  next: set api_key_env to a name such as YOUR_PROVIDER_KEY and export the key under that name"
+                    );
+                    ok = false;
                 } else if crate::config::env_is_set(&env) {
                     println!(
                         "{name}: {} via {} (key env {env} set)",
@@ -1116,7 +1156,7 @@ async fn doctor(
 
     if !cfg.vera.enabled {
         println!(
-            "vera: disabled (repository search is lexical-only; add a vera: block with an embedding endpoint to enable)"
+            "vera: disabled (repository search is lexical-only; add a vera: block to enable semantic search)"
         );
     } else if !trust_ok {
         println!("vera: SKIPPED — trust checks failed");

@@ -4,7 +4,7 @@ Read the JSON report (`report-path` output or `--out`). Key fields:
 
 | field | meaning |
 |---|---|
-| `status` | `complete`, `partial` (budget/provider/coverage problem) or `failed` |
+| `status` | `complete`, `partial` (budget/provider/coverage problem) or `failed` (every model call failed, or setup error) |
 | `stats.validation` | `fresh`, `reused` (identical content, `stats.reused: true`), `not needed` (nothing reviewable in the diff) or `disabled` |
 | `stats.accepted` / `rejected` / `uncertain` / `unvalidated` | verdict counts |
 | `coverage_gaps` | files not reviewed (content policy, `max_diff_bytes`, budget) |
@@ -17,6 +17,8 @@ Common causes:
 - `key env … missing or empty` — the secret is not exported to the step.
 - Untrusted config / non-HTTPS endpoint in event mode — the base-commit
   config is used; merge config fixes first.
+- `failed` with "no model call succeeded" — fix the API key, model ID or
+  `base_url` named by the reason, then rerun.
 - `partial` with budget notes — raise `budget.*` or narrow the diff.
 - Uncertain verdicts with "malformed verdict" — the validator model is not
   following the tool schema; try a stronger validator route.

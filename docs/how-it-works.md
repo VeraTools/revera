@@ -32,6 +32,10 @@ trees are refused rather than reviewed approximately. In GitHub Actions this
 means checking out `pull_request.head.sha`, not the merge ref. If no merge base
 is found, Revera fetches more history (`--deepen=200`, then `--unshallow`).
 It fails if there is still no merge base; it never falls back to a two-dot diff.
+Binary files and mode-only changes have no content to review. They are listed as
+not checked, without changing the review status. A diff over
+[`review.max_diff_bytes`](configuration.md#review) is trimmed, and omitted
+files make the review `partial`.
 
 **Retrieval.** Every run has lexical tools over the tracked files of the
 head tree (`grep_repo`, `find_files`, `read_file`, `diff_context`,
@@ -58,15 +62,18 @@ opt-in. Investigation and fresh validation share bounded requests with validator
 capacity reserved; planning and synthesis have no web access. See
 [configuration](configuration.md#web_search) for the third-party data boundary.
 
-**Validate.** Candidates are first collapsed (same file, overlapping lines,
-same `defect_key`), then each one is given to a validator agent that starts
-from an empty conversation: it sees the claim, the diff and the PR's title
+**Validate.** Every candidate is checked again in a fresh conversation before
+it can be published. Candidates are first collapsed (same file, overlapping
+lines, same `defect_key`), then each one is given to a validator agent that
+starts from an empty conversation: it sees the claim, the diff and the PR's title
 and description (as untrusted text), has the same tools, and must
 re-establish the defect from the code before returning `accepted`. A
 finding that only restates the change the PR says it intends is rejected;
 a claim that the intent is implemented wrongly is not. A verdict that does
-not parse is returned to the validator once for a corrected submission. By default the validator uses the investigator's route, so a
-single configured model still gets an independent second look; configure
+not parse is returned to the validator once for a corrected submission.
+
+By default the validator uses the investigator's route, so the same model
+checks its own candidate without seeing its earlier conversation. Configure
 `models.validator` to use a different model. Only `accepted` findings are
 published. `uncertain` findings stay in the report and are listed in the
 summary only when `review.publish_uncertain` is on. Optional per-role
@@ -139,10 +146,17 @@ comments or checks.
 |---|---|
 | `complete` | every stage finished; zero findings means "reviewed, nothing found" |
 | `partial` | something was not checked: budget, provider error, retrieval unavailable, malformed model output, skipped fork; optional deduplication failure or budget exhaustion instead keeps all accepted findings without making the review partial |
-| `failed` | configuration/setup error or crash; no trustworthy report |
+| `failed` | no model call succeeded (bad key, wrong model or endpoint, outage, timeouts), or a configuration/setup error or crash with no trustworthy report |
 
 The dashboard also labels jobs `queued`, `running`, `cancelled` or `skipped`.
 Skipped or cancelled work is not a completed review, even when it has no findings.
+
+A run with no successful model call still writes its report, with the reason.
+Stored findings are left as they were and the next run reviews again. A model
+reply that Revera cannot act on, such as prose instead of a submission or output
+cut off at `max_output_tokens`, still counts as a successful call, so that run
+stays `partial`. An incomplete run that made no model call is also `partial`. A response that is not
+a model reply, such as a web page from a wrong `base_url`, does not count.
 
 The CLI exits 0 / 2 / other respectively; the Action normalises a missing or
 unparseable report to `failed` and applies `fail-on` to the result. The run

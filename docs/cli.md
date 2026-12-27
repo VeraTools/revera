@@ -5,10 +5,20 @@ the models and prints the publication plan, but posts nothing to GitHub.
 
 ## Quickstart
 
-1. Download the archive for your Linux architecture from
-   [releases](https://github.com/VeraTools/revera/releases), verify it against
-   the matching `.sha256` file, and put the extracted `revera` on `PATH`.
-   If you have Rust installed, you can build from source instead:
+1. Install the binary on Linux (x86_64 or arm64):
+
+   ```sh
+   cd "$(mktemp -d)"
+   f=revera-$(uname -m)-unknown-linux-musl.tar.gz
+   url=https://github.com/VeraTools/revera/releases/latest/download
+   curl -fsSLO "$url/$f" -O "$url/$f.sha256"
+   sha256sum -c "$f.sha256" && tar xzf "$f"
+   install -Dm755 "$(find . -name revera -type f)" ~/.local/bin/revera
+   revera --version
+   ```
+
+   `~/.local/bin` must be on your `PATH`, and Revera needs `git`. With Rust
+   1.89 or newer you can build from source instead. Only Linux is tested in CI:
 
    ```sh
    cargo install --git https://github.com/VeraTools/revera
@@ -38,10 +48,12 @@ the models and prints the publication plan, but posts nothing to GitHub.
    ```
 
    Doctor checks configuration and required credentials without calling your
-   provider. Passing it does not prove that the endpoint or key works.
+   provider. Passing it does not prove that the endpoint or key works. If the
+   first review says the model or endpoint was not found, check that `base_url`
+   includes the version path, usually `/v1`.
 4. Add the [local ignore rules](#local-files-and-retrieval), commit the changes
-   you want reviewed and ensure the working tree is clean. Fetch the base
-   branch, then review:
+   you want reviewed. Revera refuses to run while tracked files have
+   uncommitted changes. Fetch the base branch, then review:
 
    ```sh
    git fetch origin main
@@ -49,8 +61,8 @@ the models and prints the publication plan, but posts nothing to GitHub.
      --config revera.yaml --publish dry-run --out report.json
    ```
 
-   Replace `origin/main` if your base branch has another name. The checked-out
-   tree must match the reviewed head; uncommitted edits are not reviewed.
+   The terminal shows each accepted finding in full. Replace `origin/main` if your base branch has another name. The checked-out
+   tree must match the reviewed head.
 
 ## Profiles and reports
 
@@ -59,9 +71,12 @@ one. Both keep validation on; `deep` also switches a baseline review to a five-l
 can override them. See [profiles](configuration.md#profiles).
 
 The CLI exits `0` for `complete`, `2` for `partial`, and another code for
-failure. A partial review with no findings is not a clean verdict. The JSON
+failure. A partial review with no findings is not a clean verdict. A review in
+which no model call succeeded (wrong key, model or endpoint, outage or timeouts)
+is `failed` and exits `1`; its report gives the reason. The JSON
 report includes stop reasons, coverage gaps, findings, timing and model usage.
-Without `--out`, it is written to `.revera/last-report.json`.
+Without `--out`, it is written to `.revera/last-report.json`. An `--out` path
+that cannot be written is rejected before any model call.
 
 The report's `findings` list can contain rejected or uncertain candidates as
 well as accepted findings. Check `validation_status`; only `accepted` findings
@@ -70,6 +85,7 @@ tested patch. See [finding details](how-it-works.md#findings).
 The separate `carried` list contains previously published findings still open
 from earlier reviews, excluding this run's findings. It keeps instructions and
 fix requests available without changing accepted counts or posting them again.
+A repeated dry run also prints them under **Still open from earlier runs**.
 
 An identical completed review can be reused. Add `--force` to run it again.
 
@@ -110,3 +126,10 @@ not acceptable.
 To publish reviews, use the [Action](action.md) or [GitHub App](server.md).
 The [configuration reference](configuration.md#command-line) lists common
 commands. Run `revera --help` or `revera review --help` for all available flags.
+
+## Uninstall
+
+Delete the binary (`rm ~/.local/bin/revera`, or `cargo uninstall revera`) and,
+in each reviewed repository, `revera.yaml`, `.revera/` and any `.vera*/`
+directories. If you enabled Vera, also delete its cache home,
+`~/.cache/revera/vera-home` unless you [moved it](configuration.md#vera).

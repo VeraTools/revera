@@ -1,6 +1,5 @@
 use crate::provider::{ChatMessage, ModelClient, ProviderError, ToolCall, ToolSpec};
 use crate::tools::ToolBox;
-use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -32,14 +31,23 @@ impl<T: AgentTools> AgentTools for std::sync::Arc<T> {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopReason {
     Terminal,
     ToolBudget,
     TimeBudget,
     NoTerminalCall,
-    ProviderError,
+    /// Carries `ProviderError::public_reason`, never provider text.
+    ProviderError(&'static str),
+}
+
+impl std::fmt::Display for StopReason {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ProviderError(why) => f.write_str(why),
+            other => write!(f, "{other:?}"),
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -350,7 +358,7 @@ pub async fn run_agent_checked(
                     final_call: None,
                     transcript_len: messages.len(),
                     tool_calls,
-                    stopped: StopReason::ProviderError,
+                    stopped: StopReason::ProviderError(e.public_reason()),
                     repaired,
                 });
             }

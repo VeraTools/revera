@@ -252,6 +252,38 @@ impl RunReport {
     }
 }
 
+/// Terminal text of each accepted finding in a local review, which has no
+/// inline comments to carry it.
+pub fn details_section(report: &RunReport) -> String {
+    let mut out = String::new();
+    for f in report.findings.iter().filter(|f| is_publishable(f)) {
+        let body = finding_body(f);
+        let marker = format!("\n<!-- revera-id:{} -->", f.id());
+        out.push_str(&format!(
+            "\n### {}:{}\n\n{}\n",
+            public_code_span(&f.file),
+            f.start_line,
+            body.strip_suffix(&marker).unwrap_or(&body).trim_end()
+        ));
+    }
+    out
+}
+
+/// Terminal list of the carried findings a dry-run summary only counts. On
+/// GitHub the publisher's open-findings index names them.
+pub fn carried_section(report: &RunReport) -> String {
+    let entries: Vec<String> = report
+        .carried
+        .iter()
+        .map(|c| format!("- {}\n", summary_entry(&c.to_finding())))
+        .filter(|entry| !report.plan.summary_markdown.contains(entry.as_str()))
+        .collect();
+    if entries.is_empty() {
+        return String::new();
+    }
+    format!("\n### Still open from earlier runs\n\n{}", entries.concat())
+}
+
 pub fn surfaced_ids(report: &RunReport) -> Vec<String> {
     report
         .findings
@@ -630,9 +662,9 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
     }
     if !inp.reused {
         s.push_str(&format!("\nChecked: {}\n", public_text(inp.coverage)));
-        for g in inp.coverage_gaps {
-            s.push_str(&format!("- not checked: {}\n", public_line(g)));
-        }
+    }
+    for g in inp.coverage_gaps {
+        s.push_str(&format!("- not checked: {}\n", public_line(g)));
     }
     if let Some(n) = inp.note {
         s.push_str(&format!("\n_{}_\n", public_text(n)));

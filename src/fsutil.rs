@@ -112,12 +112,18 @@ fn write_atomic_mode(dir: &Path, name: &str, bytes: &[u8], private: bool) -> Res
 /// Atomically write `root/rel` (e.g. `.revera/state.json`), refusing any
 /// symlinked component.
 pub fn write_repo_file(root: &Path, rel: &Path, bytes: &[u8]) -> Result<()> {
+    let (dir, name) = repo_target(root, rel)?;
+    write_atomic_in(&dir, &name, bytes)
+}
+
+/// Checked directory (created if missing) and file name for `root/rel`.
+fn repo_target(root: &Path, rel: &Path) -> Result<(PathBuf, String)> {
     let name = rel
         .file_name()
         .and_then(|n| n.to_str())
         .with_context(|| format!("{} has no file name", rel.display()))?;
     let dir = ensure_dir(root, rel.parent().unwrap_or(Path::new("")))?;
-    write_atomic_in(&dir, name, bytes)
+    Ok((dir, name.into()))
 }
 
 enum Physical {
@@ -169,6 +175,22 @@ fn resolve_physical(path: &Path, canon_root: &Path) -> Result<Physical> {
 /// files; other absolute paths are the operator's explicit choice, but the
 /// final component must still not be a symlink.
 pub fn write_output(root: &Path, out: &Path, bytes: &[u8]) -> Result<()> {
+    let (dir, name) = output_target(root, out)?;
+    write_atomic_in(&dir, &name, bytes)
+}
+
+/// Fail now if `write_output` would refuse `out` or could not create a file
+/// beside it, so a paid review never ends without its report.
+pub fn check_output(root: &Path, out: &Path) -> Result<()> {
+    let (dir, name) = output_target(root, out)?;
+    check_regular_target(&dir.join(&name))?;
+    let probe = format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple());
+    create_private(&dir, &probe).with_context(|| format!("create a file in {}", dir.display()))?;
+    std::fs::remove_file(dir.join(probe))?;
+    Ok(())
+}
+
+fn output_target(root: &Path, out: &Path) -> Result<(PathBuf, String)> {
     if out.is_absolute() {
         let name = out
             .file_name()
@@ -180,16 +202,16 @@ pub fn write_output(root: &Path, out: &Path, bytes: &[u8]) -> Result<()> {
         // resolved parent (catching external symlinks that enter `root` via `..`).
         for r in [root, canon_root.as_path()] {
             if let Ok(rel) = out.strip_prefix(r) {
-                return write_repo_file(r, rel, bytes);
+                return repo_target(r, rel);
             }
         }
         let resolved_parent = match resolve_physical(raw_parent, &canon_root)? {
-            Physical::Inside(rel) => return write_repo_file(&canon_root, &rel.join(name), bytes),
+            Physical::Inside(rel) => return repo_target(&canon_root, &rel.join(name)),
             Physical::Outside(p) => p,
         };
         std::fs::create_dir_all(&resolved_parent)
             .with_context(|| format!("create {}", resolved_parent.display()))?;
-        return write_atomic_in(&resolved_parent, name, bytes);
+        return Ok((resolved_parent, name.into()));
     }
-    write_repo_file(root, out, bytes)
+    repo_target(root, out)
 }

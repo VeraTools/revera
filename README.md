@@ -1,100 +1,41 @@
 # Revera
 
-Revera reviews GitHub pull requests with the AI models you choose. Before a
-finding is posted, a second model checks it again from scratch, so what reaches
-your pull request has been confirmed against the code.
+Revera reviews GitHub pull requests with the AI models you choose. It re-checks
+every finding in a fresh conversation before posting it, and drops the ones it
+cannot confirm in your code.
 
 [![ci](https://github.com/VeraTools/revera/actions/workflows/ci.yml/badge.svg)](https://github.com/VeraTools/revera/actions/workflows/ci.yml)
 [![license](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
+You run it yourself, as a GitHub App, a GitHub Action or a local command. You pay
+your model provider directly, and code goes only to the providers you configure.
+
+## A real finding
+
+In [vitejs/vite#24478](https://github.com/vitejs/vite/pull/24478), a merged
+performance change, Revera pointed at `packages/vite/src/node/plugins/html.ts`,
+lines 951-953:
+
+> `vite:css-post` reads the environment value and emits the single CSS bundle, but
+> `config.build.cssCodeSplit` is true, so `sharedCssChunk` is undefined. No
+> `<link rel="stylesheet">` is injected and the built pages are unstyled, with no
+> error. This worked before the PR.
+
+Revera rated it low severity: it needs an experimental builder option and a
+per-environment override. It was confirmed by reading the code, not by running a
+build. It comes from a [run on 15 public pull requests](docs/evaluation.md#fifteen-public-pull-requests-2026-12-26),
+where Revera reported six findings: one correct, four correct but minor, and one we
+could not settle. Nothing was posted to those projects.
+
 ![Revera dashboard](docs/images/overview.png)
 
-## Why Revera
+## Quick start: GitHub Action
 
-An investigator reads the change and proposes defects. A validator starts a
-new conversation for each finding and must establish it from the code before
-it can post. In our initial evaluation across 13 small test repositories,
-the default setup posted no false positives (same model for both roles); in a
-later 38-case held-out real-bug evaluation it reported 58/66 defects with 1 of
-16 clean runs receiving an inline comment. Both are small samples, not
-guarantees. [Results and caveats](docs/evaluation.md).
+This reviews pull requests in one repository, without a server. Pull requests from
+forks are skipped unless you allow them.
 
-Hosted AI reviewers usually pick the model for you and charge per seat. With
-Revera you use your own models and keys. It supports OpenAI-compatible endpoints,
-OpenAI Responses, Anthropic and Google Gemini. You choose the provider and
-model for each role, control the review budget and pay the provider directly.
-Code goes only to the providers you configure;
-external web search is a separate opt-in.
-
-Ordered fallback models can keep a review running when a provider is
-unavailable. The report records which models served the review. A run says
-`complete`, `partial` or `failed`: a budget stop or provider failure is not
-presented as a clean review.
-
-Findings are tracked across pushes, resolved when fixed and reopened if they
-return, without duplicate comments for still-open defects. Built-in text search
-works without an index; optional [Vera](https://github.com/VeraTools/Vera)
-adds semantic search and reference lookup across the repository.
-
-The self-hosted GitHub App supports on-demand `@mention` reviews with budget-scaled
-Quick and Deep modes, approved accounts across organizations, and private reviews
-of public PRs without an installation. Revera is open source under MIT. Run the
-App, Action or CLI on infrastructure you control.
-
-## Good fit / not a fit
-
-Revera is for teams that want defect reports with a trigger, impact and code
-evidence, rather than style nits. It fits projects that already have model
-API access and want to choose where reviews run.
-
-GitHub is the only publication target. There is no hosted Revera service.
-You run it and pay your model providers. Validation can reject false claims,
-but it can still miss bugs or accept a wrong finding; keep human review.
-
-## Choose how to run it
-
-| Run it as | Choose this when | Guide |
-|---|---|---|
-| Self-hosted GitHub App | You want a dashboard, mentions, multiple organizations or private reviews of public PRs, without per-repository workflows | [GitHub App](docs/server.md) |
-| GitHub Action | You want reviews in one repository without running a server | [Action](docs/action.md) |
-| Local CLI | You want to review a committed branch before opening a PR | [CLI](docs/cli.md) |
-
-### GitHub App
-
-1. Start the container on your server with a persistent data directory:
-
-   ```sh
-   mkdir -p data
-   podman unshare chown -R 10001:10001 data
-   podman run -d --name revera --restart unless-stopped \
-     -p 127.0.0.1:8080:8080 -v "$PWD/data:/data:Z" \
-     -e REVERA_PUBLIC_URL=https://review.example.com ghcr.io/veratools/revera:0
-   ```
-
-   This uses rootless Podman (without `sudo`). For Docker or rootful Podman,
-   use `sudo chown -R 10001:10001 data` instead.
-
-2. Put it behind HTTPS. Open the setup link from `podman logs revera`, create
-   and install your GitHub App, then connect your models in the dashboard.
-3. Comment `@<app-slug> review` on a PR. The default trigger is **mention**;
-   select **auto** to review new and updated PRs automatically.
-
-Docker works too. [The App guide](docs/server.md#quickstart) includes proxy
-examples and setup instructions. No YAML file is needed for dashboard setup.
-
-Use **Repositories → Add repositories or organization** to connect another
-owner. GitHub installation and Revera approval are separate; an App must be
-public-installable to connect other accounts. [Connected accounts](docs/server.md#connected-accounts-and-organizations).
-
-For an open public PR elsewhere, use **Reviews → Review PR URL**. Results stay
-in your dashboard: no GitHub comment or check is posted. Optional tracking of
-your own public PRs starts off and reviews only PRs you select.
-[External reviews, limits and privacy](docs/server.md#external-public-pr-reviews).
-
-### GitHub Action
-
-1. Add `revera.yaml` to your repository's default branch, replacing the
-   endpoint and model ID with your provider's values:
+1. Add `revera.yaml` to your default branch, with your provider's endpoint and
+   model ID:
 
    ```yaml
    models:
@@ -106,7 +47,7 @@ your own public PRs starts off and reviews only PRs you select.
    ```
 
 2. Add `REVIEW_API_KEY` under **Settings → Secrets and variables → Actions**.
-   Save this as `.github/workflows/revera.yml`:
+3. Add `.github/workflows/revera.yml` to your default branch:
 
    ```yaml
    name: revera
@@ -128,99 +69,79 @@ your own public PRs starts off and reviews only PRs you select.
              REVIEW_API_KEY: ${{ secrets.REVIEW_API_KEY }}
    ```
 
-3. Merge the configuration and workflow, then open a PR from a branch in
-   that repository. Reviews read configuration from the PR's base commit.
+4. Open a pull request from a branch in that repository.
 
-One route is enough: validation reuses it in a fresh conversation. Vera is
-off by default. [The Action guide](docs/action.md) covers inputs, forks,
-version pinning and keeping the index warm.
+Revera supports OpenAI-compatible endpoints, OpenAI Responses, Anthropic and
+Google Gemini. The [Action guide](docs/action.md) covers forks, inputs and
+version pinning.
 
-### Local CLI
+## Other ways to run it
 
-1. Install a binary from [releases](https://github.com/VeraTools/revera/releases),
-   or run `cargo install --git https://github.com/VeraTools/revera`.
-2. Create `revera.yaml` as above and set `REVIEW_API_KEY` in your shell.
-3. Commit your changes, then run:
+| Run it as | Choose this when | Guide |
+|---|---|---|
+| GitHub Action | You want reviews in one repository without a server | [Action](docs/action.md) |
+| Self-hosted GitHub App | You want a dashboard, `@mention` reviews, several organizations, or private reviews of public PRs | [GitHub App](docs/server.md) |
+| Local CLI | You want to review a branch before opening a PR; nothing is posted | [CLI](docs/cli.md) |
 
-   ```sh
-   revera doctor --config revera.yaml
-   revera review --repo . --base origin/main --config revera.yaml --publish dry-run
-   ```
+To try it locally, [install the binary](docs/cli.md#quickstart), create the same
+`revera.yaml`, set `REVIEW_API_KEY`, commit your changes and run:
 
-This calls your models but posts nothing. [The CLI guide](docs/cli.md) covers
-installation, profiles, reports and local state.
-
-## Using it on a pull request
-
-With the GitHub App, mention it by its slug (the app name GitHub shows, such as
-`@revera-acme`) in a PR conversation comment:
-
-```text
-@<app-slug> review          # use the repository's review mode
-@<app-slug> quick           # smaller review budget
-@<app-slug> deep            # larger review budget
-@<app-slug> review standard # use the configured review without a profile
-@<app-slug> help
+```sh
+revera review --base origin/main
 ```
 
-Commands are available to repository owners, members and collaborators.
-Both quick and deep keep validation on. The Action uses workflow triggers,
-not mentions; set the Action's `profile` input to `quick` or `deep` for the
-same modes. [Trigger and mode details](docs/server.md#triggers-review-modes-and-mentions).
-
-A posted finding names the defect, how to trigger it, its impact and the
-evidence. This shortened example came from a release test that flipped an
-ownership check:
-
-> **[high] owns() returns true for comments with missing author, allowing
-> finding suppression via forged revera-id markers**
->
-> Changing the `(None, _) => true` arm makes `posted_revera_ids` treat any
-> inline review comment whose author is missing as Revera's own. […] GitHub
-> returns `user: null` for comments by deleted users.
->
-> Trigger: a PR has an inline comment from a deleted account whose body
-> contains a revera-id marker matching a finding Revera is about to post.
-> Impact: the finding is silently suppressed.
-> Evidence: src/github/publish.rs:87, src/github/publish.rs:184,
-> src/github/api.rs:102, tests/outcome_tests.rs:530
-
-By default, accepted findings of medium severity or higher appear inline
-when they can be anchored to the diff; others, including low-severity
-findings, appear in the managed summary (`review.inline_min_severity`
-changes the bar). The summary reports completion and
-tracks open, resolved and reopened findings across pushes.
-
-The dashboard shows accepted findings with evidence and links to the reviewed
-code. Copy or download instructions for your coding agent; complete reviews
-with findings also include a **Fix with your coding agent** section on GitHub.
-Small, exact replacements can appear as suggested changes, not tested patches.
-[Finding details and handoff](docs/how-it-works.md#findings).
-
-The GitHub App can also generate [fix previews](docs/server.md#fixes-opt-in)
-in a sandbox. Execution is off by default; an administrator can consent to
-one request or enable it persistently. Publishing code to GitHub needs an
-administrator's approval in the dashboard unless you allow draft-PR publishing
-without it.
+With the GitHub App, comment `@<app-slug> review` on a pull request. Use `quick`
+or `deep` in place of `review` for a smaller or larger budget.
 
 ## How it works
 
-1. Rust computes the base-to-head diff over the exact committed head.
-2. Optional Vera retrieval refreshes the repository index.
-3. The investigator explores with read-only tools and submits candidates.
-4. A fresh-context validator re-derives each candidate independently.
-5. Rust anchors and deduplicates accepted findings, then reconciles prior state.
-6. It posts comments or prints a dry-run plan. Review models cannot run shell commands or write files.
+1. An investigator reads the diff, searches the repository with read-only tools
+   and proposes defects.
+2. For each one, a validator starts a new conversation. It sees the claim but not
+   the investigator's reasoning, and must establish the defect from the code.
+3. Accepted findings are posted as inline comments or in one summary comment.
+   Later pushes update them: fixed findings are resolved, and open ones are not
+   posted again.
+
+One model can do both jobs, or you can choose a different validator. Review models
+cannot run commands or write files. If a budget or provider failure stops a
+review early, Revera reports `partial` or `failed`, not a clean result.
+[How it works](docs/how-it-works.md) has the details.
+
+## How well it works
+
+On 38 changes from open-source projects, each reviewed twice, Revera reported 58
+of 66 known defects. Of its 76 inline comments, 29 were scored as false positives.
+Of those 29, 12 were extra comments on a defect already matched, and 17 were
+unrelated to a known defect. One of 16 runs on clean commits got an inline comment.
+
+That run is from October 2026, with GLM-5.3 as investigator and GLM-5.3-flash as
+validator. The sample is small and we ran it ourselves. A later rerun with a
+corrected scorer also reported 58 of 66, but commented on 4 of 16 clean runs.
+[Results, method and limits](docs/evaluation.md).
+
+In a small December 2026 check against
+[open-code-review](docs/evaluation.md#spot-check-against-open-code-review-2026-12-26)
+on 10 changes with known bugs, with Claude Sonnet 5.6 in both, Revera found 10 and
+open-code-review 9. That difference is within noise, and Revera cost more: about
+$2.89 against $1.83.
+
+Expect some wrong findings and some missed bugs. Keep a human reviewer.
+
+## What it does not do
+
+- It reports defects, not style.
+- It posts to GitHub only.
+- There is no hosted service. You run it and pay your model provider.
 
 ## Documentation
 
-- [GitHub App](docs/server.md) · [GitHub Action](docs/action.md) · [Local CLI](docs/cli.md)
-- [Configuration](docs/configuration.md), including [fallback models](docs/configuration.md#fallback-models), [profiles](docs/configuration.md#profiles) and [web search](docs/configuration.md#web_search)
-- [How it works](docs/how-it-works.md), including review strategies and trust boundaries
-- [Evaluation](docs/evaluation.md): measurements, limitations and reproduction
+- [GitHub Action](docs/action.md) · [GitHub App](docs/server.md) · [Local CLI](docs/cli.md)
+- [Configuration](docs/configuration.md): [separate validator and fallback models](docs/configuration.md#fallback-models), [profiles](docs/configuration.md#profiles), [semantic search with Vera](docs/configuration.md#vera)
+- [How it works](docs/how-it-works.md) · [Evaluation](docs/evaluation.md)
+- [Fix previews](docs/server.md#fixes-opt-in) in a sandbox (GitHub App, off by default)
 - [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [Changelog](CHANGELOG.md)
-- [Upgrading the GitHub App](docs/server.md#upgrading)
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE)

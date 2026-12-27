@@ -52,6 +52,8 @@ For a dashboard and mention commands, use the [self-hosted GitHub App](server.md
 4. Merge both files into the default branch, then open a PR from a branch
    in the repository. Review configuration comes from the PR's base commit,
    so a PR cannot change the endpoints or credential names its own review uses.
+   If you add the files through a PR, the check on that PR fails because the
+   base has no `revera.yaml` yet. Later PRs work.
 
 Keep the explicit head checkout: GitHub's default merge ref is not the tree
 Revera reviews. Findings are posted inline when they sit on diff lines and
@@ -79,7 +81,7 @@ through `env:` using the names in your configuration.
 | `publish` | `comment` | `dry-run` prints the plan without posting |
 | `fail-on` | `failed` | `failed`, `partial` or `never` |
 | `revera-version` | pinned to the Action release | Revera binary to install |
-| `vera-version` | `3.0.1` | Vera binary to install; skipped when retrieval is off |
+| `vera-version` | `3.1.0` | Vera binary to install; skipped when retrieval is off |
 | `github-token` | `${{ github.token }}` | Token for PR data and comments |
 | `cache` | `true` | Cache the Vera index between runs |
 
@@ -103,12 +105,20 @@ built-in; other custom names leave both built-ins available. See
 |---|---|---|
 | `0` | `complete` | Every stage finished; zero findings means nothing was found |
 | `2` | `partial` | Some work was not checked; zero findings is not a clean verdict |
-| other | `failed` | Configuration/setup error or crash; no trustworthy report |
+| `1` | `failed` | No model call succeeded; the report says why |
+| other, or `1` without a report | `failed` | Configuration/setup error or crash; no trustworthy report |
 
 `findings` is the accepted finding count, or zero when no trustworthy report
 exists. `report-path` points to the JSON report and is empty for index-only
 runs or failures before a report was written. A missing or invalid review
 report is treated as `failed`.
+
+A review fails when it called a model and no call succeeded: a wrong API key,
+model or endpoint, an outage, or every request timing out. The step summary and
+report give the reason, and so does the PR comment with `publish: comment`.
+`findings` is zero, findings from earlier reviews are kept, and the next run
+reviews again. An incomplete review is still `partial` if any call succeeded or
+none was made, as for a skipped fork.
 
 `fail-on: failed` fails the step only on failure. `partial` also fails it on
 incomplete work. `never` leaves the step successful for these review outcomes;

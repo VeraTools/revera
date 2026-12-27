@@ -134,7 +134,7 @@ pub(crate) async fn investigate(
         }
         other => {
             prep.partial_reasons
-                .push(format!("investigator stopped early: {other:?}"));
+                .push(format!("investigator stopped early: {other}"));
             "error"
         }
     };

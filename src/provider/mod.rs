@@ -166,6 +166,41 @@ impl ProviderError {
             _ => None,
         }
     }
+
+    /// Why a model call failed and what to do next, for reports and public
+    /// comments. Static text only: the error message can quote the provider.
+    pub fn public_reason(&self) -> &'static str {
+        match self.fallback_reason() {
+            Some(FallbackReason::Authentication) => {
+                "authentication failed (401/403); check the API key and its access to the model"
+            }
+            Some(FallbackReason::NotFound) => {
+                "model or endpoint not found (404); check the model ID, and that base_url includes /v1 for OpenAI-compatible endpoints"
+            }
+            Some(FallbackReason::Transport) => {
+                "connection failed; check base_url and that the endpoint is reachable"
+            }
+            Some(FallbackReason::Timeout) => {
+                "model request timed out; rerun, or raise the route's timeout_secs"
+            }
+            Some(FallbackReason::RateLimitOrServer) => {
+                "rate limited or provider server error after retries; rerun later"
+            }
+            Some(FallbackReason::QuotaOrPolicy) => {
+                "refused for quota, billing or usage policy; check the provider account"
+            }
+            Some(FallbackReason::MalformedResponse) => {
+                "unusable model response; check that base_url is the API endpoint, and see the run log"
+            }
+            Some(FallbackReason::MissingKey) => {
+                "API key not set; export the variable named by api_key_env"
+            }
+            None if matches!(self, Self::BudgetExhausted) => {
+                "request budget exhausted (budget.run_max_requests)"
+            }
+            None => "model request failed; see the run log",
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -202,6 +237,8 @@ pub struct LedgerEntry {
     pub latency_ms: u64,
     pub retries: u32,
     pub error: Option<String>,
+    /// The error is about a reply the model did send.
+    pub unusable_reply: bool,
     pub reasoning_tokens: u64,
 }
 

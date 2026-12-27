@@ -52,6 +52,25 @@ run 101 "$good" failed; expect "101/failed" 1 failed   0 ""
 run 127 "$good" failed; expect "127/failed" 1 failed   0 ""
 run 137 "$good" failed; expect "137/failed" 1 failed   0 ""
 
+# exit 1 with a report that says failed (no model call succeeded): the report
+# is kept for its reason, and never counts findings
+failed_report="$tmp/failed.json"
+printf '%s\n' '{"status":"failed","plan":{"summary_markdown":"## Revera review\n\nauthentication failed\n"},"findings":[{"validation_status":"accepted"}]}' > "$failed_report"
+run 1 "$failed_report" failed;  expect "1/failed-report" 1 failed 0 "$failed_report"
+run 1 "$failed_report" partial; expect "1/failed-report/partial" 1 failed 0 "$failed_report"
+run 1 "$failed_report" never;   expect "1/failed-report/never" 0 failed 0 "$failed_report"
+run 137 "$failed_report" failed; expect "137/failed-report" 1 failed 0 ""
+ln -s "$failed_report" "$tmp/failed-link.json"
+run 1 "$tmp/failed-link.json" failed; expect "1/failed-symlink" 1 failed 0 ""
+run 1 "$corrupt" failed; expect "1/corrupt" 1 failed 0 ""
+: > "$tmp/failed-summary"
+GITHUB_STEP_SUMMARY="$tmp/failed-summary" GITHUB_OUTPUT="$tmp/out.txt" \
+    "$HERE/action-outcome.sh" 1 "$failed_report" never >/dev/null 2>&1
+if ! grep -qx 'authentication failed' "$tmp/failed-summary" || grep -q 'before writing a report' "$tmp/failed-summary"; then
+    echo "FAIL: failed review reason not in the step summary" >&2
+    fails=$((fails + 1))
+fi
+
 # fail-on: partial fails anything but complete
 run 0 "$good" partial;  expect "0/partial"  0 complete 2 "$good"
 run 2 "$good" partial;  expect "2/partial"  1 partial  2 "$good"

@@ -567,3 +567,11 @@ vera: {executable: "true", version: "1.4.1", backend: api}
             .all(|c| c.validation_status == Some(revera::findings::ValidationStatus::Uncertain))
     );
 }
+
+#[test]
+fn terminal_text_has_no_control_sequences() {
+    assert_eq!(
+        revera::text::printable("a\u{1b}[2J\tb\u{9b}1m\r\n— `é`\n"),
+        "a[2J\tb1m\n— `é`\n"
+    );
+}

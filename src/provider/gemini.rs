@@ -398,7 +398,7 @@ impl ProtocolAdapter for GeminiAdapter {
                 if let Some(fc) = p.get("functionCall") {
                     let name = fc["name"].as_str().unwrap_or("").trim().to_string();
                     if name.is_empty() {
-                        return Parse::ErrWithUsage(
+                        return Parse::UnusableReply(
                             ProviderError::Other(
                                 "malformed functionCall in response: missing name".into(),
                             ),

@@ -383,6 +383,8 @@ pub enum Parse {
     /// Fatal parse error where the provider still reported billable token usage
     /// (e.g. output truncated at `max_output_tokens` with empty text).
     ErrWithUsage(ProviderError, Usage),
+    /// A model reply Revera cannot use: truncated, or with a malformed call.
+    UnusableReply(ProviderError, Usage),
 }
 
 /// Shared 400 fallback detection for temperature and reasoning/thinking fields.
@@ -563,6 +565,7 @@ struct ReservationGuard<'a> {
     retries_used: u32,
     sent: bool,
     armed: bool,
+    unusable_reply: bool,
 }
 
 impl<'a> ReservationGuard<'a> {
@@ -582,6 +585,7 @@ impl<'a> ReservationGuard<'a> {
             retries_used,
             sent: false,
             armed: true,
+            unusable_reply: false,
         }
     }
 
@@ -593,6 +597,7 @@ impl<'a> ReservationGuard<'a> {
             model: self.tel.model.clone(),
             requested_reasoning: self.tel.requested.clone(),
             effective_reasoning: self.effective.clone(),
+            unusable_reply: self.unusable_reply,
             ..e
         });
     }
@@ -931,6 +936,7 @@ impl HttpTransport {
                         }
                         parsed => parsed,
                     };
+                    guard.unusable_reply = matches!(parsed, Parse::UnusableReply(..));
                     match parsed {
                         Parse::Ok(message, usage) => {
                             if attempt.drop_reasoning {
@@ -988,7 +994,7 @@ impl HttpTransport {
                             guard.record_err(e.to_string(), retries_used, None);
                             return Err(e);
                         }
-                        Parse::ErrWithUsage(e, usage) => {
+                        Parse::ErrWithUsage(e, usage) | Parse::UnusableReply(e, usage) => {
                             let reason = classify_http_failure(status, &text);
                             let e = if let Some(reason) = reason {
                                 ProviderError::Failure {

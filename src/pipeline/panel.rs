@@ -256,7 +256,7 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
                     "tool_budget".into()
                 }
                 other => {
-                    lane_partials.push(format!("scout {focus} stopped early: {other:?}"));
+                    lane_partials.push(format!("scout {focus} stopped early: {other}"));
                     "error".into()
                 }
             },

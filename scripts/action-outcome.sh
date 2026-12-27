@@ -9,8 +9,9 @@
 # and exits 0 or 1 according to FAIL_ON.
 #   CODE 0 -> complete, 2 -> partial, anything else -> failed
 #   (101 = Rust panic, 127 = binary missing, 137 = SIGKILL, ...)
-# The report is only trusted for complete/partial runs; a failed process
-# never gets findings counted from whatever file happens to be on disk.
+# The report is only trusted for complete/partial runs, and for exit 1 when
+# it says `failed` itself (no model call succeeded); a failed process never
+# gets findings counted from whatever file happens to be on disk.
 # A complete/partial exit whose report is missing or unreadable is
 # classified failed: the outcome cannot be verified, so it is not reported.
 # REPORT_PATH '-' is an index run without a report: 0 -> complete, all other
@@ -31,15 +32,18 @@ report_out=""
 findings=0
 if [ "$report" = - ]; then
   if [ "$code" != 0 ]; then status=failed; fi
-elif [ "$status" != failed ] && [ ! -L "$report" ] && [ -f "$report" ]; then
-  if findings=$(python3 -I - "$report" "${GITHUB_STEP_SUMMARY:-}" <<'PY'
+elif { [ "$status" != failed ] || [ "$code" = 1 ]; } && [ ! -L "$report" ] && [ -f "$report" ]; then
+  if findings=$(python3 -I - "$report" "${GITHUB_STEP_SUMMARY:-}" "$status" <<'PY'
 import json, sys
 try:
     with open(sys.argv[1], encoding="utf-8") as fh:
         rep = json.load(fh)
     if not isinstance(rep.get("findings"), list) or not isinstance(rep.get("plan", {}).get("summary_markdown"), str):
         raise ValueError("missing findings/plan.summary_markdown")
-    accepted = [
+    failed = sys.argv[3] == "failed"
+    if failed and rep.get("status") != "failed":
+        sys.exit(1)  # not this failure's report
+    accepted = [] if failed else [
         f
         for f in rep["findings"]
         if f.get("validation_status") == "accepted"
@@ -62,8 +66,10 @@ PY
   ); then
     report_out="$report"
   else
-    echo "revera: process exited $code but the report at $report is unreadable" >&2
-    status=failed
+    if [ "$status" != failed ]; then
+      echo "revera: process exited $code but the report at $report is unreadable" >&2
+      status=failed
+    fi
     findings=0
   fi
 elif [ "$status" != failed ]; then

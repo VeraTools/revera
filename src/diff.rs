@@ -38,6 +38,8 @@ pub struct FileDiff {
     pub new_path: String,
     pub status: FileStatus,
     pub hunks: Vec<Hunk>,
+    /// Kind of change the diff names without showing its content.
+    pub opaque: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -74,6 +76,16 @@ impl DiffSet {
         self.hunk_containing_bounded(path, line, None)
     }
 
+    /// The line number a citation uses: the head side, or the old side in a
+    /// deleted file, which has no other.
+    fn cited_no(f: &FileDiff, l: &DiffLine) -> Option<u32> {
+        match l.kind {
+            DiffLineKind::Del if f.status == FileStatus::Deleted => l.old_no,
+            DiffLineKind::Del => None,
+            _ => l.new_no,
+        }
+    }
+
     fn hunk_containing_bounded(
         &self,
         path: &str,
@@ -82,10 +94,7 @@ impl DiffSet {
     ) -> Option<String> {
         let f = self.file(path)?;
         for h in &f.hunks {
-            let in_range = h
-                .lines
-                .iter()
-                .any(|l| l.new_no == Some(line) && l.kind != DiffLineKind::Del);
+            let in_range = h.lines.iter().any(|l| Self::cited_no(f, l) == Some(line));
             if in_range {
                 return Some(Self::render_hunk_around(f, h, Some(line), max_bytes));
             }
@@ -253,12 +262,14 @@ impl DiffSet {
             let c = h
                 .lines
                 .iter()
-                .position(|l| l.new_no == Some(line))
+                .position(|l| Self::cited_no(f, l) == Some(line))
                 .unwrap_or_else(|| {
                     h.lines
                         .iter()
                         .enumerate()
-                        .min_by_key(|(_, l)| l.new_no.map_or(u32::MAX, |n| n.abs_diff(line)))
+                        .min_by_key(|(_, l)| {
+                            Self::cited_no(f, l).map_or(u32::MAX, |n| n.abs_diff(line))
+                        })
                         .map_or(0, |(i, _)| i)
                 });
             center = Some(c);
@@ -352,12 +363,36 @@ impl DiffSet {
             .collect()
     }
 
+    /// Coverage notes for files whose diff has no reviewable content.
+    pub fn opaque_changes(&self) -> Vec<String> {
+        const LISTED: usize = 20;
+        let mut notes: Vec<String> = self
+            .files
+            .iter()
+            .filter(|f| f.hunks.is_empty())
+            .filter_map(|f| {
+                let path = crate::report::public_code_span(&f.new_path);
+                Some(format!("{path} {}", f.opaque?))
+            })
+            .collect();
+        if notes.len() > LISTED {
+            let more = notes.split_off(LISTED).len();
+            notes.push(format!("{more} more binary or file mode change(s)"));
+        }
+        notes
+    }
+
     const SMALL_OMIT_LIMIT: usize = 20;
     const TRAILER_RESERVE: usize = 112;
 
     fn select_within(&self, max_bytes: usize) -> Vec<bool> {
         let mut order: Vec<_> = (0..self.files.len()).collect();
-        order.sort_by_key(|&i| file_priority(&self.files[i].new_path));
+        order.sort_by_key(|&i| {
+            let f = &self.files[i];
+            let priority = file_priority(&f.new_path);
+            let low_signal = priority == LOW_SIGNAL_PRIORITY;
+            (low_signal, f.status == FileStatus::Deleted, priority)
+        });
         let mut selected = vec![false; self.files.len()];
         let mut used = 0usize;
         for i in order {
@@ -514,7 +549,27 @@ impl DiffSet {
             .map(Self::render_file)
             .collect()
     }
+
+    /// Bounded stand-in for a `file_excerpt` too large to send: the hunks
+    /// around `lines` (head side), each with an equal share of `max_bytes`.
+    pub fn excerpt_around(&self, path: &str, lines: &[u32], max_bytes: usize) -> String {
+        const NOTE: &str = "[file diff too large to show whole; only the hunks around the cited lines follow, others are available through diff_context]\n";
+        let count = lines.len().max(1);
+        let share = max_bytes.saturating_sub(NOTE.len() + count) / count;
+        let mut parts: Vec<String> = vec![];
+        for &line in lines {
+            let part = self
+                .diff_context_bounded(path, line, share)
+                .unwrap_or_else(|e| e);
+            if !parts.contains(&part) {
+                parts.push(part);
+            }
+        }
+        truncate_string(format!("{NOTE}{}", parts.join("\n")), max_bytes)
+    }
 }
+
+const LOW_SIGNAL_PRIORITY: u8 = 4;
 
 /// Budget priority: source, tests, build/config, prose/guidance, then low-signal artifacts.
 fn file_priority(path: &str) -> u8 {
@@ -549,7 +604,7 @@ fn file_priority(path: &str) -> u8 {
         || name.ends_with("_pb2.py")
         || name.ends_with("_pb2_grpc.py")
     {
-        return 4;
+        return LOW_SIGNAL_PRIORITY;
     }
     let build_config = matches!(
         extension,
@@ -798,6 +853,22 @@ fn path_token(s: &str) -> (String, &str) {
     }
 }
 
+/// Old and new paths of a `diff --git` header. Git leaves spaces unquoted, so
+/// the split is only certain when both names are equal; a rename is corrected
+/// by its own `rename from`/`rename to` lines.
+fn header_paths(rest: &str) -> (String, String) {
+    let mid = rest.len() / 2;
+    if let (Some(a), Some(b)) = (rest.get(..mid), rest.get(mid..))
+        && let (Some(a), Some(b)) = (a.strip_prefix("a/"), b.strip_prefix(" b/"))
+        && a == b
+    {
+        return (a.to_string(), b.to_string());
+    }
+    let (a, rest) = path_token(rest);
+    let (b, _) = path_token(rest);
+    (strip_ab_prefix(&a), strip_ab_prefix(&b))
+}
+
 /// Unquote (if quoted) then strip a/ or b/ prefix.
 fn normalize_diff_path(path: &str) -> String {
     let p = path.trim();
@@ -830,16 +901,13 @@ pub fn parse_unified(text: &str) -> DiffSet {
                 }
                 set.files.push(f);
             }
-            // diff --git a/x b/y — paths may be C-quoted (spaces, non-ASCII)
-            let (a_raw, rest) = path_token(rest);
-            let (b_raw, _) = path_token(rest);
-            let a = strip_ab_prefix(&a_raw);
-            let b = strip_ab_prefix(&b_raw);
+            let (a, b) = header_paths(rest);
             cur = Some(FileDiff {
                 old_path: a,
                 new_path: b,
                 status: FileStatus::Modified,
                 hunks: vec![],
+                opaque: None,
             });
             rem_old = 0;
             rem_new = 0;
@@ -902,6 +970,14 @@ pub fn parse_unified(text: &str) -> DiffSet {
         }
         if line.starts_with("new file mode") {
             f.status = FileStatus::Added;
+            continue;
+        }
+        if line.starts_with("new mode ") {
+            f.opaque = Some("file mode change");
+            continue;
+        }
+        if line.starts_with("Binary files ") {
+            f.opaque = Some("binary change");
             continue;
         }
         if line.starts_with("deleted file mode") {
