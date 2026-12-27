@@ -237,6 +237,8 @@ pub struct LedgerEntry {
     pub latency_ms: u64,
     pub retries: u32,
     pub error: Option<String>,
+    /// The error is about a reply the model did send.
+    pub unusable_reply: bool,
     pub reasoning_tokens: u64,
 }
 

@@ -1024,15 +1024,17 @@ pub async fn finish(
         }
     }
     // A bad key, wrong endpoint or outage answers no call: nothing was
-    // reviewed. A reply the adapter could not use still reports token usage
-    // and counts as answered. Runs that made no call at all are not failures.
+    // reviewed. A reply the adapter could not use, such as a truncated one,
+    // counts as answered. Runs that made no call at all are not failures.
     let no_call_succeeded = {
         let ledger = prep.ledger.0.lock().unwrap();
         !ledger.entries.is_empty()
-            && ledger
-                .entries
-                .iter()
-                .all(|e| e.error.is_some() && e.prompt_tokens == 0 && e.completion_tokens == 0)
+            && ledger.entries.iter().all(|e| {
+                e.error.is_some()
+                    && !e.unusable_reply
+                    && e.prompt_tokens == 0
+                    && e.completion_tokens == 0
+            })
     };
     if no_call_succeeded {
         prep.partial_reasons

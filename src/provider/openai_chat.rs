@@ -318,7 +318,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
                     .trim()
                     .to_string();
                 if id.is_empty() || name.is_empty() {
-                    return Parse::ErrWithUsage(
+                    return Parse::UnusableReply(
                         ProviderError::Other(
                             "malformed tool call in response: missing id or name".into(),
                         ),
@@ -339,7 +339,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
             && !has_content
             && calls.is_empty()
         {
-            return Parse::ErrWithUsage(
+            return Parse::UnusableReply(
                 ProviderError::Other(
                     "output truncated at max_output_tokens with empty content; raise max_output_tokens or lower reasoning effort"
                         .into(),

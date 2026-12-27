@@ -459,7 +459,7 @@ impl ProtocolAdapter for AnthropicAdapter {
                         let id = b["id"].as_str().unwrap_or("").trim().to_string();
                         let name = b["name"].as_str().unwrap_or("").trim().to_string();
                         if id.is_empty() || name.is_empty() {
-                            return Parse::ErrWithUsage(
+                            return Parse::UnusableReply(
                                 ProviderError::Other(
                                     "malformed tool_use in response: missing id or name".into(),
                                 ),
@@ -479,7 +479,7 @@ impl ProtocolAdapter for AnthropicAdapter {
         let has_content = content_parts.iter().any(|t| !t.trim().is_empty());
         if parsed["stop_reason"].as_str() == Some("max_tokens") && !has_content && calls.is_empty()
         {
-            return Parse::ErrWithUsage(
+            return Parse::UnusableReply(
                 ProviderError::Other(
                     "output truncated at max_tokens with empty content; raise max_tokens or lower reasoning effort"
                         .into(),

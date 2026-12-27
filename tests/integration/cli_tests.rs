@@ -806,6 +806,10 @@ async fn a_later_failed_call_or_an_unusable_answer_stays_partial() {
 
 #[test]
 fn a_run_that_needs_no_model_call_stays_partial() {
+    // some endpoints report no usage
+    let unmetered = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}]
+    }));
     let repo = two_commit_repo();
     git(repo.path(), &["reset", "-q", "--hard", "HEAD~1"]);
     std::fs::write(repo.path().join(".env"), "A=1\n").unwrap();
@@ -815,6 +819,7 @@ fn a_run_that_needs_no_model_call_stays_partial() {
     let (code, report) = review_with_key(repo.path(), cfg.path(), false);
     assert_eq!(code, Some(2), "{report}");
     assert_eq!(report["status"], "partial", "{report}");
+        (None, unmetered),
     assert_eq!(report["ledger"]["requests"], 0);
 }
 

@@ -334,7 +334,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
                         let id = item["call_id"].as_str().unwrap_or("").trim().to_string();
                         let name = item["name"].as_str().unwrap_or("").trim().to_string();
                         if id.is_empty() || name.is_empty() {
-                            return Parse::ErrWithUsage(
+                            return Parse::UnusableReply(
                                 ProviderError::Other(
                                     "malformed function_call in response: missing call_id or name"
                                         .into(),
@@ -360,7 +360,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
             && calls.is_empty()
             && !has_text
         {
-            return Parse::ErrWithUsage(
+            return Parse::UnusableReply(
                 ProviderError::Other(
                     "output truncated at max_output_tokens with empty output; raise max_output_tokens or lower reasoning effort"
                         .into(),
