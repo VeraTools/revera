@@ -1,15 +1,18 @@
 use super::make_client;
 use crate::agent::{AgentBudget, AgentRun, StopReason, run_agent_checked};
-use crate::config::Config;
+use crate::config::{Config, ReasoningEffort};
 use crate::diff::DiffSet;
 use crate::findings::{Finding, ValidationStatus, Verdict};
 use crate::prompts;
-use crate::provider::{LedgerHandle, ToolSpec};
+use crate::provider::{
+    ChatMessage, Completion, LedgerHandle, ModelClient, ProviderError, ToolSpec,
+};
 use crate::timing::Recorder;
 use crate::tools::{ToolBox, terminal_submit_verdict_spec};
 use futures_util::stream::StreamExt;
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 fn validator_budget_at(
     max_tool_calls: u32,
@@ -155,6 +158,44 @@ fn bounded_excerpt(diff: &DiffSet, cand: &Finding, full: &Arc<str>, max_bytes: u
     Arc::from(diff.excerpt_around(&cand.file, &lines, max_bytes))
 }
 
+/// Shortest shared opening message worth waiting for, about 1,000 tokens.
+const SHARED_MIN_BYTES: usize = 4096;
+/// Longest a validator waits for another one to cache their shared opening.
+const SHARED_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Drops `pending` once the first reply is in: from then on the provider has
+/// the opening messages cached. A run that ends without a reply drops it too.
+struct FirstReply {
+    inner: Arc<dyn ModelClient>,
+    pending: std::sync::Mutex<Option<watch::Sender<()>>>,
+}
+
+#[async_trait::async_trait]
+impl ModelClient for FirstReply {
+    async fn complete(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> Result<Completion, ProviderError> {
+        let reply = self.inner.complete(messages, tools).await;
+        self.pending.lock().unwrap().take();
+        reply
+    }
+    async fn complete_capped(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+        cap: ReasoningEffort,
+    ) -> Result<Completion, ProviderError> {
+        let reply = self.inner.complete_capped(messages, tools, cap).await;
+        self.pending.lock().unwrap().take();
+        reply
+    }
+    fn route_label(&self) -> String {
+        self.inner.route_label()
+    }
+}
+
 /// Run one fresh-context validator agent per candidate, bounded by a
 /// concurrency semaphore. Failures mark the candidate uncertain; returns
 /// Some(partial_reason) when any candidate could not be conclusively validated.
@@ -184,7 +225,6 @@ pub async fn validate_candidates(
     let cfg_models = cfg.effective_validator().clone();
     let validation_tb = Arc::new(toolbox.for_validation());
     let system: Arc<str> = Arc::from(format!("{system_prompt}{}", toolbox.guidance_prompt()));
-    let intent: Arc<str> = Arc::from(intent);
     let fingerprint = serde_json::to_string(&cfg.review_fingerprint(strategy_name))
         .expect("serializing a JSON value cannot fail");
     let retries = cfg.budget.retries;
@@ -202,6 +242,8 @@ pub async fn validate_candidates(
             .entry(c.file.as_str())
             .or_insert_with(|| Arc::from(diff.file_excerpt(&c.file)));
     }
+    let kind = if recheck { "diff" } else { "diff excerpt" };
+    let mut leaders: HashMap<String, watch::Receiver<()>> = HashMap::new();
     let candidate_items: Vec<_> = candidates
         .iter()
         .enumerate()
@@ -214,7 +256,18 @@ pub async fn validate_candidates(
             let full = &excerpts[c.file.as_str()];
             let excerpt = bounded_excerpt(diff, c, full, cfg.review.max_diff_bytes);
             let cache_key = super::cache_key_from_fingerprint(&fingerprint, role, Some(&c.file));
-            (i, c.clone(), c.id(), excerpt, checklist, cache_key)
+            let shared = format!("{intent}PR {kind} for {}:\n\n{excerpt}", c.file);
+            let (mut first, mut wait) = (None, None);
+            if cfg_models.cache && shared.len() >= SHARED_MIN_BYTES {
+                wait = leaders.get(&shared).cloned();
+                if wait.is_none() {
+                    let (tx, rx) = watch::channel(());
+                    leaders.insert(shared.clone(), rx);
+                    first = Some(tx);
+                }
+            }
+            let turn = (first, wait);
+            (i, c.clone(), c.id(), shared, checklist, cache_key, turn)
         })
         .collect();
 
@@ -224,129 +277,126 @@ pub async fn validate_candidates(
     // queued now, so `queue_ms` includes the wait for a slot; the budget is
     // still taken from the time each lane actually starts.
     let queued_at = std::time::Instant::now();
-    let lane_futs =
-        candidate_items
-            .into_iter()
-            .map(|(i, cand, cand_id, excerpt, checklist, cache_key)| {
-                let created_at = std::time::Instant::now();
-                let over_budget = ledger.request_count() >= max_req;
-                let pre_budget = if over_budget {
-                    None
-                } else {
+    let lane_futs = candidate_items.into_iter().map(
+        |(i, cand, cand_id, shared, checklist, cache_key, (first, wait))| {
+            let created_at = std::time::Instant::now();
+            let over_budget = ledger.request_count() >= max_req;
+            let pre_budget = if over_budget {
+                None
+            } else {
+                validator_budget_at(
+                    max_tool_calls,
+                    budget_cfg.agent_max_seconds,
+                    created_at,
+                    deadline,
+                )
+            };
+            let client = if pre_budget.is_some() {
+                Some(make_client(
+                    &cfg_models,
+                    role,
+                    Some(cache_key),
+                    ledger.clone(),
+                    max_req,
+                    retries,
+                    &terminal.name,
+                ))
+            } else {
+                None
+            };
+            let tb = validation_tb.clone();
+            let system = system.clone();
+            let terminal = terminal.clone();
+            let budget_cfg = budget_cfg.clone();
+            let ledger = ledger.clone();
+            async move {
+                if let Some(mut leader) = wait {
+                    let limit = deadline.min(std::time::Instant::now() + SHARED_WAIT);
+                    let _ = tokio::time::timeout_at(limit.into(), leader.changed()).await;
+                }
+                let exec_start = std::time::Instant::now();
+                let queue_ms = exec_start.duration_since(queued_at).as_millis() as u64;
+                if ledger.request_count() >= max_req {
+                    return (
+                        i,
+                        Err(crate::provider::ProviderError::BudgetExhausted),
+                        cand_id,
+                        exec_start,
+                        queue_ms,
+                        false,
+                    );
+                }
+                let Some(agent_budget) = pre_budget.and_then(|_| {
                     validator_budget_at(
                         max_tool_calls,
                         budget_cfg.agent_max_seconds,
-                        created_at,
+                        exec_start,
                         deadline,
                     )
-                };
-                let client = if pre_budget.is_some() {
-                    Some(make_client(
-                        &cfg_models,
-                        role,
-                        Some(cache_key),
-                        ledger.clone(),
-                        max_req,
-                        retries,
-                        &terminal.name,
-                    ))
-                } else {
-                    None
-                };
-                let tb = validation_tb.clone();
-                let system = system.clone();
-                let intent = intent.clone();
-                let terminal = terminal.clone();
-                let budget_cfg = budget_cfg.clone();
-                let ledger = ledger.clone();
-                async move {
-                    let exec_start = std::time::Instant::now();
-                    let queue_ms = exec_start.duration_since(queued_at).as_millis() as u64;
-                    if ledger.request_count() >= max_req {
-                        return (
-                            i,
-                            Err(crate::provider::ProviderError::BudgetExhausted),
-                            cand_id,
-                            exec_start,
-                            queue_ms,
-                            false,
-                        );
-                    }
-                    let Some(agent_budget) = pre_budget.and_then(|_| {
-                        validator_budget_at(
-                            max_tool_calls,
-                            budget_cfg.agent_max_seconds,
-                            exec_start,
-                            deadline,
-                        )
-                    }) else {
-                        return (
-                            i,
-                            Ok(AgentRun {
-                                final_call: None,
-                                transcript_len: 0,
-                                tool_calls: 0,
-                                stopped: StopReason::TimeBudget,
-                                repaired: false,
-                            }),
-                            cand_id,
-                            exec_start,
-                            queue_ms,
-                            true,
-                        );
-                    };
-                    let client = match client.expect("client built when pre_budget is Some") {
-                        Ok(c) => c,
-                        Err(e) => return (i, Err(e), cand_id, exec_start, queue_ms, false),
-                    };
-                    let user = if recheck {
-                        format!(
-                            "{intent}PR diff for {}:\n\n{}\n\nPrior finding to recheck:\n{}",
-                            cand.file,
-                            excerpt,
-                            serde_json::to_string_pretty(&cand).unwrap_or_default()
-                        )
-                    } else {
-                        format!(
-                            "{intent}PR diff excerpt for {}:\n\n{}\n\nCandidate finding:\n{}",
-                            cand.file,
-                            excerpt,
-                            serde_json::to_string_pretty(&cand).unwrap_or_default()
-                        )
-                    } + &checklist;
-                    let user = if recheck {
-                        user
-                    } else {
-                        let limit = deadline.min(std::time::Instant::now() + CITED_TIMEOUT);
-                        let code = tokio::time::timeout_at(limit.into(), cited_code(&tb, &cand));
-                        format!("{user}{}", code.await.unwrap_or_default())
-                    };
-                    let run = match tokio::time::timeout_at(
-                        deadline.into(),
-                        run_agent_checked(
-                            client.as_ref(),
-                            &system,
-                            &user,
-                            &tb,
-                            &terminal,
-                            &agent_budget,
-                            &verdict_terminal_check,
-                        ),
-                    )
-                    .await
-                    {
-                        Ok(run) => run,
-                        Err(_) => Ok(AgentRun {
+                }) else {
+                    return (
+                        i,
+                        Ok(AgentRun {
                             final_call: None,
                             transcript_len: 0,
                             tool_calls: 0,
                             stopped: StopReason::TimeBudget,
                             repaired: false,
                         }),
-                    };
-                    (i, run, cand_id, exec_start, queue_ms, false)
-                }
-            });
+                        cand_id,
+                        exec_start,
+                        queue_ms,
+                        true,
+                    );
+                };
+                let client = match client.expect("client built when pre_budget is Some") {
+                    Ok(inner) => FirstReply {
+                        inner,
+                        pending: std::sync::Mutex::new(first),
+                    },
+                    Err(e) => return (i, Err(e), cand_id, exec_start, queue_ms, false),
+                };
+                let label = if recheck {
+                    "Prior finding to recheck"
+                } else {
+                    "Candidate finding"
+                };
+                let finding = serde_json::to_string_pretty(&cand).unwrap_or_default();
+                let user = format!("{label}:\n{finding}{checklist}");
+                let user = if recheck {
+                    user
+                } else {
+                    let limit = deadline.min(std::time::Instant::now() + CITED_TIMEOUT);
+                    let code = tokio::time::timeout_at(limit.into(), cited_code(&tb, &cand));
+                    format!("{user}{}", code.await.unwrap_or_default())
+                };
+                let run = match tokio::time::timeout_at(
+                    deadline.into(),
+                    run_agent_checked(
+                        &client,
+                        &system,
+                        &[&shared, &user],
+                        &tb,
+                        &terminal,
+                        &agent_budget,
+                        &verdict_terminal_check,
+                    ),
+                )
+                .await
+                {
+                    Ok(run) => run,
+                    Err(_) => Ok(AgentRun {
+                        final_call: None,
+                        transcript_len: 0,
+                        tool_calls: 0,
+                        stopped: StopReason::TimeBudget,
+                        repaired: false,
+                    }),
+                };
+                (i, run, cand_id, exec_start, queue_ms, false)
+            }
+        },
+    );
     let mut stream =
         futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
     let mut clean = true;

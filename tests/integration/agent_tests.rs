@@ -765,7 +765,7 @@ async fn malformed_verdict_gets_one_corrected_resubmission() {
     let r = revera::agent::run_agent_checked(
         &client,
         "s",
-        "u",
+        &["u"],
         &toolbox(),
         &terminal(),
         &budget(),

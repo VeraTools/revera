@@ -1602,6 +1602,46 @@ async fn openai_responses_request_shape() {
     server.verify().await;
 }
 
+/// Some chat templates reject two user messages in a row, so only OpenAI's
+/// current models, which cache up to a message end, get them separately.
+#[tokio::test]
+async fn opening_user_messages_are_joined_outside_openai() {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+            "output": [{"type": "message", "content": [{"type": "output_text", "text": "ok"}]}],
+        })))
+        .mount(&server)
+        .await;
+    let messages = [
+        ChatMessage::system("s"),
+        ChatMessage::user("diff"),
+        ChatMessage::user("finding"),
+    ];
+    let ask = async |protocol, model: &str| {
+        cache_client(&server.uri(), protocol, model, true, LedgerHandle::new())
+            .complete(&messages, &[])
+            .await
+            .unwrap();
+        let requests = server.received_requests().await.unwrap();
+        requests
+            .last()
+            .unwrap()
+            .body_json::<serde_json::Value>()
+            .unwrap()
+    };
+    let chat = ask(Protocol::OpenaiChat, "mistral").await;
+    assert_eq!(chat["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(chat["messages"][1]["content"], "diff\n\nfinding");
+    let local = ask(Protocol::OpenaiResponses, "mistral").await;
+    assert_eq!(local["input"].as_array().unwrap().len(), 1);
+    assert_eq!(local["input"][0]["content"][0]["text"], "diff\n\nfinding");
+    let openai = ask(Protocol::OpenaiResponses, "gpt-6.3-astra").await;
+    assert_eq!(openai["input"].as_array().unwrap().len(), 3);
+    assert_eq!(openai["input"][1]["content"][0]["text"], "diff");
+}
+
 #[tokio::test]
 async fn openai_responses_system_prompt_is_a_stable_developer_prefix() {
     let ok = json!({"output": [

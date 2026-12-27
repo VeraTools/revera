@@ -390,7 +390,7 @@ async fn run_with_client(
             } else {
                 VERIFY
             },
-            &user,
+            &[&user],
             &tools,
             &spec,
             &AgentBudget {

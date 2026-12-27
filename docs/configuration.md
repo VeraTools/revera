@@ -174,6 +174,11 @@ alone does not invalidate a completed review. Where providers report them,
 cached-prompt and cache-write token usage is recorded in the run ledger,
 both per route and in the totals.
 
+When several findings are in the same file, one validator starts first and the
+others wait for its first reply, for up to 20 seconds, so they can read the
+file's diff from the prompt cache. Small diffs, and routes with `cache: false`,
+skip this wait.
+
 ## `model_presets`
 
 Save more than one set of models and choose between them per review. A common

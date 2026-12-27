@@ -188,7 +188,7 @@ pub async fn run(cfg: &Config, req: &ReviewRequest) -> Result<(RunReport, Review
                     run_agent_checked(
                         client.as_ref(),
                         &system,
-                        &user,
+                        &[&user],
                         &tb,
                         &terminal,
                         &budget,

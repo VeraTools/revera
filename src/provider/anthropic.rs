@@ -284,6 +284,13 @@ impl ProtocolAdapter for AnthropicAdapter {
                 last["cache_control"] = json!({"type": "ephemeral"});
             }
             let len = msgs.len();
+            // Another run can share everything before the last opening block.
+            if len == 1
+                && let Some([.., shared, _]) =
+                    msgs[0]["content"].as_array_mut().map(Vec::as_mut_slice)
+            {
+                shared["cache_control"] = json!({"type": "ephemeral"});
+            }
             for message in msgs.iter_mut().skip(len.saturating_sub(2)) {
                 if let Some(blocks) = message["content"].as_array_mut()
                     && let Some(block) = blocks.iter_mut().rev().find(|block| {

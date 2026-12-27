@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.18.2
+
+- Validators that check findings in the same file now reuse its cached diff and system prompt, which lowers token cost on reviews with several findings per file. The first validator of a file starts a few seconds before the others.
+
 ## v0.18.1
 
 - `openai-responses`: the system prompt, including repository guidance, is cached again on GPT-6.2 and later. OpenAI moved `instructions` outside the cached part of the prompt in those models, so Revera now sends it as a `developer` message at the start of `input`. Other models keep `instructions`, because some servers reject or ignore `developer` messages.
