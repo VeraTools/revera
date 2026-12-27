@@ -166,6 +166,21 @@ struct ReviewArgs {
     fix_url: Option<String>,
 }
 
+/// Report an unusable `--out` before any state is saved or model is called.
+async fn output_usable(repo: &std::path::Path, out: &std::path::Path) -> bool {
+    if crate::git::is_repo(repo).await
+        && let Err(e) = crate::fsutil::check_output(repo, out)
+    {
+        eprintln!(
+            "error: cannot write {}: {}",
+            out.display(),
+            crate::redact::diagnostic(&format!("{e:#}"))
+        );
+        return false;
+    }
+    true
+}
+
 fn load_cfg_unvalidated(
     path: Option<&std::path::Path>,
     profile: Option<&str>,
@@ -628,6 +643,10 @@ async fn review(a: ReviewArgs) -> i32 {
             None => None,
         }
     });
+    let out = a
+        .out
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
     let (base, head, title, pr_body) = match &ev {
         Some(e) => {
             let current = match crate::git::current_head(&repo).await {
@@ -654,6 +673,9 @@ async fn review(a: ReviewArgs) -> i32 {
                     "event: checked out PR head {} (was {})",
                     e.head_sha, current
                 );
+            }
+            if !output_usable(&repo, &out).await {
+                return 1;
             }
             // Seed state from our managed summary comment. In comment mode, fail
             // closed if GitHub comments cannot be read so we never overwrite
@@ -732,17 +754,7 @@ async fn review(a: ReviewArgs) -> i32 {
         }
     };
 
-    let out = a
-        .out
-        .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
-    if crate::git::is_repo(&repo).await
-        && let Err(e) = crate::fsutil::check_output(&repo, &out)
-    {
-        eprintln!(
-            "error: cannot write {}: {}",
-            out.display(),
-            crate::redact::diagnostic(&format!("{e:#}"))
-        );
+    if ev.is_none() && !output_usable(&repo, &out).await {
         return 1;
     }
 
