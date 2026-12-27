@@ -806,6 +806,10 @@ async fn a_later_failed_call_or_an_unusable_answer_stays_partial() {
         "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}],
         "usage": {"prompt_tokens": 10, "completion_tokens": 5}
     }));
+    // some endpoints report no usage
+    let unmetered = ResponseTemplate::new(200).set_body_json(serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}]
+    }));
     // the investigator answers, then every validator call is refused; a model
     // that never submits anything; and one cut off before it says anything
     for (first, rest) in [
@@ -815,6 +819,7 @@ async fn a_later_failed_call_or_an_unusable_answer_stays_partial() {
         ),
         (None, prose),
         (None, truncated),
+        (None, unmetered),
     ] {
         let repo = two_commit_repo();
         let server = MockServer::start().await;
@@ -833,40 +838,6 @@ async fn a_later_failed_call_or_an_unusable_answer_stays_partial() {
     }
 }
 
-#[test]
-fn a_run_that_needs_no_model_call_stays_partial() {
-    // some endpoints report no usage
-    let unmetered = ResponseTemplate::new(200).set_body_json(serde_json::json!({
-        "choices": [{"message": {"role": "assistant", "content": ""}, "finish_reason": "length"}]
-    }));
-    let repo = two_commit_repo();
-    git(repo.path(), &["reset", "-q", "--hard", "HEAD~1"]);
-    std::fs::write(repo.path().join(".env"), "A=1\n").unwrap();
-    git(repo.path(), &["add", "-f", ".env"]);
-    git(repo.path(), &["commit", "-qm", "env"]);
-    let cfg = openai_cfg("http://127.0.0.1:1");
-    let (code, report) = review_with_key(repo.path(), cfg.path(), false);
-    assert_eq!(code, Some(2), "{report}");
-    assert_eq!(report["status"], "partial", "{report}");
-        (None, unmetered),
-    assert_eq!(report["ledger"]["requests"], 0);
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_run_keeps_earlier_findings_and_is_not_reused() {
-    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
-    let repo = two_commit_repo();
-    let server = MockServer::start().await;
-    let cfg = openai_cfg(&server.uri());
-    let good = async |calls: [(&str, serde_json::Value); 2]| {
-        for (name, arguments) in calls {
-            Mock::given(any())
-                .respond_with(chat_reply(name, arguments))
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-        }
-    };
 #[tokio::test(flavor = "multi_thread")]
 async fn a_reused_review_still_lists_unchecked_changes() {
     use wiremock::{Mock, MockServer, matchers::any};
@@ -896,6 +867,35 @@ async fn a_reused_review_still_lists_unchecked_changes() {
     }
 }
 
+#[test]
+fn a_run_that_needs_no_model_call_stays_partial() {
+    let repo = two_commit_repo();
+    git(repo.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    std::fs::write(repo.path().join(".env"), "A=1\n").unwrap();
+    git(repo.path(), &["add", "-f", ".env"]);
+    git(repo.path(), &["commit", "-qm", "env"]);
+    let cfg = openai_cfg("http://127.0.0.1:1");
+    let (code, report) = review_with_key(repo.path(), cfg.path(), false);
+    assert_eq!(code, Some(2), "{report}");
+    assert_eq!(report["status"], "partial", "{report}");
+    assert_eq!(report["ledger"]["requests"], 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_run_keeps_earlier_findings_and_is_not_reused() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
+    let repo = two_commit_repo();
+    let server = MockServer::start().await;
+    let cfg = openai_cfg(&server.uri());
+    let good = async |calls: [(&str, serde_json::Value); 2]| {
+        for (name, arguments) in calls {
+            Mock::given(any())
+                .respond_with(chat_reply(name, arguments))
+                .up_to_n_times(1)
+                .mount(&server)
+                .await;
+        }
+    };
     let findings = || {
         let text = std::fs::read(repo.path().join(".revera/state.json")).unwrap();
         serde_json::from_slice::<serde_json::Value>(&text).unwrap()
@@ -1011,6 +1011,7 @@ async fn a_failed_event_review_posts_its_reason_and_keeps_the_stored_findings() 
             .await;
         let cfg = openai_cfg(&server.uri());
         let out = w.path().join("report.json");
+        let _ = std::fs::remove_file(&out);
         let res = Command::new(env!("CARGO_BIN_EXE_revera"))
             .current_dir(repo.path())
             .args(["review", "--repo", ".", "--publish", "comment", "--event"])
