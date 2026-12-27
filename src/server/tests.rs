@@ -1483,6 +1483,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(public["authenticated"], false);
     assert!(public.get("csrf").is_none());
+    assert!(public.get("version").is_none());
     let session: Value = client
         .get(format!("{url}/api/session"))
         .header("Cookie", &cookie)
@@ -1494,6 +1495,7 @@ async fn csrf_secrets_and_config_validation() {
         .unwrap();
     assert_eq!(session["authenticated"], true);
     assert_eq!(session["csrf"], csrf);
+    assert_eq!(session["version"], env!("CARGO_PKG_VERSION"));
     let endpoint = format!("{url}/api/secrets/REVIEW_API_KEY");
     assert_eq!(
         client

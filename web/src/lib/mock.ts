@@ -690,6 +690,7 @@ export async function mockRequest(path: string, method: string, body?: unknown):
       authenticated: signedIn,
       user: signedIn ? { login: 'alex', avatar_url: '/avatar.svg' } : undefined,
       csrf: 'mock-csrf',
+      version: signedIn ? '0.18.3' : undefined,
       app_name: signedIn ? 'Revera' : undefined,
       app_slug: signedIn ? 'revera-northstar' : undefined,
       setup: {

@@ -212,8 +212,14 @@
               </DropdownMenu.Content>
             </DropdownMenu.Portal>
           </DropdownMenu.Root>
-          <a href="https://github.com/VeraTools/revera" target="_blank" rel="noreferrer">
-            Revera on GitHub <ArrowUpRight size={13} />
+          <a
+            href={`https://github.com/VeraTools/revera/releases/tag/v${session.version}`}
+            target="_blank"
+            rel="noreferrer"
+            title="Release notes"
+          >
+            Revera {session.version}
+            <ArrowUpRight size={13} />
           </a>
         </div>
       </header>

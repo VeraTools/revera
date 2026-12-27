@@ -8,6 +8,7 @@ export interface Session {
   authenticated: boolean;
   user?: { login: string; avatar_url: string };
   csrf?: string;
+  version?: string;
   app_name?: string;
   app_slug?: string;
   setup: { stage: SetupStage; public_url: string; authorized: boolean };

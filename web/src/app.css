@@ -1607,9 +1607,6 @@ textarea {
   .workspace-bar {
     padding: 0 20px;
   }
-  .workspace-bar a {
-    display: none;
-  }
   .page-header {
     align-items: flex-start;
     margin-bottom: 24px;

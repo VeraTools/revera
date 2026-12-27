@@ -268,6 +268,7 @@ async fn session(State(server): State<Arc<Server>>, headers: HeaderMap) -> Json<
     if let Some(session) = session {
         value["user"] = json!(session.user);
         value["csrf"] = json!(session.csrf);
+        value["version"] = json!(env!("CARGO_PKG_VERSION"));
         if let Some(app) = server.setup.lock().await.app.as_ref() {
             value["app_name"] = json!(if app.name.is_empty() {
                 &app.slug

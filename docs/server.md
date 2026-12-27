@@ -271,6 +271,8 @@ may be only partly covered. The notice
 “Mentions need one change on your GitHub App” links to the permission change
 for existing apps.
 
+The top bar shows the running Revera version and links to its release notes.
+
 **Repositories** has independent Trigger and Mode controls; choose Default in
 either to inherit the server setting. Search by name, filter by trigger or
 recent activity, and sort by activity, name, last review, open PRs or review

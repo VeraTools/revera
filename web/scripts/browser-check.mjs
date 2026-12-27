@@ -1733,6 +1733,9 @@ try {
     }
     {
       const { context, page } = await open('/', 'dark', { width: 390, height: 844 });
+      const version = page.getByRole('link', { name: /^Revera \d+\.\d+\.\d+$/ });
+      await version.waitFor();
+      assert.match(await version.getAttribute('href'), /\/releases\/tag\/v\d+\.\d+\.\d+$/);
       await page.getByRole('heading', { name: 'Overview', exact: true }).waitFor();
       assert.equal(
         await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth),

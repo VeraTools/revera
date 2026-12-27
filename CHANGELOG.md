@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.18.3
+
+- Dashboard: the top bar shows the running Revera version on every page and links to its release notes.
+
 ## v0.18.2
 
 - Validators that check findings in the same file now reuse its cached diff and system prompt, which lowers token cost on reviews with several findings per file. The first validator of a file starts a few seconds before the others.
