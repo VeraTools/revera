@@ -1194,8 +1194,6 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn vera_tools_filter_working_tree_and_excluded_hits() {
-        use std::os::unix::fs::PermissionsExt;
-
         let repo = tempfile::tempdir().unwrap();
         run_git(repo.path(), &["init", "-q"]);
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
@@ -1219,7 +1217,7 @@ mod tests {
             .unwrap();
         std::fs::write(repo.path().join("working-only.rs"), "untracked\n").unwrap();
         let exe = repo.path().join("fake-vera");
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             r#"#!/bin/sh
 cat <<'JSON'
@@ -1231,9 +1229,7 @@ cat <<'JSON'
 ]}
 JSON
 "#,
-        )
-        .unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         let vera = VeraClient {
             exe,
             repo_root: repo.path().to_path_buf(),

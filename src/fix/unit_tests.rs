@@ -1223,10 +1223,11 @@ async fn sandbox_isolation_limits_and_test_runner() {
     // Exercise the controller's child-error boundary with real sandbox stderr.
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         let executable = t.path().join("child");
-        std::fs::write(&executable, "#!/bin/sh\necho 'https://provider.example/v1?opaque=private-query-value' >&2\nexit 1\n").unwrap();
-        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::fsutil::write_script(
+            &executable,
+            "#!/bin/sh\necho 'https://provider.example/v1?opaque=private-query-value' >&2\nexit 1\n",
+        );
         let cfg = Config::parse("models: {investigator: {protocol: openai-chat, model: mock, api_key_env: REVERA_FIX_TEST_KEY, base_url: 'https://provider.example/v1'}}", "test").unwrap();
         let io = t.path().join("child-io");
         let error = run_in_sandbox(
