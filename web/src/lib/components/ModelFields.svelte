@@ -62,20 +62,19 @@
   }
   const isolated = $derived(
     !retrieval &&
-      !routePath &&
-      (['validator', 'fixer', 'fix_verifier'].includes(role) ||
+      (Boolean(routePath) ||
+        ['validator', 'fixer', 'fix_verifier'].includes(role) ||
         (role === 'investigator' && config.presets().length > 0)),
   );
   // Origin before the current endpoint or protocol edit; inputs write on every keystroke.
   let originBeforeEdit: string | undefined;
   function beginEdit() {
-    if (isolated && originBeforeEdit === undefined)
-      originBeforeEdit = config.routeOrigin(['models', role]);
+    if (isolated && originBeforeEdit === undefined) originBeforeEdit = config.routeOrigin(path);
   }
   function isolateKey() {
     const before = originBeforeEdit;
     originBeforeEdit = undefined;
-    if (isolated && before !== undefined) config.isolateRouteKey(role, before);
+    if (isolated && before !== undefined) config.isolateRouteKey(path, before);
   }
 </script>
 

@@ -432,7 +432,7 @@ export async function checkReviewRegressions({ open, choose, edit }) {
       const move = (doc, role, url) => {
         const before = doc.routeOrigin(['models', role]);
         doc.set(['models', role, 'base_url'], url);
-        doc.isolateRouteKey(role, before);
+        doc.isolateRouteKey(['models', role], before);
         return doc.get(['models', role, 'api_key_env'], '');
       };
       const out = {};
@@ -451,7 +451,7 @@ export async function checkReviewRegressions({ open, choose, edit }) {
       gemini.set(['models', 'validator', 'model'], 'v');
       const before = gemini.routeOrigin(['models', 'validator']);
       gemini.set(['models', 'validator', 'protocol'], 'gemini');
-      gemini.isolateRouteKey('validator', before);
+      gemini.isolateRouteKey(['models', 'validator'], before);
       out.protocolHost = gemini.get(['models', 'validator', 'api_key_env'], '');
       out.emptyIsNotNative = new ConfigDocument(
         'models:\n  investigator: {protocol: anthropic, base_url: "", api_key_env: K, model: m}\n',

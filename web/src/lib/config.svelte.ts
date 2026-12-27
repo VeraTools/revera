@@ -212,29 +212,52 @@ export class ConfigDocument {
   }
   // A route moved to another origin must not keep sending a key that another route
   // uses for a different host. Edits that keep the origin never change the key.
-  isolateRouteKey(role: string, originBefore: string) {
-    const path = ['models', role];
+  isolateRouteKey(path: ConfigPath, originBefore: string) {
+    if (this.errors.length) return false;
     const origin = this.routeOrigin(path);
     if (!origin || origin === originBefore) return false;
     const key = this.get([...path, 'api_key_env'], '');
     if (!key) return false;
     const edited = this.at(path).join('/');
-    // Keys other routes send to a different host.
-    const taken = new Set(
-      [['models'], ...this.presets().map((name) => ['model_presets', name])]
-        .flatMap((block) =>
-          ['investigator', 'validator', 'fixer', 'fix_verifier'].map((other) => [...block, other]),
-        )
-        .filter((route) => {
-          const protocol = String(this.document.getIn([...route, 'protocol']) ?? '');
-          const url = this.document.getIn([...route, 'base_url']) ?? undefined;
-          return route.join('/') !== edited && this.origin(url, protocol) !== origin;
-        })
-        .map((route) => this.document.getIn([...route, 'api_key_env'])),
-    );
+    type Route = Record<string, unknown> & { fallback?: Route[] };
+    type Models = Record<string, Route | undefined>;
+    const root = this.document.toJS() as {
+      models?: Models;
+      model_presets?: Record<string, Models>;
+    };
+    const blocks: [string, Models | undefined][] = [
+      ['models', root.models],
+      ...Object.entries(root.model_presets ?? {}).map(([name, models]): [string, Models] => [
+        `model_presets/${name}`,
+        models,
+      ]),
+    ];
+    // Keys other routes, including fallbacks, send to a different host.
+    const taken = new Set<unknown>();
+    for (const [block, models] of blocks)
+      for (const role of ['investigator', 'validator', 'fixer', 'fix_verifier']) {
+        const main = models?.[role];
+        if (!main) continue;
+        const routes: [string, Route][] = [
+          [`${block}/${role}`, main],
+          ...(main.fallback ?? []).map((route, index): [string, Route] => [
+            `${block}/${role}/fallback/${index}`,
+            route,
+          ]),
+        ];
+        for (const [name, route] of routes)
+          if (
+            name !== edited &&
+            this.origin(route.base_url ?? undefined, String(route.protocol ?? '')) !== origin
+          )
+            taken.add(route.api_key_env);
+      }
     if (!taken.has(key)) return false;
-    const preset = this.preset ? `${this.preset.replaceAll('-', '_')}_` : '';
-    const own = `REVERA_${preset}${role}`.toUpperCase();
+    const own = ['REVERA', this.preset, ...path.slice(1)]
+      .filter((part) => part !== '')
+      .join('_')
+      .replaceAll('-', '_')
+      .toUpperCase();
     let name = `${own}_API_KEY`;
     for (let n = 2; taken.has(name); n++) name = `${own}_${n}_API_KEY`;
     this.set([...path, 'api_key_env'], name);

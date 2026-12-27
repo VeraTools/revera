@@ -553,6 +553,16 @@ async function checkModelPresets() {
     'REVERA_INVESTIGATOR_2_API_KEY',
   );
   await choose(page, 'Edit models of', 'copy');
+  const copied = page.locator('section[aria-label="investigator"]');
+  await copied.getByText(/^Fallback models/).click();
+  await copied.getByRole('button', { name: 'Add fallback', exact: true }).click();
+  await edit(page, 'model-investigator-fallback-0-endpoint', 'https://fourth.example.com/v1');
+  doc = await yaml();
+  assert.equal(
+    doc.getIn(['model_presets', 'copy', 'investigator', 'fallback', 0, 'api_key_env']),
+    'REVERA_COPY_INVESTIGATOR_FALLBACK_0_API_KEY',
+    'A fallback moved to another host must not keep a shared key',
+  );
   page.once('dialog', (dialog) => void dialog.accept());
   await page.getByRole('button', { name: 'Remove this preset', exact: true }).click();
   await choose(page, 'Default for reviews', 'strong');
