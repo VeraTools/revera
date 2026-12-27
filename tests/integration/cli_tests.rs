@@ -642,6 +642,35 @@ fn config_errors_name_the_cause() {
     }
 }
 
+#[test]
+fn config_errors_quote_a_placeholder_not_its_value() {
+    let repo = two_commit_repo();
+    for (field, shown) in [
+        ("budget: {retries: \"${REVERA_T_CFG_KEY}\"}", "invalid type"),
+        (
+            "review: {strategy: \"${REVERA_T_CFG_KEY}\"}",
+            "unknown variant",
+        ),
+    ] {
+        let cfg = write_tmp(&format!(
+            "{field}\nmodels:\n  investigator: {{protocol: openai-chat, base_url: http://x, model: m, api_key_env: K}}\n"
+        ));
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(["doctor", "--config"])
+            .arg(cfg.path())
+            .env("REVERA_T_CFG_KEY", "pl\"ain-credential")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&res.stdout) + String::from_utf8_lossy(&res.stderr);
+        assert!(
+            text.contains(shown) && text.contains("${REVERA_T_CFG_KEY}"),
+            "{text}"
+        );
+        assert!(!text.contains("ain-credential"), "{text}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn failed_model_calls_say_why_without_provider_text() {
     use wiremock::{Mock, MockServer, ResponseTemplate, matchers::any};
