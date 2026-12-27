@@ -1707,6 +1707,10 @@ async fn openai_responses_system_prompt_is_a_stable_developer_prefix() {
         ("gpt-oss:20b", None),
         ("gpt-4", None),
         ("gpt-5-local", rejection),
+        (
+            "gpt-5-local",
+            Some("Conversation roles must alternate user/assistant/user/assistant/..."),
+        ),
     ] {
         let bodies = run(model, reject).await;
         let accepted = &bodies[usize::from(reject.is_some())..];

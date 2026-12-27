@@ -592,7 +592,7 @@ async fn validators_of_one_file_share_a_cached_opening() {
         })
         .mount(&server)
         .await;
-    let cfg: revera::config::Config = serde_saphyr::from_str(&format!(
+    let mut cfg: revera::config::Config = serde_saphyr::from_str(&format!(
         r#"
 models:
   investigator: {{protocol: anthropic, model: claude, base_url: "{}", api_key_env: REVERA_TEST_KEY}}
@@ -600,6 +600,7 @@ models:
         server.uri()
     ))
     .unwrap();
+    cfg.review.concurrency = 2;
     let mut cands: Vec<Finding> = [("a.rs", 1), ("a.rs", 2), ("b.rs", 3)]
         .into_iter()
         .map(|(file, line)| {
@@ -638,7 +639,10 @@ models:
     let (first, second, other) = (find("k1"), find("k2"), find("k3"));
     assert_eq!(arrivals.len(), 3);
     assert!(second.0 - first.0 >= REPLY);
-    assert!(other.0 - first.0 < REPLY, "another file must not wait");
+    assert!(
+        other.0 - first.0 < REPLY,
+        "a waiting validator must not hold a slot"
+    );
 
     let blocks = |body: &serde_json::Value| body["messages"][0]["content"].clone();
     let (a, b) = (blocks(&first.1), blocks(&second.1));

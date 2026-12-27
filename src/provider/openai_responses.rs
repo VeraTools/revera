@@ -302,7 +302,9 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         if status == 400 && attempt.sent_developer_role {
             let lower = body.to_ascii_lowercase();
             if lower.contains("role")
-                && (lower.contains("developer") || lower.contains("unexpected"))
+                && ["developer", "unexpected", "alternat"]
+                    .iter()
+                    .any(|word| lower.contains(word))
             {
                 attempt.drop_developer_role = true;
                 return Parse::RetrySameSlot("400: retrying without the developer role".into());

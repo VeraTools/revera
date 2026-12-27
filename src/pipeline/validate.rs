@@ -9,10 +9,10 @@ use crate::provider::{
 };
 use crate::timing::Recorder;
 use crate::tools::{ToolBox, terminal_submit_verdict_spec};
-use futures_util::stream::StreamExt;
+use futures_util::stream::{FuturesUnordered, StreamExt};
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 fn validator_budget_at(
     max_tool_calls: u32,
@@ -243,6 +243,7 @@ pub async fn validate_candidates(
             .or_insert_with(|| Arc::from(diff.file_excerpt(&c.file)));
     }
     let kind = if recheck { "diff" } else { "diff excerpt" };
+    let caches = cfg_models.routes().any(|route| route.cache);
     let mut leaders: HashMap<String, watch::Receiver<()>> = HashMap::new();
     let candidate_items: Vec<_> = candidates
         .iter()
@@ -258,7 +259,7 @@ pub async fn validate_candidates(
             let cache_key = super::cache_key_from_fingerprint(&fingerprint, role, Some(&c.file));
             let shared = format!("{intent}PR {kind} for {}:\n\n{excerpt}", c.file);
             let (mut first, mut wait) = (None, None);
-            if cfg_models.cache && shared.len() >= SHARED_MIN_BYTES {
+            if caches && shared.len() >= SHARED_MIN_BYTES {
                 wait = leaders.get(&shared).cloned();
                 if wait.is_none() {
                     let (tx, rx) = watch::channel(());
@@ -271,11 +272,11 @@ pub async fn validate_candidates(
         })
         .collect();
 
-    // `buffer_unordered` polls the iterator lazily as concurrency slots free up,
-    // avoiding upfront task allocation while creating clients in candidate order
-    // (preserving deterministic scripted validator matching). Every candidate is
-    // queued now, so `queue_ms` includes the wait for a slot; the budget is
-    // still taken from the time each lane actually starts.
+    // Clients are created in candidate order, which keeps scripted validators
+    // deterministic. Slots go out in that order too, except that a candidate
+    // waiting for its file's first validator does not hold one. `queue_ms`
+    // covers both waits; the budget starts once a candidate has its slot.
+    let slots = Arc::new(Semaphore::new(cfg.review.concurrency.max(1)));
     let queued_at = std::time::Instant::now();
     let lane_futs = candidate_items.into_iter().map(
         |(i, cand, cand_id, shared, checklist, cache_key, (first, wait))| {
@@ -309,11 +310,13 @@ pub async fn validate_candidates(
             let terminal = terminal.clone();
             let budget_cfg = budget_cfg.clone();
             let ledger = ledger.clone();
+            let slots = slots.clone();
             async move {
                 if let Some(mut leader) = wait {
                     let limit = deadline.min(std::time::Instant::now() + SHARED_WAIT);
                     let _ = tokio::time::timeout_at(limit.into(), leader.changed()).await;
                 }
+                let _slot = slots.acquire_owned().await.expect("never closed");
                 let exec_start = std::time::Instant::now();
                 let queue_ms = exec_start.duration_since(queued_at).as_millis() as u64;
                 if ledger.request_count() >= max_req {
@@ -397,8 +400,7 @@ pub async fn validate_candidates(
             }
         },
     );
-    let mut stream =
-        futures_util::stream::iter(lane_futs).buffer_unordered(cfg.review.concurrency.max(1));
+    let mut stream = lane_futs.collect::<FuturesUnordered<_>>();
     let mut clean = true;
     let mut reason: Option<String> = None;
     let mut pending_suggestions: Vec<(usize, crate::findings::Suggestion)> = Vec::new();
@@ -523,7 +525,7 @@ pub async fn validate_candidates(
         timing.record_queued(phase_name, &cand_id, exec_start, queue_ms, wall, &outcome);
     }
     // Check optional suggestions after all validators finish so git blob reads
-    // never pause in-flight futures inside `buffer_unordered` or inflate timings.
+    // never pause in-flight futures or inflate timings.
     if let Some(head) = toolbox.reviewed_head() {
         let mut head_blobs: HashMap<String, Option<String>> = HashMap::new();
         for (i, suggestion) in pending_suggestions {
