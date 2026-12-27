@@ -1,3 +1,10 @@
+/// Model text without the control characters a terminal would act on.
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+
 /// UTF-8-safe byte truncation: backs off to a char boundary and appends a
 /// truncation note with the original byte length.
 pub fn truncate_bytes(s: &str, limit: usize) -> String {

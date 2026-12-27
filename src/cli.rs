@@ -832,12 +832,13 @@ async fn review(a: ReviewArgs) -> i32 {
                     }
                 }
             }
-            print!("{}", crate::redact::text(&report.plan.summary_markdown));
+            let show = |s: &str| print!("{}", crate::text::printable(&crate::redact::text(s)));
+            show(&report.plan.summary_markdown);
             if publish == PublishMode::DryRun {
                 if ev.is_none() {
-                    print!("{}", crate::report::details_section(&report));
+                    show(&crate::report::details_section(&report));
                 }
-                print!("{}", crate::report::carried_section(&report));
+                show(&crate::report::carried_section(&report));
             }
             if let Err(e) = write_report(&repo, &out, &report) {
                 eprintln!(
