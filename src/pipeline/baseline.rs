@@ -59,7 +59,7 @@ pub(crate) async fn investigate(
         run_agent_checked(
             investigator.as_ref(),
             &system,
-            &user,
+            &[&user],
             &prep.toolbox,
             &terminal,
             &prep.budget(

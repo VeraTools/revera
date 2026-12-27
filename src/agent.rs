@@ -142,7 +142,7 @@ pub async fn run_agent(
     run_agent_checked(
         client,
         system,
-        user,
+        &[user],
         toolbox,
         terminal_tool,
         budget,
@@ -181,10 +181,12 @@ pub(crate) const TERMINAL_GRACE: Duration = Duration::from_secs(20);
 /// the model once and it may resubmit; the second submission is final.
 /// Every provider request and tool batch is bounded by the remaining
 /// time budget, so a hung provider or tool cannot outlive the deadline.
+/// Each `user` part is its own message, so runs that start with the same
+/// parts can share a cached prefix.
 pub async fn run_agent_checked(
     client: &dyn ModelClient,
     system: &str,
-    user: &str,
+    user: &[&str],
     toolbox: &dyn AgentTools,
     terminal_tool: &ToolSpec,
     budget: &AgentBudget,
@@ -192,7 +194,8 @@ pub async fn run_agent_checked(
 ) -> Result<AgentRun, ProviderError> {
     let mut specs = toolbox.specs();
     let system = format!("{system}\n\n{}", tool_note(&specs));
-    let mut messages = vec![ChatMessage::system(system), ChatMessage::user(user)];
+    let mut messages = vec![ChatMessage::system(system)];
+    messages.extend(user.iter().map(|part| ChatMessage::user(*part)));
     specs.push(terminal_tool.clone());
     let mut tool_calls = 0u32;
     let mut nudged = false;

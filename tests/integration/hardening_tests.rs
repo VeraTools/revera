@@ -568,6 +568,92 @@ vera: {executable: "true", version: "1.4.1", backend: api}
     );
 }
 
+/// Validators of one file open with the same messages. The first gets its reply
+/// before the others ask, so they can read those messages from the cache.
+#[tokio::test]
+async fn validators_of_one_file_share_a_cached_opening() {
+    use std::time::{Duration, Instant};
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+    const REPLY: Duration = Duration::from_millis(600);
+    let arrivals: Arc<std::sync::Mutex<Vec<(Instant, serde_json::Value)>>> = Arc::default();
+    let server = MockServer::start().await;
+    let seen = arrivals.clone();
+    Mock::given(method("POST"))
+        .respond_with(move |request: &wiremock::Request| {
+            seen.lock()
+                .unwrap()
+                .push((Instant::now(), request.body_json().unwrap()));
+            ResponseTemplate::new(200)
+                .set_delay(REPLY)
+                .set_body_json(json!({"content": [{
+                    "type": "tool_use", "id": "t", "name": "submit_verdict",
+                    "input": {"validation_status": "rejected", "rationale": "no"},
+                }]}))
+        })
+        .mount(&server)
+        .await;
+    let mut cfg: revera::config::Config = serde_saphyr::from_str(&format!(
+        r#"
+models:
+  investigator: {{protocol: anthropic, model: claude, base_url: "{}", api_key_env: REVERA_TEST_KEY}}
+"#,
+        server.uri()
+    ))
+    .unwrap();
+    cfg.review.concurrency = 2;
+    let mut cands: Vec<Finding> = [("a.rs", 1), ("a.rs", 2), ("b.rs", 3)]
+        .into_iter()
+        .map(|(file, line)| {
+            serde_json::from_value(json!({
+                "defect_key": format!("k{line}"), "severity": "low", "file": file,
+                "start_line": line, "title": "t", "claim": "c", "trigger": "t", "impact": "i",
+            }))
+            .unwrap()
+        })
+        .collect();
+    let reason = revera::pipeline::validate::validate_candidates(
+        &cfg,
+        LedgerHandle::new(),
+        &Arc::new(tb()),
+        &Arc::new(DiffSet::default()),
+        &"intent ".repeat(800),
+        &mut cands,
+        "sys",
+        &revera::pipeline::validate::validator_terminal(),
+        "validator",
+        false,
+        Instant::now() + Duration::from_secs(60),
+        &revera::timing::Recorder::default(),
+        Instant::now(),
+        "baseline",
+        "validate",
+    )
+    .await;
+    assert_eq!(reason, None);
+
+    let arrivals = arrivals.lock().unwrap();
+    let find = |key: &str| {
+        let hit = |body: &serde_json::Value| body.to_string().contains(key);
+        arrivals.iter().find(|(_, body)| hit(body)).unwrap()
+    };
+    let (first, second, other) = (find("k1"), find("k2"), find("k3"));
+    assert_eq!(arrivals.len(), 3);
+    assert!(second.0 - first.0 >= REPLY);
+    assert!(
+        other.0 - first.0 < REPLY,
+        "a waiting validator must not hold a slot"
+    );
+
+    let blocks = |body: &serde_json::Value| body["messages"][0]["content"].clone();
+    let (a, b) = (blocks(&first.1), blocks(&second.1));
+    assert_eq!(a.as_array().unwrap().len(), 2);
+    assert_eq!(a[0], b[0]);
+    assert_ne!(a[1], b[1]);
+    assert_eq!(a[0]["cache_control"]["type"], "ephemeral");
+    // Anthropic allows at most four of these in a request.
+    assert_eq!(first.1.to_string().matches("cache_control").count(), 4);
+}
+
 #[test]
 fn terminal_text_has_no_control_sequences() {
     assert_eq!(

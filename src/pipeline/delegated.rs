@@ -128,7 +128,7 @@ async fn run_delegated_lane(
     check: crate::agent::TerminalCheck<'_>,
 ) -> Result<crate::agent::AgentRun, crate::provider::ProviderError> {
     let original = std::sync::OnceLock::new();
-    let mut run = run_agent_checked(client, system, user, tools, terminal, budget, &|args| {
+    let mut run = run_agent_checked(client, system, &[user], tools, terminal, budget, &|args| {
         check(args).inspect_err(|_| {
             original.get_or_init(|| args.clone());
         })
@@ -612,7 +612,7 @@ async fn delegated_candidates(
         run_agent_checked(
             lead2.as_ref(),
             &synth_system,
-            &synth_user,
+            &[&synth_user],
             &read_only_tb,
             &synth_terminal,
             &prep.budget(4, cfg.budget.agent_max_seconds),

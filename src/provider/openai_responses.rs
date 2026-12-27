@@ -3,7 +3,9 @@ use super::http::{
     capped_effort, detect_400_fallback, from_route_api_key, join_endpoint_url, parse_json_response,
     route_compat_key, route_headers,
 };
-use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
+use super::{
+    ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage, join_user_runs,
+};
 use crate::config::{ModelRoute, ReasoningEffort};
 use serde_json::{Value, json};
 
@@ -197,6 +199,15 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         tools: &[ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<HttpRequestSpec, ProviderError> {
+        let developer_role =
+            !attempt.drop_developer_role && takes_developer_role(&self.base, &self.route.model);
+        let joined;
+        let messages = if developer_role {
+            messages
+        } else {
+            joined = join_user_runs(messages);
+            &joined
+        };
         let (system, mut input, sent_provider_state) = to_input(
             messages,
             attempt.drop_provider_state || attempt.drop_reasoning_items,
@@ -208,9 +219,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
             attempt.sent_provider_state = input.iter().any(|item| item["type"] == "reasoning");
         }
         let system = system.join("\n\n");
-        attempt.sent_developer_role = !system.is_empty()
-            && !attempt.drop_developer_role
-            && takes_developer_role(&self.base, &self.route.model);
+        attempt.sent_developer_role = developer_role && !system.is_empty();
         if attempt.sent_developer_role {
             input.insert(
                 0,
@@ -293,7 +302,9 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         if status == 400 && attempt.sent_developer_role {
             let lower = body.to_ascii_lowercase();
             if lower.contains("role")
-                && (lower.contains("developer") || lower.contains("unexpected"))
+                && ["developer", "unexpected", "alternat"]
+                    .iter()
+                    .any(|word| lower.contains(word))
             {
                 attempt.drop_developer_role = true;
                 return Parse::RetrySameSlot("400: retrying without the developer role".into());

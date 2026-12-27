@@ -245,7 +245,7 @@ async fn malformed_terminal_gets_exactly_one_repair() {
     let r = run_agent_checked(
         &stub,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &budget(),
@@ -278,7 +278,7 @@ async fn second_malformed_submission_is_final() {
     let r = run_agent_checked(
         &stub,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &budget(),
@@ -319,7 +319,7 @@ async fn stalled_provider_is_cut_at_the_time_budget() {
     let r = run_agent_checked(
         &Hang,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &AgentBudget {
@@ -354,7 +354,7 @@ async fn bare_text_unrelated_json_is_not_a_submission() {
     let r = run_agent_checked(
         &stub,
         "s",
-        "u",
+        &["u"],
         &tb,
         &terminal_submit_findings_spec(),
         &budget(),

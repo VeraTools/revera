@@ -3,7 +3,9 @@ use super::http::{
     capped_effort, detect_400_fallback, from_route_api_key, join_endpoint_url, parse_json_response,
     route_compat_key, route_headers,
 };
-use super::{ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage};
+use super::{
+    ChatMessage, LedgerHandle, ProviderError, Role, ToolCall, ToolSpec, Usage, join_user_runs,
+};
 use crate::config::{ModelRoute, ReasoningEffort, ReasoningField};
 use serde_json::{Value, json};
 
@@ -139,7 +141,7 @@ impl ProtocolAdapter for OpenAiChatAdapter {
             None,
             "/chat/completions",
         );
-        let msgs: Vec<Value> = messages
+        let msgs: Vec<Value> = join_user_runs(messages)
             .iter()
             .map(|m| {
                 let mut v = json!({

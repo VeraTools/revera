@@ -324,6 +324,25 @@ impl LedgerHandle {
     }
 }
 
+/// Joins consecutive user messages, for servers whose chat templates require
+/// user and assistant turns to alternate.
+pub(crate) fn join_user_runs(messages: &[ChatMessage]) -> Vec<ChatMessage> {
+    let mut out: Vec<ChatMessage> = Vec::with_capacity(messages.len());
+    for m in messages {
+        if m.role == Role::User
+            && let Some(last) = out.last_mut()
+            && last.role == Role::User
+        {
+            let text = last.content.get_or_insert_default();
+            text.push_str("\n\n");
+            text.push_str(m.content.as_deref().unwrap_or_default());
+        } else {
+            out.push(m.clone());
+        }
+    }
+    out
+}
+
 #[async_trait::async_trait]
 pub trait ModelClient: Send + Sync {
     async fn complete(
