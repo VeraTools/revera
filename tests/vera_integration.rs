@@ -555,9 +555,9 @@ async fn failed_reranker_shutdown_is_a_configuration_error() {
 }
 
 #[cfg(unix)]
-/// Writes an executable test script from a child process. If the test process held
-/// the file open for writing, a child another test forks at that moment would
-/// inherit it, and running the script would fail with "Text file busy".
+/// Writes an executable test script from a child process. If the test process wrote
+/// it, a process started by another test at that moment could inherit the open file,
+/// and running the script would then fail with "Text file busy".
 fn write_script(path: &Path, body: impl AsRef<[u8]>) {
     use std::io::Write;
     let mut child = std::process::Command::new("sh")

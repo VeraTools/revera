@@ -1343,11 +1343,10 @@ mod tests {
         assert!(root.join(".vera/rebuilt").exists());
 
         std::fs::write(root.join(".vera/warm"), "keep").unwrap();
-        std::fs::write(
+        crate::fsutil::write_script(
             &exe,
             "#!/bin/sh\ncase $1 in\n  update) echo 'HTTP 429' >&2; exit 1;;\nesac\n",
-        )
-        .unwrap();
+        );
         assert!(client.ensure_index().await.is_err());
         assert!(root.join(".vera/warm").exists());
         assert!(super::VeraClient::cache_info_path(&root).exists());
