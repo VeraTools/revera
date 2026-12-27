@@ -838,6 +838,35 @@ async fn a_failed_run_keeps_earlier_findings_and_is_not_reused() {
                 .await;
         }
     };
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reused_review_still_lists_unchecked_changes() {
+    use wiremock::{Mock, MockServer, matchers::any};
+    let repo = two_commit_repo();
+    std::fs::write(repo.path().join("logo.bin"), [0u8, 159, 146, 150]).unwrap();
+    git(repo.path(), &["add", "logo.bin"]);
+    git(repo.path(), &["commit", "-q", "--amend", "--no-edit"]);
+    let server = MockServer::start().await;
+    Mock::given(any())
+        .respond_with(chat_reply(
+            "submit_findings",
+            serde_json::json!({"findings": [], "coverage": "x"}),
+        ))
+        .mount(&server)
+        .await;
+    let cfg = openai_cfg(&server.uri());
+    for reused in [false, true] {
+        let (code, report) = review_with_key(repo.path(), cfg.path(), false);
+        assert_eq!(code, Some(0), "{report}");
+        assert_eq!(report["stats"]["reused"], reused);
+        for text in [
+            &report["coverage_gaps"][0],
+            &report["plan"]["summary_markdown"],
+        ] {
+            assert!(text.as_str().unwrap().contains("logo.bin"), "{report}");
+        }
+    }
+}
+
     let findings = || {
         let text = std::fs::read(repo.path().join(".revera/state.json")).unwrap();
         serde_json::from_slice::<serde_json::Value>(&text).unwrap()

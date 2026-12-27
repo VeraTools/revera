@@ -420,6 +420,8 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             .filter(|c| c.severity >= cfg.review.inline_min_severity)
             .count();
         let lower: Vec<&Finding> = reused_summary_findings[..lower_len].iter().collect();
+        let mut coverage_gaps = policy_gaps;
+        coverage_gaps.extend(diff.opaque_changes());
         let summary = summary_markdown(&Summary {
             // counted in the headline; listed once, under their own heading
             findings: &reused_summary_findings,
@@ -430,6 +432,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             publish_uncertain: cfg.review.publish_uncertain,
             reused: true,
             carried_open,
+            coverage_gaps: &coverage_gaps,
             ..Default::default()
         });
         let rep = RunReport {
@@ -448,7 +451,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             },
             ledger: ledger_report(&ledger.0.lock().unwrap(), wall.elapsed().as_millis() as u64),
             publication: Default::default(),
-            coverage_gaps: vec![],
+            coverage_gaps,
             timing: timing.finish(wall),
             stats: RunStats {
                 reused: true,

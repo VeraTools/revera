@@ -662,9 +662,9 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
     }
     if !inp.reused {
         s.push_str(&format!("\nChecked: {}\n", public_text(inp.coverage)));
-        for g in inp.coverage_gaps {
-            s.push_str(&format!("- not checked: {}\n", public_line(g)));
-        }
+    }
+    for g in inp.coverage_gaps {
+        s.push_str(&format!("- not checked: {}\n", public_line(g)));
     }
     if let Some(n) = inp.note {
         s.push_str(&format!("\n_{}_\n", public_text(n)));
