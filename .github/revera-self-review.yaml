@@ -8,36 +8,32 @@ review:
 models:
   investigator:
     protocol: openai-responses
-    base_url: ${REVERA_MODEL_BASE_URL}
-    api_key_env: REVERA_MODEL_API_KEY
-    model: gpt-6.1-sol
-    max_output_tokens: 16000
-    temperature: 0.2
+    base_url: ${REVERA_FALLBACK_BASE_URL}
+    api_key_env: REVERA_FALLBACK_API_KEY
+    model: gpt-6.2-sol
+    max_output_tokens: 32000
     reasoning: high
     fallback:
-      - protocol: openai-responses
+      - protocol: anthropic
         base_url: ${REVERA_FALLBACK_BASE_URL}
         api_key_env: REVERA_FALLBACK_API_KEY
-        model: factory/gpt-6.1-sol
-        max_output_tokens: 16000
-        temperature: 0.2
-        reasoning: high
+        model: factory/claude-opus-5-6
+        max_output_tokens: 32000
+        reasoning: low
   validator:
-    protocol: openai-responses
-    base_url: ${REVERA_MODEL_BASE_URL}
-    api_key_env: REVERA_MODEL_API_KEY
-    model: gpt-6.1-sol
-    max_output_tokens: 16000
-    temperature: 0.2
-    reasoning: high
+    protocol: anthropic
+    base_url: ${REVERA_FALLBACK_BASE_URL}
+    api_key_env: REVERA_FALLBACK_API_KEY
+    model: factory/claude-haiku-5-5
+    max_output_tokens: 32000
+    reasoning: xhigh
     fallback:
       - protocol: openai-responses
         base_url: ${REVERA_FALLBACK_BASE_URL}
         api_key_env: REVERA_FALLBACK_API_KEY
-        model: factory/gpt-6.1-sol
-        max_output_tokens: 16000
-        temperature: 0.2
-        reasoning: high
+        model: gpt-6.3-astra
+        max_output_tokens: 32000
+        reasoning: medium
 vera:
   version: "3.1.0"
   backend: api
@@ -50,8 +46,10 @@ vera:
     api_key_env: REVERA_EMBEDDING_API_KEY
   reranker:
     base_url: ${REVERA_RERANKER_BASE_URL}
-    model: Qwen/Qwen3-Reranker-8B
+    model: cohere/rerank-5-pro
     api_key_env: REVERA_RERANKER_API_KEY
+    protocol: generic
+    candidates: 50
 budget:
   agent_max_tool_calls: 80
   agent_max_seconds: 900
