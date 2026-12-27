@@ -420,6 +420,34 @@ pub(super) async fn config(
     }
 }
 
+/// The model preset a review runs with, recorded on the job. The server default
+/// only fits the server's own configuration, so a repository's `revera.yaml`
+/// keeps its `models` unless the request names a preset.
+pub(super) async fn review_preset(
+    server: &Server,
+    job: &Job,
+    config: &crate::config::Config,
+    server_config: bool,
+) -> Result<Option<String>> {
+    let preset = match job.preset.as_deref() {
+        Some(name) => {
+            config.clone().apply_model_preset(name)?;
+            Some(name.to_owned())
+        }
+        // Named even when it is `primary`, so a re-run repeats these models after
+        // the default changes.
+        None if server_config && !config.model_presets.is_empty() => {
+            let active = server.dashboard.lock().await.active_preset(config);
+            Some(active.unwrap_or_else(|| crate::config::PRIMARY_MODELS.to_owned()))
+        }
+        None => None,
+    };
+    server
+        .patch_job(&job.id, |summary| summary.preset.clone_from(&preset))
+        .await?;
+    Ok(preset)
+}
+
 pub fn strip_state(summary: &str) -> String {
     let mut output = String::new();
     let mut rest = summary;
@@ -639,25 +667,9 @@ async fn execute_external(
         // Keep anonymous git subprocesses completely free of model/search credentials.
         let git_env = anonymous_env(&server.settings.data_dir, job.repo.id);
         let mut review_env = git_env.clone();
-        let routes = [&cfg.models.investigator, cfg.effective_validator()]
-            .into_iter()
-            .chain(cfg.models.lead.iter())
-            .chain(cfg.models.workers.iter().flatten())
-            .chain(cfg.models.scouts.iter().flatten().map(|scout| &scout.route));
         let names = dashboard::Dashboard::referenced(&yaml)
             .into_iter()
-            .chain(
-                routes
-                    .flat_map(|route| route.routes())
-                    .filter_map(|route| route.api_key_env.clone()),
-            )
-            .chain(
-                cfg.vera
-                    .embedding
-                    .iter()
-                    .chain(cfg.vera.reranker.iter())
-                    .map(|e| e.api_key_env.clone()),
-            )
+            .chain(cfg.credential_env_names())
             .chain(std::iter::once(cfg.web_search.api_key_env.clone()));
         for name in names {
             // Never allow reserved names, even if the operator referenced them.
@@ -749,6 +761,9 @@ async fn execute_external(
     }
     if let Some(profile) = job.mode.profile() {
         command.arg("--profile").arg(profile);
+    }
+    if let Some(preset) = review_preset(server, job, &cfg, true).await? {
+        command.arg("--model-preset").arg(preset);
     }
     review_playbook_snapshot(server, execution.report.parent().unwrap(), &mut command).await?;
     let exit = logged(&mut command, log).await?;
@@ -1051,6 +1066,10 @@ async fn execute(
                 command.arg("--force");
             }
             let mut effective_cfg = cfg.clone();
+            let preset = review_preset(server, job, &cfg, config_path == server.config).await?;
+            if let Some(preset) = preset {
+                command.arg("--model-preset").arg(preset);
+            }
             if let Some(profile) = job.mode.profile() {
                 command.arg("--profile").arg(profile);
                 if effective_cfg.apply_profile(profile).is_ok() {

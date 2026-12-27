@@ -1,5 +1,5 @@
 <script lang="ts">
-  let { slug }: { slug: string } = $props();
+  let { slug, presets = [] }: { slug: string; presets?: string[] } = $props();
 </script>
 
 <details class="data-disclosure mention-commands">
@@ -20,6 +20,14 @@
       <dt><code>@{slug} review standard</code></dt>
       <dd>Also accepts quick or deep after review</dd>
     </div>
+    {#if presets.length}<div>
+        <dt><code>@{slug} {presets[0]}</code> · <code>@{slug} review deep {presets[0]}</code></dt>
+        <dd>
+          Choose a model preset, alone or after a mode. Presets: {[...presets, 'primary'].join(
+            ', ',
+          )}
+        </dd>
+      </div>{/if}
     <div>
       <dt><code>@{slug} help</code></dt>
       <dd>List commands</dd>

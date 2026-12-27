@@ -364,6 +364,7 @@ impl Seen {
                 trigger: "reconcile".into(),
                 comment: None,
                 mode: Mode::Standard,
+                preset: None,
                 repo: repo.clone(),
                 kind: Kind::Index,
             });
@@ -384,6 +385,7 @@ impl Seen {
                     trigger: "auto".into(),
                     comment: None,
                     mode: preferences.mode(&repo.full_name),
+                    preset: None,
                     repo: repo.clone(),
                     kind: Kind::Review {
                         number,

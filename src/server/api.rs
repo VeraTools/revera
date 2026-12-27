@@ -103,6 +103,7 @@ pub fn router(server: Arc<Server>) -> Router<Arc<Server>> {
         .route("/api/secrets/{name}", put(secret).delete(delete_secret))
         .route("/api/settings/test", post(test))
         .route("/api/settings/models", post(models))
+        .route("/api/model-presets", get(model_presets))
         .merge(super::external::router())
         .merge(super::fixes::router())
         .merge(super::guidance::router())
@@ -510,7 +511,7 @@ async fn overview(State(server): State<Arc<Server>>) -> ApiResult {
         yaml.as_deref(),
         &server.session_key,
     )?;
-    let config = yaml.and_then(|yaml| dashboard.parse(&yaml).ok());
+    let config = yaml.and_then(|yaml| dashboard.parse_active(&yaml).ok());
     let models: Vec<_> = config
         .as_ref()
         .into_iter()
@@ -1135,16 +1136,21 @@ async fn active(server: &Server, repo: &Repo) -> Result<(), Error> {
 #[serde(deny_unknown_fields)]
 struct ReviewRequest {
     mode: Option<Mode>,
+    preset: Option<String>,
 }
 async fn submit_review(
     server: &Server,
     repo: Repo,
     number: u64,
     trigger: &str,
-    mode: Option<Mode>,
+    request: ReviewRequest,
 ) -> ApiResult {
     active(server, &repo).await?;
-    let mode = mode.unwrap_or(
+    server
+        .check_preset(request.preset.as_deref())
+        .await
+        .map_err(invalid)?;
+    let mode = request.mode.unwrap_or(
         server
             .dashboard
             .lock()
@@ -1171,6 +1177,7 @@ async fn submit_review(
         trigger,
     );
     job.mode = mode;
+    job.preset = request.preset;
     let id = super::pulls::enqueue_review(server, job, &admission).await?;
     Ok(output(json!({"id": id})))
 }
@@ -1180,21 +1187,22 @@ async fn rerun(
     input: Option<Json<ReviewRequest>>,
 ) -> ApiResult {
     let job = summary(&server, &id).await?;
+    let request = input.map(|v| v.0).unwrap_or_default();
     let number = job
         .pr
         .ok_or_else(|| Error(StatusCode::CONFLICT, "not a review job".into()))?;
     // External reruns re-resolve current public metadata, including force-pushed heads.
     if job.source == super::events::Source::External {
         let url = job.pr_url.as_deref().ok_or_else(missing)?;
-        let mode = input.and_then(|v| v.0.mode).unwrap_or(job.mode);
-        return super::external::submit(&server, url, mode, "rerun")
+        let mode = request.mode.unwrap_or(job.mode);
+        return super::external::submit(&server, url, mode, request.preset, "rerun")
             .await
             .map(output)
             .map_err(|error| Error(error.status, error.message));
     }
     let (owner, name) = job.repo.split_once('/').ok_or_else(missing)?;
     let (_app, repo) = server.installed_repo(owner, name).await?;
-    submit_review(&server, repo, number, "rerun", input.and_then(|v| v.0.mode)).await
+    submit_review(&server, repo, number, "rerun", request).await
 }
 async fn cancel(State(server): State<Arc<Server>>, Path(id): Path<String>) -> ApiResult {
     let job = summary(&server, &id).await?;
@@ -1539,7 +1547,7 @@ async fn review(
         repo,
         number,
         "manual",
-        input.and_then(|v| v.0.mode),
+        input.map(|v| v.0).unwrap_or_default(),
     )
     .await
 }
@@ -1576,7 +1584,7 @@ struct Yaml {
 }
 async fn config(State(server): State<Arc<Server>>, Json(input): Json<Yaml>) -> ApiResult {
     let mut dashboard = server.dashboard.lock().await;
-    dashboard.validate(&input.yaml).map_err(invalid)?;
+    dashboard.validate_all(&input.yaml).map_err(invalid)?;
     let first = server.config_yaml()?.is_none();
     crate::fsutil::write_output(
         &server.settings.data_dir,
@@ -1612,6 +1620,8 @@ struct ServerSettingsInput {
     revoked_owner_ids: std::collections::BTreeSet<u64>,
     default_trigger: Option<dashboard::Trigger>,
     default_mode: Option<dashboard::Mode>,
+    #[serde(deserialize_with = "nullable")]
+    default_preset: Option<Option<String>>,
     default_enabled: Option<bool>,
     repos: Option<std::collections::BTreeMap<String, dashboard::RepoPreference>>,
     review_drafts: Option<bool>,
@@ -1646,6 +1656,14 @@ async fn server_settings(
             "administrator logins must not be blank".into(),
         ));
     }
+    if let Some(preset) = &payload.default_preset
+        && *preset != server.dashboard.lock().await.preferences.default_preset
+    {
+        server
+            .check_preset(preset.as_deref())
+            .await
+            .map_err(invalid)?;
+    }
     if let Some(repos) = &mut payload.repos {
         for (name, settings) in repos {
             let value = json!({"id": 1, "full_name": name});
@@ -1678,6 +1696,10 @@ async fn server_settings(
         revoked_owner_ids: previous.revoked_owner_ids.clone(),
         default_trigger,
         default_mode: payload.default_mode.unwrap_or(previous.default_mode),
+        default_preset: payload
+            .default_preset
+            .unwrap_or_else(|| previous.default_preset.clone())
+            .filter(|name| name != crate::config::PRIMARY_MODELS),
         repos: payload.repos.unwrap_or_else(|| previous.repos.clone()),
         review_drafts: payload.review_drafts.unwrap_or(previous.review_drafts),
         index_on_push: payload.index_on_push.unwrap_or(previous.index_on_push),
@@ -1736,7 +1758,20 @@ async fn server_settings(
     }
     dashboard::write_preferences(&server.settings.data_dir, &input)?;
     dashboard.preferences = input;
+    let default_changed = dashboard.preferences.default_preset != previous.default_preset;
+    if default_changed {
+        // Connection tests cover the default models, so they start over.
+        let yaml = server.config_yaml()?;
+        dashboard.sync_health(
+            &server.settings.data_dir,
+            yaml.as_deref(),
+            &server.session_key,
+        )?;
+    }
     drop(dashboard);
+    if default_changed {
+        *server.stage_cache.lock().await = None;
+    }
     if !removed.is_empty() || !added.is_empty() {
         let app = server.setup.lock().await.app.clone();
         if let Some(app) = app {
@@ -1819,10 +1854,27 @@ async fn delete_secret(State(server): State<Arc<Server>>, Path(name): Path<Strin
     change_secret(&server, name, None).await
 }
 
+/// Preset names for review menus; empty when the configuration has none.
+async fn model_presets(State(server): State<Arc<Server>>) -> Json<Value> {
+    let presets = server.model_presets().await;
+    let default = server
+        .dashboard
+        .lock()
+        .await
+        .preferences
+        .default_preset
+        .clone()
+        .filter(|name| presets.contains(name))
+        .unwrap_or_else(|| crate::config::PRIMARY_MODELS.into());
+    output(json!({"presets": presets, "default": default}))
+}
+
 #[derive(Deserialize)]
 struct Role {
     role: String,
     fallback: Option<usize>,
+    /// Model preset to use; `None` follows the server's default.
+    preset: Option<String>,
 }
 enum Probe {
     Model(crate::config::ModelRoute, String),
@@ -1921,6 +1973,7 @@ pub(super) async fn test_untested(server: &Server) {
         let role = Role {
             role: role.into(),
             fallback: None,
+            preset: None,
         };
         if let Err(Error(_, error)) = run_test(server, role).await {
             tracing::warn!("automatic model test: {error}");
@@ -1937,6 +1990,19 @@ fn required_roles(config: &crate::config::Config) -> Vec<&'static str> {
         roles.push("embedding");
     }
     roles
+}
+
+fn selected_models(
+    dashboard: &Dashboard,
+    yaml: &str,
+    preset: Option<&str>,
+) -> Result<crate::config::Config> {
+    let Some(preset) = preset else {
+        return dashboard.parse_active(yaml);
+    };
+    let mut config = dashboard.parse(yaml)?;
+    config.apply_model_preset(preset)?;
+    Ok(config)
 }
 
 async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
@@ -1956,7 +2022,7 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
         ));
     }
     let start = Instant::now();
-    let (generation, model, started, prepared) = {
+    let (generation, model, started, prepared, in_use) = {
         let mut dashboard = server.dashboard.lock().await;
         let yaml = server.config_yaml()?;
         dashboard.sync_health(
@@ -1964,9 +2030,19 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
             yaml.as_deref(),
             &server.session_key,
         )?;
+        // Health describes the models reviews use by default, so testing any
+        // other preset must not change it. Embeddings are not part of a preset.
+        let in_use = input.role == "embedding"
+            || input.preset.as_deref().is_none_or(|preset| {
+                let default = yaml
+                    .as_deref()
+                    .and_then(|yaml| dashboard.parse(yaml).ok())
+                    .and_then(|config| dashboard.active_preset(&config));
+                preset == default.as_deref().unwrap_or(crate::config::PRIMARY_MODELS)
+            });
         let config = yaml
             .context("models are not configured yet")
-            .and_then(|yaml| dashboard.parse(&yaml));
+            .and_then(|yaml| selected_models(&dashboard, &yaml, input.preset.as_deref()));
         let config = if let Some(index) = input.fallback {
             let mut config = config.map_err(invalid)?;
             config.check_trust(true).map_err(invalid)?;
@@ -2010,7 +2086,7 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
         };
         let prepared = config.and_then(|config| probe(&config, &dashboard, probe_role));
         let mut roles = Vec::new();
-        if input.fallback.is_none() {
+        if input.fallback.is_none() && in_use {
             roles.push(input.role.clone());
             if input.role == "investigator" && inherited {
                 roles.push("validator".into());
@@ -2024,7 +2100,13 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
                 (role, *seq)
             })
             .collect();
-        (dashboard.health_generation, model, started, prepared)
+        (
+            dashboard.health_generation,
+            model,
+            started,
+            prepared,
+            in_use,
+        )
     };
     let result = match prepared {
         Ok(probe) => tokio::time::timeout(Duration::from_secs(60), probe.test()).await,
@@ -2046,7 +2128,7 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
         }
     };
     // Optional fallback probes never replace primary health or complete setup.
-    if input.fallback.is_some() {
+    if input.fallback.is_some() || !in_use {
         return Ok(value);
     }
     let mut health = value.clone();
@@ -2082,7 +2164,9 @@ async fn run_test(server: &Server, input: Role) -> Result<Value, Error> {
 async fn models(State(server): State<Arc<Server>>, Json(input): Json<Role>) -> ApiResult {
     let prepared = {
         let dashboard = server.dashboard.lock().await;
-        let config = dashboard.parse(&std::fs::read_to_string(&server.config)?)?;
+        let yaml = std::fs::read_to_string(&server.config)?;
+        let config =
+            selected_models(&dashboard, &yaml, input.preset.as_deref()).map_err(invalid)?;
         probe(&config, &dashboard, &input.role).map_err(invalid)?
     };
     let models = prepared.models().await.map_err(invalid)?;

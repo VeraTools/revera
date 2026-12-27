@@ -60,6 +60,15 @@ models:
 #   max_searches_per_review: 4
 #   max_reads_per_review: 4
 
+# Named alternatives to `models`. Select one with --model-preset, the Action's
+# model-preset input, or a comment such as "@your-app strong".
+# model_presets:
+#   strong:
+#     investigator:
+#       protocol: anthropic
+#       api_key_env: ANTHROPIC_API_KEY
+#       model: your-stronger-model
+
 # Built-in quick/deep profiles need no YAML. Use --profile quick or --profile deep
 # in the CLI, the Action's profile input, or the GitHub App's review mode.
 # They keep validation on; deep also switches baseline to a five-lane panel.

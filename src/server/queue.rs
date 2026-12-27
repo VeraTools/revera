@@ -131,6 +131,7 @@ impl Queue {
             trigger: "webhook".into(),
             comment: None,
             mode: super::dashboard::Mode::Standard,
+            preset: None,
             repo,
             kind: Kind::Remove,
         });

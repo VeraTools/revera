@@ -15,7 +15,7 @@ in `settings.json`, not YAML review settings.
 
 Setup guides: [GitHub App](server.md), [Action](action.md), [local CLI](cli.md).
 
-**YAML keys:** [`models`](#models) · [`review`](#review) · [`budget`](#budget) · [`vera`](#vera) · [`web_search`](#web_search) · [`github`](#github) · [`profiles`](#profiles)
+**YAML keys:** [`models`](#models) · [`model_presets`](#model_presets) · [`review`](#review) · [`budget`](#budget) · [`vera`](#vera) · [`web_search`](#web_search) · [`github`](#github) · [`profiles`](#profiles)
 **Playbook, trust & interfaces:** [Reviewer playbook](#reviewer-playbook) · [Event mode trust](#event-mode-trust) · [Command line](#command-line) · [Action inputs](#action-inputs)
 
 The smallest valid file is one investigator route:
@@ -169,6 +169,39 @@ needs `cache: false` on that route. Cache hints do not affect the review fingerp
 alone does not invalidate a completed review. Where providers report them,
 cached-prompt and cache-write token usage is recorded in the run ledger,
 both per route and in the totals.
+
+## `model_presets`
+
+Save more than one set of models and choose between them per review. A common
+setup keeps an inexpensive set in `models` and a stronger one for important
+pull requests:
+
+```yaml
+models:
+  investigator: { protocol: openai-responses, base_url: https://api.openai.com/v1, api_key_env: OPENAI_API_KEY, model: your-everyday-model }
+model_presets:
+  strong:
+    investigator: { protocol: anthropic, api_key_env: ANTHROPIC_API_KEY, model: your-stronger-model }
+```
+
+Each entry has the same fields as `models` and replaces the whole block,
+including the validator, fallbacks and fix models. Nothing is merged from `models`. Presets change
+only the models; combine them freely with [profiles](#profiles).
+
+- **CLI:** `revera review --model-preset strong`. `revera doctor --model-preset strong` checks it.
+- **Action:** the `model-preset` input.
+- **GitHub App:** comment `@<app-slug> strong`, pick it in the dashboard, or make it the
+  default for reviews. See [model presets in the App](server.md#model-presets).
+
+`primary` always means the `models` block. Names use 1 to 32 lowercase letters, digits and
+hyphens, and cannot be a word that is already a command: `primary`, `review`, `quick`,
+`standard`, `deep`, `fix`, `help`, `all`, `status` or `cancel`.
+
+A review needs only the keys of the selected models. The App checks every preset's keys when you
+save the configuration. As elsewhere, every `${VAR}` in the file must be set, including those in
+presets you don't use. Reviewing the same commit
+with a preset that uses different models or settings runs a new review. Presets that differ only
+in API keys or header values count as the same review; use `--force` to run it again.
 
 ## `review`
 
@@ -526,10 +559,10 @@ the built-in deep profile still turns an effective baseline into a panel.
 The [CLI guide](cli.md) covers installation and the first local review.
 
 ```sh
-revera review --repo <path> --base <rev> [--head <rev>] [--config <file>] [--profile <name>] [--guidance off|review|agents|skills] [--notes-file <file>] [--playbook-dir <dir>] [--strategy <s>] [--publish dry-run|comment] [--out <report.json>] [--force]
+revera review --repo <path> --base <rev> [--head <rev>] [--config <file>] [--profile <name>] [--model-preset <name>] [--guidance off|review|agents|skills] [--notes-file <file>] [--playbook-dir <dir>] [--strategy <s>] [--publish dry-run|comment] [--out <report.json>] [--force]
 revera review --event "$GITHUB_EVENT_PATH" [--config <file>] --publish comment
 revera serve --public-url <https-url> [--data-dir <dir>] [--config <file>] [--listen <addr>] [--concurrency <n>] [--reconcile-minutes <m>]
-revera doctor [--config <file>] [--profile <name>] [--strategy <s>] [--publish dry-run|comment]
+revera doctor [--config <file>] [--profile <name>] [--model-preset <name>] [--strategy <s>] [--publish dry-run|comment]
 revera index [--repo <path>] [--config <file>] [--profile <name>]
 revera cache-key [--repo <path>] [--config <file>] [--profile <name>] [--event <file>]
 revera cache-info [--repo <path>]

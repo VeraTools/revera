@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { presetLabel } from '#lib/presets.svelte';
   import type { PullDetail, JobSummary } from '../types';
   import { canFix } from '../pulls';
   import { relative } from '../time';
@@ -14,9 +15,9 @@
   <li>
     <a href={`/reviews/${encodeURIComponent(job.id)}`} class="history-link">
       <Status status={job.status} /><span class="history-meta">
-        {job.kind === 'review' ? `${job.mode} review` : 'Index'} · {triggerLabel(job.trigger)} · {relative(
-          job.finished_at || job.queued_at,
-        )}
+        {job.kind === 'review'
+          ? `${job.mode} review${job.preset ? ` · ${presetLabel(job.preset)}` : ''}`
+          : 'Index'} · {triggerLabel(job.trigger)} · {relative(job.finished_at || job.queued_at)}
       </span>
     </a>
   </li>

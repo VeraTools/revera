@@ -380,7 +380,13 @@ interface Context {
   jobs: JobSummary[];
   repos: Repository[];
   fixes: (repo: string, number: number) => Promise<FixSummary[]>;
-  enqueue: (repo: string, pr?: number, mode?: ReviewMode | null) => JobSummary;
+  enqueue: (
+    repo: string,
+    pr?: number,
+    mode?: ReviewMode | null,
+    trigger?: JobSummary['trigger'],
+    preset?: string | null,
+  ) => JobSummary;
 }
 let refreshedAt = ago(4);
 export async function mockPullRequest(
@@ -425,7 +431,15 @@ export async function mockPullRequest(
   if (match![4] && method === 'POST')
     return {
       handled: true,
-      value: { id: context.enqueue(pull.repo, pull.number, body?.mode as ReviewMode | null).id },
+      value: {
+        id: context.enqueue(
+          pull.repo,
+          pull.number,
+          body?.mode as ReviewMode | null,
+          'manual',
+          body?.preset as string,
+        ).id,
+      },
     };
   const history = context.jobs.filter(
     (job) => job.source === 'installed' && job.repo === pull.repo && job.pr === pull.number,

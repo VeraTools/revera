@@ -418,7 +418,7 @@ export async function checkFixes({ open, choose, edit, savedConfig }) {
       const test = api.test;
       window.fixTests = [];
       api.test = (...args) => {
-        window.fixTests.push(args);
+        window.fixTests.push(args.filter((arg) => arg !== undefined));
         return test(...args);
       };
       return api.fixSettings();

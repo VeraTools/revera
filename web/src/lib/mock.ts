@@ -498,12 +498,25 @@ function references() {
       settings.secrets.push({ name, source: 'missing', environment: false });
 }
 let jobSequence = 0;
+function defaultPreset() {
+  const presets = parseDocument(settings.yaml).toJS()?.model_presets ?? {};
+  const name = settings.server.default_preset;
+  if (name && name in presets) return name;
+  return Object.keys(presets).length ? 'primary' : undefined;
+}
+function checkPreset(preset?: string | null) {
+  const presets = parseDocument(settings.yaml).toJS()?.model_presets ?? {};
+  if (preset && preset !== 'primary' && !(preset in presets))
+    throw new Error(`Unknown model preset "${preset}".`);
+}
 function enqueue(
   repo: string,
   pr?: number,
   mode?: ReviewMode | null,
   trigger: JobSummary['trigger'] = 'manual',
+  preset?: string | null,
 ) {
+  checkPreset(preset);
   const repository = repos.find((item) => item.full_name === repo);
   if (repository?.trigger === 'off') throw new Error('Reviews are off for this repository.');
   const job: JobSummary = {
@@ -516,6 +529,7 @@ function enqueue(
     kind: pr ? 'review' : 'index',
     trigger,
     mode: mode || repository?.mode || settings.server.default_mode,
+    preset: pr ? preset || defaultPreset() : undefined,
     status: 'queued',
     findings: { total: 0, high: 0, medium: 0, low: 0 },
     queued_at: ago(0),
@@ -542,7 +556,13 @@ function externalTarget(url: string) {
     throw new Error('Use https://github.com/OWNER/REPO/pull/NUMBER');
   return { repo: match[1], number: Number(match[2]) };
 }
-function externalEnqueue(url: string, mode: ReviewMode, trigger: JobSummary['trigger'] = 'manual') {
+function externalEnqueue(
+  url: string,
+  mode: ReviewMode,
+  trigger: JobSummary['trigger'] = 'manual',
+  preset?: string | null,
+) {
+  checkPreset(preset);
   const target = externalTarget(url);
   const job: JobSummary = {
     id: `external-${++jobSequence}`,
@@ -555,6 +575,7 @@ function externalEnqueue(url: string, mode: ReviewMode, trigger: JobSummary['tri
     kind: 'review',
     trigger,
     mode,
+    preset: preset || defaultPreset(),
     status: 'queued',
     pr_url: url,
     head_sha: 'a'.repeat(40),
@@ -583,7 +604,14 @@ async function externalRequest(
       incomplete: false,
     };
   } else if (path === '/api/external/reviews') {
-    value = { id: externalEnqueue(String(data?.url), data?.mode as ReviewMode).id };
+    value = {
+      id: externalEnqueue(
+        String(data?.url),
+        data?.mode as ReviewMode,
+        'manual',
+        data?.preset as string,
+      ).id,
+    };
   } else if (path === '/api/external/tracking') {
     if (method === 'POST') {
       if (!settings.server.external.tracking_enabled)
@@ -798,9 +826,22 @@ export async function mockRequest(path: string, method: string, body?: unknown):
     if (jobMatch[2] === 'rerun') {
       if (job.source === 'external')
         return {
-          id: externalEnqueue(job.pr_url!, (data?.mode as ReviewMode) || job.mode, 'rerun').id,
+          id: externalEnqueue(
+            job.pr_url!,
+            (data?.mode as ReviewMode) || job.mode,
+            'rerun',
+            data?.preset as string,
+          ).id,
         };
-      return { id: enqueue(job.repo, job.pr, data?.mode as ReviewMode | null, 'rerun').id };
+      return {
+        id: enqueue(
+          job.repo,
+          job.pr,
+          data?.mode as ReviewMode | null,
+          'rerun',
+          data?.preset as string,
+        ).id,
+      };
     }
     if (jobMatch[2] === 'cancel') {
       job.status = 'cancelled';
@@ -1004,7 +1045,15 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
       return;
     }
     if (repoMatch[4]) {
-      return { id: enqueue(name, Number(repoMatch[4]), data?.mode as ReviewMode | null).id };
+      return {
+        id: enqueue(
+          name,
+          Number(repoMatch[4]),
+          data?.mode as ReviewMode | null,
+          'manual',
+          data?.preset as string,
+        ).id,
+      };
     }
     if (repoMatch[3] === 'pulls')
       return [
@@ -1073,14 +1122,27 @@ _Timing: total 182s · index 0.1s · lanes 112s · validation 68s (p50 16s, p95 
   if (url.pathname === '/api/settings/test') {
     if (data?.fallback !== undefined) {
       const doc = parseDocument(settings.yaml);
+      const block =
+        data.preset && data.preset !== 'primary' ? ['model_presets', data.preset] : ['models'];
       const role =
-        data.role === 'validator' && !doc.hasIn(['models', 'validator'])
+        data.role === 'validator' && !doc.hasIn([...block, 'validator'])
           ? 'investigator'
           : String(data.role);
-      if (!doc.hasIn(['models', role, 'fallback', Number(data.fallback)]))
+      if (!doc.hasIn([...block, role, 'fallback', Number(data.fallback)]))
         throw new Error('Fallback model index is out of range.');
-    } else if (data?.role === 'investigator' || data?.role === 'validator') stage = 'done';
+    } else if (
+      (data?.role === 'investigator' || data?.role === 'validator') &&
+      (!data.preset || data.preset === (defaultPreset() ?? 'primary'))
+    )
+      stage = 'done';
     return { ok: true, latency_ms: 342 };
+  }
+  if (url.pathname === '/api/model-presets') {
+    const names = Object.keys(parseDocument(settings.yaml).toJS()?.model_presets ?? {});
+    return {
+      presets: names.length ? [...names, 'primary'] : [],
+      default: defaultPreset() ?? 'primary',
+    };
   }
   if (url.pathname === '/api/settings/models')
     return { models: ['model-large', 'model-small', 'model-alternative'] };

@@ -111,6 +111,7 @@ async fn external_resolve_private_missing_closed_and_size_cap_never_write() {
             &server,
             "https://github.com/community/project/pull/7",
             dashboard::Mode::Quick,
+            None,
             "manual",
         )
         .await
@@ -467,6 +468,7 @@ async fn external_rate_limits_back_off_and_persist() {
                 &server,
                 "https://github.com/community/project/pull/7",
                 dashboard::Mode::Standard,
+                None,
                 "manual",
             )
             .await
@@ -494,6 +496,7 @@ async fn external_rate_limits_back_off_and_persist() {
             &server,
             "https://github.com/community/project/pull/7",
             dashboard::Mode::Standard,
+            None,
             "manual",
         )
         .await
@@ -567,9 +570,15 @@ async fn external_hourly_and_tracking_caps_persist_and_retry_without_losing_head
     server.external.lock().await.tracked.clear();
     assert_eq!(request().send().await.unwrap().status(), 200);
     // A manual review consumes the shared external admission allowance.
-    external::submit(&server, &selection.url, dashboard::Mode::Quick, "manual")
-        .await
-        .unwrap();
+    external::submit(
+        &server,
+        &selection.url,
+        dashboard::Mode::Quick,
+        None,
+        "manual",
+    )
+    .await
+    .unwrap();
     let response = client
         .post(format!("{url}/api/external/reviews"))
         .header("Cookie", &cookie)
@@ -865,7 +874,7 @@ async fn external_unconfigured_and_rejected_admissions_preserve_quota_and_retry_
     assert_eq!(store.tracked[&item.url].head_sha, "a".repeat(40));
     assert_eq!(store.admissions.len(), 1);
     server.stopping.send_replace(true);
-    let result = external::submit(&server, &item.url, dashboard::Mode::Quick, "manual").await;
+    let result = external::submit(&server, &item.url, dashboard::Mode::Quick, None, "manual").await;
     assert!(result.is_err());
     assert_eq!(
         external::Store::load(data.path()).unwrap().admissions.len(),

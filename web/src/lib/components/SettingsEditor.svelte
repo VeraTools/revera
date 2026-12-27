@@ -27,6 +27,8 @@
   import FallbackModels from './FallbackModels.svelte';
   import WebSearchFields from './WebSearchFields.svelte';
   import MentionCommands from './MentionCommands.svelte';
+  import ModelPresets from './ModelPresets.svelte';
+  import { loadModelPresets, presetLabel, primary } from '#lib/presets.svelte';
   import FixSettings from './FixSettings.svelte';
   import ExternalSettings from './ExternalSettings.svelte';
   import { validFixLimits } from '../fix-policy';
@@ -102,6 +104,7 @@
       allowed_owners: [...data.allowed_owners],
       default_trigger: data.default_trigger,
       default_mode: data.default_mode,
+      default_preset: data.default_preset ?? null,
       review_drafts: data.review_drafts,
       index_on_push: data.index_on_push,
       skip_authors: [...data.skip_authors],
@@ -193,7 +196,10 @@
         configSaved = true;
       }
       if (saveServer) {
-        await api.saveServer(pendingServer);
+        // Another tab may have changed the default since this one loaded.
+        const { default_preset, ...others } = pendingServer;
+        const changed = default_preset !== JSON.parse(savedServer).default_preset;
+        await api.saveServer(changed ? pendingServer : others);
         savedServer = pendingServerJson;
       }
       if (saveFixes && pendingFixes) {
@@ -204,6 +210,7 @@
       const latest = await api.settings();
       secrets = latest.secrets;
       envAllowedOwners = latest.env_allowed_owners ?? envAllowedOwners;
+      void loadModelPresets();
       message = 'Settings saved.';
     } catch (cause) {
       const partialSave =
@@ -217,6 +224,7 @@
   }
   function discard() {
     config?.replace(savedYaml);
+    tests = {};
     separateValidator = config?.has(['models', 'validator']) || false;
     server = JSON.parse(savedServer) as ServerSettingsUpdate;
     if (fixSettings) fixSettings.fixes = JSON.parse(savedFixes);
@@ -259,7 +267,7 @@
     busy = role;
     error = '';
     try {
-      tests[role] = await api.test(role);
+      tests[role] = await api.test(role, undefined, presetName());
     } catch (cause) {
       error = errorMessage(cause);
     } finally {
@@ -270,8 +278,10 @@
     busy = role;
     error = '';
     try {
-      modelLists[role] = (await api.models(role)).models;
-      if (!modelLists[role]?.length)
+      const lists = modelLists;
+      const found = (await api.models(role, presetName())).models;
+      lists[role] = found;
+      if (!found.length)
         message = 'This endpoint did not return a model list. Enter the model name manually.';
     } catch (cause) {
       error = errorMessage(cause);
@@ -288,6 +298,14 @@
   }
   function keySource(name: string) {
     return secrets.find((secret) => secret.name === name)?.source || 'missing';
+  }
+  // Presets only need naming in requests once there is more than one choice.
+  const presetName = () => (config?.presets().length ? config.preset || primary : undefined);
+  function editPreset(name: string) {
+    config!.selectPreset(name);
+    separateValidator = config!.has(['models', 'validator']);
+    tests = {};
+    modelLists = {};
   }
   function setSeparateValidator(enabled: boolean) {
     separateValidator = enabled;
@@ -396,71 +414,77 @@
           </p>
         </div>
       </div>
-      <div class="model-grid">
-        {#each modelRoles as model}
-          {const role = $derived(model.role)}
-          <section class="model-card" aria-label={role}>
-            <div class="model-card-header">
-              <h3>
-                {model.label}
-                {#if role === 'validator' && validatorInherits}<span
-                    class="badge"
-                    style="margin-left: 8px"
-                  >
-                    Inherits investigator
-                  </span>{/if}
-              </h3>
-              <p>
-                {model.description}
-              </p>
-              {#if role === 'validator'}
-                <div class="toggle-row">
-                  <div>
-                    <h3>Use a different validator</h3>
-                    <p>Otherwise, the same model is called in a fresh context.</p>
+      <ModelPresets
+        {config}
+        selected={server.default_preset}
+        onselect={editPreset}
+        onselectdefault={(name) => (server!.default_preset = name)}
+      />
+      {#key config.preset}<div class="model-grid">
+          {#each modelRoles as model}
+            {const role = $derived(model.role)}
+            <section class="model-card" aria-label={role}>
+              <div class="model-card-header">
+                <h3>
+                  {model.label}
+                  {#if role === 'validator' && validatorInherits}<span
+                      class="badge"
+                      style="margin-left: 8px"
+                    >
+                      Inherits investigator
+                    </span>{/if}
+                </h3>
+                <p>
+                  {model.description}
+                </p>
+                {#if role === 'validator'}
+                  <div class="toggle-row">
+                    <div>
+                      <h3>Use a different validator</h3>
+                      <p>Otherwise, the same model is called in a fresh context.</p>
+                    </div>
+                    <Toggle
+                      checked={separateValidator}
+                      label="Use a different validator model"
+                      onchange={setSeparateValidator}
+                    />
                   </div>
-                  <Toggle
-                    checked={separateValidator}
-                    label="Use a different validator model"
-                    onchange={setSeparateValidator}
-                  />
-                </div>
-              {/if}
-            </div>
-            {#if role !== 'validator' || separateValidator}
-              <ModelFields
-                {config}
-                {role}
-                {secrets}
-                {setKey}
-                removeKey={removeSecret}
-                models={modelLists[role] || []}
-                discover={() => void discover(role)}
-                listDisabled={dirty || !!busy}
-              />
-              <div class="model-footer">
-                <button
-                  class="button small"
-                  disabled={dirty || !!busy}
-                  onclick={() => void test(role)}
-                >
-                  {busy === role ? 'Testing…' : 'Test connection'}
-                </button>{#if tests[role]}<Status
-                    status={tests[role]!.ok ? 'complete' : 'failed'}
-                    label={connectionLabel(role)}
-                  />{/if}
+                {/if}
               </div>
-              <FallbackModels
-                {config}
-                {role}
-                {secrets}
-                {setKey}
-                removeKey={removeSecret}
-                disabled={dirty || !!busy}
-              />
-            {/if}
-          </section>{/each}
-      </div>
+              {#if role !== 'validator' || separateValidator}
+                <ModelFields
+                  {config}
+                  {role}
+                  {secrets}
+                  {setKey}
+                  removeKey={removeSecret}
+                  models={modelLists[role] || []}
+                  discover={() => void discover(role)}
+                  listDisabled={dirty || !!busy}
+                />
+                <div class="model-footer">
+                  <button
+                    class="button small"
+                    disabled={dirty || !!busy}
+                    onclick={() => void test(role)}
+                  >
+                    {busy === role ? 'Testing…' : 'Test connection'}
+                  </button>{#if tests[role]}<Status
+                      status={tests[role]!.ok ? 'complete' : 'failed'}
+                      label={connectionLabel(role)}
+                    />{/if}
+                </div>
+                <FallbackModels
+                  {config}
+                  {role}
+                  {secrets}
+                  {setKey}
+                  removeKey={removeSecret}
+                  disabled={dirty || !!busy}
+                />
+              {/if}
+            </section>{/each}
+        </div>{/key}
       <p class="helper" style="margin-top: 16px">
         Tests and model lists use saved settings. Save changes first.
       </p>
@@ -492,6 +516,13 @@
       </section>
     </Tabs.Content>
     <Tabs.Content value="fixes">
+      {#if config.presets().length}<p class="helper">
+          Fix model routes below belong to the {presetLabel(config.preset || primary)} models. Choose
+          which models to edit on the
+          <button type="button" class="text-link" onclick={() => selectTab('models')}>
+            Models tab
+          </button>.
+        </p>{/if}
       {#if fixSettings}<FixSettings
           data={fixSettings}
           {config}
@@ -661,7 +692,7 @@
             One GitHub login per line. These authors are skipped only for automatic reviews.
           </small>
         </div>
-        {#if appSlug}<MentionCommands slug={appSlug} />{/if}
+        {#if appSlug}<MentionCommands slug={appSlug} presets={config.presets()} />{/if}
       </section>
     </Tabs.Content>
     <Tabs.Content value="budgets">

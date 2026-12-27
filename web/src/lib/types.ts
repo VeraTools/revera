@@ -28,6 +28,7 @@ export interface JobSummary {
   trigger:
     'mention' | 'auto' | 'manual' | 'rerun' | 'webhook' | 'reconcile' | 'tracking' | 'pull_request';
   mode: ReviewMode;
+  preset?: string;
   status: JobStatus;
   reason?: string;
   findings: { total: number; high: number; medium: number; low: number; carried?: number };
@@ -323,6 +324,7 @@ export interface ServerSettings {
   allowed_owners: string[];
   default_trigger: Trigger;
   default_mode: ReviewMode;
+  default_preset?: string | null;
   repos: Record<
     string,
     { trigger?: Trigger | null; mode?: ReviewMode | null } & RepoGuidanceSettings
@@ -369,6 +371,7 @@ export type ServerSettingsUpdate = Pick<
   | 'allowed_owners'
   | 'default_trigger'
   | 'default_mode'
+  | 'default_preset'
   | 'review_drafts'
   | 'index_on_push'
   | 'skip_authors'
@@ -381,6 +384,10 @@ export interface Settings {
   env_allowed_owners?: string[];
   secrets: Secret[];
   referenced_env: string[];
+}
+export interface ModelPresets {
+  presets: string[];
+  default: string;
 }
 export interface TestResult {
   ok: boolean;

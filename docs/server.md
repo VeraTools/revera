@@ -226,6 +226,26 @@ commands receive help. A valid command gets an eyes reaction and forces a
 review of the current head, including drafts and otherwise skipped authors.
 A closed PR gets a reply instead. Allowed-owner and off settings still apply.
 
+### Model presets
+
+A preset is a second set of models, for example a stronger one for important
+pull requests. In **Settings → Models**, click **Add preset**, name it and choose its
+models. **Default for reviews** switches which set every review uses.
+
+To pick one for a single review:
+
+- Comment `@<app-slug> strong`, or add the name to a review command:
+  `@<app-slug> review strong`, `@<app-slug> review deep strong`. `primary` means the
+  models outside any preset. `@<app-slug> help` lists the names.
+- In **Pull requests**, open the menu of a pull request and choose the preset under **Review with models**.
+- Choose **Model preset** when you rerun a review or review a public PR URL.
+
+A repository with its own `revera.yaml` uses the models in that file, not the
+server's default. The App offers the preset names in the server configuration; a review
+of such a repository fails if its file has no preset with the requested name.
+If the default preset is removed from the configuration, reviews use `models`.
+Model tests and health on the overview describe the default set. Fixes use the default set as well.
+
 ### Enable mentions on an existing GitHub App
 
 New apps request the permission and event during setup. Existing apps need
@@ -871,6 +891,12 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### From 0.17.0 to 0.18.0
+
+No change is required. To use [model presets](#model-presets), add one in
+**Settings → Models**. Before going back to 0.17.0, set **Default for reviews** to
+Primary and remove `model_presets`; 0.17.0 does not start with those settings.
+
 ### From 0.16.1 to 0.17.0
 
 No change is required. A review in which every model call fails, for example
@@ -973,6 +999,8 @@ Dashboard API writes require an administrator session and CSRF token.
   index_on_push, skip_authors, external}`; preserve fields from GET when updating. Owner identity
   and revocation records are server-managed. Triggers are `mention|auto|off`;
   modes are `quick|standard|deep`. `index_on_push` is a boolean, default `false`.
+  `default_preset` names a model preset. In a `PUT`, null selects `models` and leaving
+  the field out keeps the saved value.
   `repos` maps full repository names to `{trigger: value|null, mode: value|null}`.
 - `GET /api/repos` includes effective `trigger` and `mode`, nullable
   `trigger_override` and `mode_override`, and index/job metadata. A waiting
@@ -996,8 +1024,10 @@ Dashboard API writes require an administrator session and CSRF token.
 - `POST /api/repos/:owner/:repo/pulls/:number/review` and
   `POST /api/jobs/:id/rerun` accept optional `{mode?: value}`. Absent or null
   mode uses the repository mode (the previous job's mode for an external rerun).
+  Both also accept `preset`, a model preset name or `primary`; absent or null uses the default.
   Success returns `{id}`. Off installed repositories return HTTP 409, including
   for manual indexing.
+- `GET /api/model-presets` returns `{presets, default}`; `presets` is empty when none are configured.
 - `GET /api/overview` includes `app.issue_comment_subscribed` (boolean, or
   null when registration metadata is unavailable) and `app.settings_url`.
   Review summaries include `mode` and trigger `mention|auto|manual|rerun|tracking`.
@@ -1040,7 +1070,7 @@ Dashboard API writes require an administrator session and CSRF token.
 
 ### External settings API
 
-- `POST /api/external/reviews` accepts `{url, mode}` and returns `{id}`.
+- `POST /api/external/reviews` accepts `{url, mode, preset}` and returns `{id}`.
   Its hourly or GitHub rate-limit errors return HTTP 429 with `Retry-After`.
   `POST /api/jobs/:id/rerun` also re-resolves external PRs.
 - `GET /api/external/discover` finds the signed-in author's public open PRs.

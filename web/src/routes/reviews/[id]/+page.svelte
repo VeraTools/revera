@@ -9,6 +9,8 @@
   import { triggerLabel } from '#lib/job-labels';
   import { createNotices } from '#lib/notices.svelte';
   import type { JobDetail, ReviewMode, Repository } from '#lib/types';
+  import ModelPresetField from '#lib/components/ModelPresetField.svelte';
+  import { presetLabel } from '#lib/presets.svelte';
   import ReviewModeField from '#lib/components/ReviewModeField.svelte';
   import Status from '#lib/components/Status.svelte';
   import Notice from '#lib/components/Notice.svelte';
@@ -27,6 +29,7 @@
   let repoLookupFor = '';
   let repository = $state<Repository>();
   let reviewMode = $state<ReviewMode | ''>('');
+  let reviewPreset = $state('');
   let now = $state(Date.now());
   const liveJob = $derived(live.job?.id === page.params.id ? live.job : undefined);
   let seenLiveJob = live.job;
@@ -89,6 +92,7 @@
       repository = undefined;
       repoLookupFor = '';
       reviewMode = '';
+      reviewPreset = '';
       rerunId = '';
       showRaw = false;
     }
@@ -130,7 +134,7 @@
     busy = true;
     try {
       if (which === 'rerun') {
-        const result = await api.rerun(jobId, reviewMode || null);
+        const result = await api.rerun(jobId, reviewMode || null, reviewPreset || null);
         if (page.params.id !== jobId) return;
         rerunId = result.id;
       } else {
@@ -421,6 +425,10 @@
             <dt>Mode</dt>
             <dd style="text-transform: capitalize">{detail.job.mode}</dd>
           </div>{/if}
+        {#if detail.job.preset}<div>
+            <dt>Model preset</dt>
+            <dd>{presetLabel(detail.job.preset)}</dd>
+          </div>{/if}
         {#if detail.strategy}<div>
             <dt>Strategy</dt>
             <dd>{detail.strategy}</dd>
@@ -499,6 +507,7 @@
               ? detail.job.mode
               : repository?.mode || 'standard'}
           />
+          <ModelPresetField id="rerun-preset" bind:value={reviewPreset} />
           {#if repository?.trigger === 'off'}<p class="helper">
               Reviews are off for this repository.
             </p>{/if}

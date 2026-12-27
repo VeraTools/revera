@@ -52,6 +52,9 @@ pub struct Preferences {
     pub revoked_owner_ids: BTreeSet<u64>,
     pub default_trigger: Trigger,
     pub default_mode: Mode,
+    /// Model preset for reviews that don't name one; `None` uses `models`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_preset: Option<String>,
     pub repos: BTreeMap<String, RepoPreference>,
     pub review_drafts: bool,
     pub index_on_push: bool,
@@ -110,6 +113,7 @@ struct PreferencesFile {
     revoked_owner_ids: BTreeSet<u64>,
     default_trigger: Option<Trigger>,
     default_mode: Mode,
+    default_preset: Option<String>,
     default_enabled: Option<bool>,
     repos: BTreeMap<String, RepoPreference>,
     review_drafts: bool,
@@ -135,6 +139,7 @@ impl From<PreferencesFile> for Preferences {
                 }
             }),
             default_mode: file.default_mode,
+            default_preset: file.default_preset,
             repos: file.repos,
             review_drafts: file.review_drafts,
             index_on_push: file.index_on_push,
@@ -157,6 +162,7 @@ impl Default for Preferences {
             revoked_owner_ids: BTreeSet::new(),
             default_trigger: Trigger::Mention,
             default_mode: Mode::Standard,
+            default_preset: None,
             repos: BTreeMap::new(),
             review_drafts: false,
             index_on_push: false,
@@ -336,6 +342,8 @@ pub struct JobSummary {
     pub trigger: String,
     #[serde(default)]
     pub mode: Mode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<String>,
     pub status: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -390,6 +398,7 @@ impl JobSummary {
             head_sha,
             trigger: job.trigger.clone(),
             mode: job.mode,
+            preset: job.preset.clone(),
             status: "queued".into(),
             reason: None,
             findings: FindingCounts::default(),
@@ -547,13 +556,47 @@ impl Dashboard {
     pub fn parse(&self, yaml: &str) -> Result<crate::config::Config> {
         crate::config::Config::parse_with_env(yaml, "server config", &|name| self.env(name))
     }
-    pub fn validate(&self, yaml: &str) -> Result<crate::config::Config> {
+    /// The server configuration with its default model preset applied.
+    pub fn parse_active(&self, yaml: &str) -> Result<crate::config::Config> {
+        let mut config = self.parse(yaml)?;
+        if let Some(preset) = self.active_preset(&config) {
+            config.apply_model_preset(&preset)?;
+        }
+        Ok(config)
+    }
+    /// Checks a configuration before saving it, including every model preset, so
+    /// a preset cannot fail for the first time in the middle of a review.
+    pub fn validate_all(&self, yaml: &str) -> Result<()> {
+        self.validate(yaml)?;
         let config = self.parse(yaml)?;
         config.check_trust(true)?;
-        config.check_publication(crate::config::PublishMode::Comment)?;
+        self.check_credentials(&config)?;
+        for name in config.model_presets.keys() {
+            let mut preset = config.clone();
+            preset.apply_model_preset(name)?;
+            self.check_credentials(&preset)
+                .with_context(|| format!("model preset {name:?}"))?;
+        }
+        Ok(())
+    }
+    fn check_credentials(&self, config: &crate::config::Config) -> Result<()> {
         config.validate_for_with_env(config.review.strategy, &|name| {
             self.env(name).is_some_and(|v| !v.trim().is_empty())
-        })?;
+        })
+    }
+    /// The default preset, or `None` when the configuration no longer has it.
+    pub fn active_preset(&self, config: &crate::config::Config) -> Option<String> {
+        self.preferences
+            .default_preset
+            .clone()
+            .filter(|name| config.model_presets.contains_key(name))
+    }
+    /// The configuration reviews use by default, checked for readiness.
+    pub fn validate(&self, yaml: &str) -> Result<crate::config::Config> {
+        let config = self.parse_active(yaml)?;
+        config.check_trust(true)?;
+        config.check_publication(crate::config::PublishMode::Comment)?;
+        self.check_credentials(&config)?;
         Ok(config)
     }
     pub fn sync_health(&mut self, data: &Path, yaml: Option<&str>, key: &[u8]) -> Result<()> {
@@ -578,6 +621,9 @@ impl Dashboard {
         let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key");
         mac.update(b"revera-probe-health-v1\0");
         mac.update(&serde_json::to_vec(&(yaml, referenced))?);
+        if let Some(preset) = &self.preferences.default_preset {
+            mac.update(preset.as_bytes());
+        }
         let fingerprint = hex::encode(mac.finalize().into_bytes());
         if self.health_key != fingerprint {
             self.health.clear();

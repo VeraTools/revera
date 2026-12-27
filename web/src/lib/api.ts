@@ -28,6 +28,7 @@ import type {
   PullInbox,
   PullDetail,
   Playbook,
+  ModelPresets,
 } from './types';
 import type { GuidancePreview, RepoGuidanceSettings } from './types';
 
@@ -94,8 +95,8 @@ export const api = {
     ),
   overview: () => request<Overview>('/api/overview'),
   // Public metadata reads and private reviews never use an installed publication path.
-  externalReview: (url: string, mode: ReviewMode) =>
-    request<{ id: string }>('/api/external/reviews', 'POST', { url, mode }),
+  externalReview: (url: string, mode: ReviewMode, preset: string | null = null) =>
+    request<{ id: string }>('/api/external/reviews', 'POST', { url, mode, preset }),
   externalDiscover: () =>
     request<{ prs: ExternalPR[]; incomplete: boolean }>('/api/external/discover'),
   externalTracking: () => request<{ tracked: TrackedPR[] }>('/api/external/tracking'),
@@ -117,8 +118,8 @@ export const api = {
   job: (id: string, diagnostics = false) =>
     request<JobDetail>(`/api/jobs/${encodeURIComponent(id)}${diagnostics ? '?diagnostics=1' : ''}`),
   log: (id: string) => request<string>(`/api/jobs/${encodeURIComponent(id)}/log`),
-  rerun: (id: string, mode: ReviewMode | null = null) =>
-    request<{ id: string }>(`/api/jobs/${encodeURIComponent(id)}/rerun`, 'POST', { mode }),
+  rerun: (id: string, mode: ReviewMode | null = null, preset: string | null = null) =>
+    request<{ id: string }>(`/api/jobs/${encodeURIComponent(id)}/rerun`, 'POST', { mode, preset }),
   cancel: (id: string) => request<void>(`/api/jobs/${encodeURIComponent(id)}/cancel`, 'POST'),
   repos: () => request<Repository[]>('/api/repos'),
   // Connected accounts.
@@ -142,9 +143,15 @@ export const api = {
   pulls,
   pull: (owner: string, repo: string, number: number) =>
     request<PullDetail>(`/api/repos/${repoPath(`${owner}/${repo}`)}/pulls/${number}`),
-  review: (repo: string, number: number, mode: ReviewMode | null = null) =>
+  review: (
+    repo: string,
+    number: number,
+    mode: ReviewMode | null = null,
+    preset: string | null = null,
+  ) =>
     request<{ id: string }>(`/api/repos/${repoPath(repo)}/pulls/${number}/review`, 'POST', {
       mode,
+      preset,
     }),
   settings: () => request<Settings>('/api/settings'),
   serverSettings: () => request<ServerSettings>('/api/settings/server'),
@@ -163,9 +170,11 @@ export const api = {
     request<void>(`/api/secrets/${encodeURIComponent(name)}`, 'PUT', { value }),
   deleteSecret: (name: string) =>
     request<void>(`/api/secrets/${encodeURIComponent(name)}`, 'DELETE'),
-  test: (role: Role, fallback?: number) =>
-    request<TestResult>('/api/settings/test', 'POST', { role, fallback }),
-  models: (role: Role) => request<{ models: string[] }>('/api/settings/models', 'POST', { role }),
+  test: (role: Role, fallback?: number, preset?: string) =>
+    request<TestResult>('/api/settings/test', 'POST', { role, fallback, preset }),
+  models: (role: Role, preset?: string) =>
+    request<{ models: string[] }>('/api/settings/models', 'POST', { role, preset }),
+  modelPresets: () => request<ModelPresets>('/api/model-presets'),
   // Fix requests and server-owned policy.
   fixes: (filters: Record<string, string> = {}) =>
     request<{ fixes: FixSummary[] }>(`/api/fixes?${new URLSearchParams(filters)}`),
