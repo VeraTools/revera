@@ -226,6 +226,7 @@ pub struct LearnedCompat {
     pub drop_temperature: bool,
     pub drop_cache_hint: bool,
     pub drop_provider_state: bool,
+    pub drop_developer_role: bool,
     /// Learned Anthropic thinking mode (`Some(true)` = Budget, `Some(false)` = Adaptive).
     pub anthropic_budget_mode: Option<bool>,
 }
@@ -238,6 +239,7 @@ impl LearnedCompat {
         self.drop_temperature |= other.drop_temperature;
         self.drop_cache_hint |= other.drop_cache_hint;
         self.drop_provider_state |= other.drop_provider_state;
+        self.drop_developer_role |= other.drop_developer_role;
         if self.anthropic_budget_mode.is_none() {
             self.anthropic_budget_mode = other.anthropic_budget_mode;
         }
@@ -250,6 +252,7 @@ impl LearnedCompat {
         self.drop_temperature |= attempt.drop_temperature;
         self.drop_cache_hint |= attempt.drop_cache_hint;
         self.drop_provider_state |= attempt.drop_provider_state;
+        self.drop_developer_role |= attempt.drop_developer_role;
         if attempt.drop_reasoning {
             self.anthropic_budget_mode = None;
         } else if self.anthropic_budget_mode.is_none() {
@@ -264,6 +267,7 @@ impl LearnedCompat {
         attempt.drop_temperature |= self.drop_temperature;
         attempt.drop_cache_hint |= self.drop_cache_hint;
         attempt.drop_provider_state |= self.drop_provider_state;
+        attempt.drop_developer_role |= self.drop_developer_role;
         if attempt.anthropic_budget_mode.is_none() {
             attempt.anthropic_budget_mode = self.anthropic_budget_mode;
         }
@@ -274,6 +278,7 @@ impl LearnedCompat {
             && !self.drop_temperature
             && !self.drop_cache_hint
             && !self.drop_provider_state
+            && !self.drop_developer_role
             && self.anthropic_budget_mode.is_none()
     }
 }
@@ -291,6 +296,11 @@ pub struct AttemptState {
     /// Omit echoed opaque `provider_state` items (e.g. encrypted reasoning)
     /// when a load-balanced endpoint cannot decrypt items from another key.
     pub drop_provider_state: bool,
+    /// Send the system prompt as `instructions` after a provider rejects the
+    /// `developer` role.
+    pub drop_developer_role: bool,
+    /// Per-attempt marker: whether `build()` sent a `developer` message.
+    pub sent_developer_role: bool,
     /// Per-request fallback: omit echoed prior reasoning items for this
     /// failing transcript only (e.g. dangling item without following output),
     /// without disabling encrypted reasoning on future fresh transcripts.
@@ -323,6 +333,8 @@ impl Default for AttemptState {
             drop_reasoning: false,
             drop_cache_hint: false,
             drop_provider_state: false,
+            drop_developer_role: false,
+            sent_developer_role: false,
             drop_reasoning_items: false,
             sent_provider_state: false,
             sent_temperature: None,
@@ -1205,6 +1217,8 @@ mod tests {
             drop_reasoning: true,
             drop_cache_hint: true,
             drop_provider_state: true,
+            drop_developer_role: true,
+            sent_developer_role: true,
             drop_reasoning_items: true,
             sent_provider_state: true,
             sent_temperature: Some(true),
@@ -1224,7 +1238,9 @@ mod tests {
         assert!(!learned.drop_reasoning);
         assert!(learned.drop_cache_hint);
         assert!(learned.drop_provider_state);
+        assert!(learned.drop_developer_role);
         assert!(!learned.sent_provider_state);
+        assert!(!learned.sent_developer_role);
         assert_eq!(learned.reasoning_cap, None);
         assert!(!learned.thinking_mode_retried);
 

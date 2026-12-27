@@ -76,23 +76,43 @@ fn reasoning_items(state: &Option<Value>) -> impl Iterator<Item = &Value> {
         .filter(|item| item["type"].as_str() == Some("reasoning"))
 }
 
-/// Responses API `input`: system -> top-level `instructions`; user/assistant
+/// Whether the system prompt goes in a `developer` message at the start of
+/// `input`. OpenAI places `instructions` after `input` from GPT-6.2 on, where
+/// they are never cached. Other servers keep `instructions`: some reject the
+/// `developer` role, and Ollama drops such messages without an error. Local
+/// models are often aliased to GPT-3.5 or GPT-4 names, so those don't count.
+fn takes_developer_role(base: &str, model: &str) -> bool {
+    let host = url::Url::parse(base)
+        .ok()
+        .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+        .unwrap_or_default();
+    let model = model.rsplit('/').next().unwrap_or(model);
+    host == "api.openai.com"
+        || host.ends_with(".api.openai.com")
+        || host.ends_with(".openai.azure.com")
+        || (model.starts_with("gpt-")
+            && !["gpt-oss", "gpt-3", "gpt-4"]
+                .iter()
+                .any(|local| model.starts_with(local)))
+}
+
+/// Responses API `input`: system -> returned separately; user/assistant
 /// text -> {role, content:[{type: input_text|output_text}]}; assistant tool
 /// calls -> function_call items; tool results -> function_call_output items.
-/// Returns `(instructions, input, emitted_provider_state)`.
+/// Returns `(system, input, emitted_provider_state)`.
 fn to_input(
     messages: &[ChatMessage],
     drop_provider_state: bool,
     drop_reasoning: bool,
 ) -> (Vec<String>, Vec<Value>, bool) {
-    let mut instructions: Vec<String> = vec![];
+    let mut system: Vec<String> = vec![];
     let mut out: Vec<Value> = vec![];
     let mut sent_provider_state = false;
     for m in messages {
         match m.role {
             Role::System => {
                 if let Some(c) = &m.content {
-                    instructions.push(c.clone());
+                    system.push(c.clone());
                 }
             }
             Role::User => {
@@ -136,7 +156,7 @@ fn to_input(
             }
         }
     }
-    (instructions, out, sent_provider_state)
+    (system, out, sent_provider_state)
 }
 
 impl ProtocolAdapter for OpenAiResponsesAdapter {
@@ -177,7 +197,7 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         tools: &[ToolSpec],
         attempt: &mut AttemptState,
     ) -> Result<HttpRequestSpec, ProviderError> {
-        let (instructions, mut input, sent_provider_state) = to_input(
+        let (system, mut input, sent_provider_state) = to_input(
             messages,
             attempt.drop_provider_state || attempt.drop_reasoning_items,
             attempt.drop_reasoning,
@@ -186,6 +206,19 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         if sent_provider_state && let Some(id) = self.dangling_id.lock().unwrap().as_deref() {
             input.retain(|item| item["type"] != "reasoning" || item["id"] != id);
             attempt.sent_provider_state = input.iter().any(|item| item["type"] == "reasoning");
+        }
+        let system = system.join("\n\n");
+        attempt.sent_developer_role = !system.is_empty()
+            && !attempt.drop_developer_role
+            && takes_developer_role(&self.base, &self.route.model);
+        if attempt.sent_developer_role {
+            input.insert(
+                0,
+                json!({
+                    "role": "developer",
+                    "content": [{"type": "input_text", "text": system}],
+                }),
+            );
         }
         let mut body = json!({
             "model": self.route.model,
@@ -215,8 +248,8 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         {
             body["prompt_cache_key"] = json!(cache_key);
         }
-        if !instructions.is_empty() {
-            body["instructions"] = json!(instructions.join("\n\n"));
+        if !system.is_empty() && !attempt.sent_developer_role {
+            body["instructions"] = json!(system);
         }
         let send_temperature = !attempt.drop_temperature;
         attempt.sent_temperature = Some(send_temperature);
@@ -256,6 +289,15 @@ impl ProtocolAdapter for OpenAiResponsesAdapter {
         {
             attempt.drop_cache_hint = true;
             return Parse::RetrySameSlot("400: retrying without prompt cache hint".into());
+        }
+        if status == 400 && attempt.sent_developer_role {
+            let lower = body.to_ascii_lowercase();
+            if lower.contains("role")
+                && (lower.contains("developer") || lower.contains("unexpected"))
+            {
+                attempt.drop_developer_role = true;
+                return Parse::RetrySameSlot("400: retrying without the developer role".into());
+            }
         }
         if status == 400 && attempt.sent_provider_state {
             let lower = body.to_ascii_lowercase();

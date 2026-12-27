@@ -115,6 +115,10 @@ Protocol wire formats:
 | `anthropic` | `POST {base_url}/v1/messages` (default `https://api.anthropic.com`) | `thinking: {type: adaptive}` + `output_config.effort` by default; `thinking.budget_tokens` for explicit budgets or models without adaptive thinking |
 | `gemini` | `POST {base_url}/v1beta/models/{model}:generateContent` | `thinkingConfig` |
 
+With `openai-responses`, GPT-5 and later, and any model on an OpenAI host, get the system prompt as a `developer`
+message at the start of `input`, so it can be cached. Other models get it as `instructions`,
+because some servers reject or ignore the `developer` role.
+
 All HTTP protocols share one transport: retries with `Retry-After`, the run
 request budget, the run deadline and the ledger. Routes can mix protocols.
 
