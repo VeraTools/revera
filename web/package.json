@@ -30,7 +30,7 @@
     "check:browser": "node scripts/browser-check.mjs"
   },
   "dependencies": {
-    "@lucide/svelte": "1.94.0",
+    "@lucide/svelte": "1.96.0",
     "bits-ui": "2.24.3",
     "yaml": "2.9.1"
   },
