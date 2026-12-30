@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- When a finding is resolved, Revera edits its inline comment to say so and folds the original text. It needs no new permission, and the thread stays unresolved.
+- After a new push, a new medium-severity finding on code unchanged since the last complete review is listed in its own summary section instead of posted inline. High-severity and reopened findings are still posted inline.
+- New setting `review.replies` (default `false`): rechecks read replies from the PR author, owners, members and collaborators under Revera's inline findings. A finding is withdrawn only when the validator quotes code that confirms the explanation and Revera finds those lines at the head, outside the flagged ones. Withdrawn findings are rechecked on every review. "Won't fix" leaves it open. See [`review`](docs/configuration.md#review).
+- Existing reviews are not reused after the upgrade because the setting and its prompt are part of the review fingerprint.
+
 ## v0.18.3
 
 - Model presets can be set per repository: choose **Model preset** in **Repositories**, for one repository or several at once. A preset named in a comment or picked for a single review still wins. Before going back to an earlier version, set these to Default; older versions don't start with the setting. See [model presets](docs/server.md#model-presets).

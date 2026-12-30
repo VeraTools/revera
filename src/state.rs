@@ -53,6 +53,26 @@ pub struct StateFinding {
     /// Compact `path:line note` references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
+    /// Set on a `Resolved` finding that a reply explained. It is not raised
+    /// again while the cited and quoted code is unchanged. Older versions ignore this and
+    /// see an ordinary resolved finding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub withdrawn: Option<Withdrawal>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Withdrawal {
+    /// The validator's reason.
+    pub reason: String,
+    pub code: Vec<CodeRef>,
+}
+
+/// Content of a cited range, independent of its line numbers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeRef {
+    pub path: String,
+    pub lines: u32,
+    pub hash: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -116,6 +136,7 @@ impl StateFinding {
                     }
                 })
                 .collect(),
+            withdrawn: None,
         }
     }
 
@@ -147,6 +168,10 @@ impl StateFinding {
                 .iter()
                 .map(|e| crate::redact::text(e).into_owned())
                 .collect(),
+            withdrawn: self.withdrawn.as_ref().map(|w| Withdrawal {
+                reason: redact_and_clip(&w.reason),
+                code: w.code.clone(),
+            }),
         }
     }
 
@@ -394,6 +419,32 @@ impl ReviewState {
         if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
             f.status = status;
         }
+    }
+
+    /// Close a finding that a reply explained.
+    pub fn withdraw(&mut self, id: &str, reason: &str, code: Vec<CodeRef>) {
+        if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
+            f.status = FindingState::Resolved;
+            f.withdrawn = Some(Withdrawal {
+                reason: redact_and_clip(reason),
+                code,
+            });
+        }
+    }
+
+    /// Open a finding again whose withdrawal no longer holds. It is posted
+    /// again once a verdict confirms it.
+    pub fn reinstate(&mut self, id: &str) {
+        if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
+            f.status = FindingState::Open;
+            f.withdrawn = None;
+            f.posted = false;
+            f.reopened = true;
+        }
+    }
+
+    pub fn is_withdrawn(&self, id: &str) -> bool {
+        self.find(id).is_some_and(|f| f.withdrawn.is_some())
     }
 
     /// Apply a recheck verdict to an existing tracked finding, updating status

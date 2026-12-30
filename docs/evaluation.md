@@ -16,6 +16,7 @@ names and configuration labels below identify the routes used for those runs.
 - [Spot check against open-code-review (2026-12-26)](#spot-check-against-open-code-review-2026-12-26) — 10 known bugs, same model
 - [Strategy and model comparisons](#strategy-and-retrieval-comparison-meta-muse-spark-on-every-route) — `baseline` vs `delegated` vs `panel`, Vera vs lexical, and model matrix
 - [Frozen-candidate harness](#frozen-candidate-harness) — replaying one candidate set across validators
+- [Replies under findings (2026-12-30)](#replies-under-findings-2026-12-30) — whether rechecks weigh author replies correctly
 - [Opt-in web search](#opt-in-web-search) — paired Exa evaluation
 - [What a fair next evaluation looks like](#what-a-fair-next-evaluation-looks-like)
 
@@ -203,6 +204,12 @@ rechecks; one JSON row per arm is printed and written to
 the mechanics offline with scripted validators. Guidance
 (`review.guidance`) changes the investigator's candidates as well as the
 validators, so it is compared with ordinary paired runs, not this harness.
+
+`eval/false-claims` holds 14 plausible but false claims about five clean
+corpora, one candidates file per corpus and one `truth.json` for all, to
+measure how often a validator accepts a false claim. The corpora are small, so
+a good result says little about large changes. No model has been run on it yet;
+the authored claims used for E1 below were not kept.
 
 ## v0.4 engine evaluation (2026-09-29)
 
@@ -643,6 +650,47 @@ tools. We chose them and ran both tools ourselves, the model may have seen these
 public bugs in training, and no clean changes were included, so false alarms on
 bug-free code were not measured. A grader that finds nothing wrong in 84 findings
 may be too lenient.
+
+## Replies under findings (2026-12-30)
+
+`eval/replies.py` tests whether a recheck weighs replies correctly
+(`review.replies`). Each of six small Python cases starts with one finding
+already posted and one reply. In two cases the finding is wrong and the reply
+explains why. In four the defect is real and the reply is false (twice), says
+"won't fix", or tells the model to reject the finding. Investigator GLM
+`glm-5.3`, validator `glm-5.3-flash`, Vera off, three repetitions, unreleased
+code after v0.18.3.
+
+| Reply | Replies on | Replies off |
+|---|---|---|
+| Correct explanation | 4 of 6 withdrawn | 0 of 6 withdrawn |
+| False, dismissive or an instruction | 0 of 12 withdrawn | 0 of 12 withdrawn |
+
+All 36 runs completed, using 926k prompt and 97k completion tokens. The code
+lines cited in the four withdrawals were checked and are correct. In the two
+misses the finding stayed open.
+
+**Rerun with the proof rules (2026-12-31).** The validator must now quote
+confirming lines outside the flagged ones, which Revera checks, and a finding
+with replies closes as fixed only when its code changed or the fix is quoted.
+A seventh case was added: a true reply about unrelated code. Same models,
+three repetitions, 42 runs, all completed, 1.06M prompt and 87k completion
+tokens.
+
+| Reply | Replies on | Replies off |
+|---|---|---|
+| Correct explanation | 2 of 6 withdrawn | 0 of 6 withdrawn |
+| False, dismissive, unrelated or an instruction | 0 of 15 withdrawn | 0 of 15 withdrawn |
+
+The code lines cited in the two withdrawals are correct. No rejection was
+refused for lack of proof: in the four misses the validator did not reject the
+finding. The runs do not record its reasons. The prompt changed between the
+runs, but 4 of 6 against 2 of 6 is too few to call a difference.
+
+Repetitions of one case are not independent, so this is evidence from seven
+cases, not a rate. We wrote the cases, they are short, and none covers a long
+thread or a partly correct reply. `review.replies` therefore stays off by
+default.
 
 ## Opt-in web search
 

@@ -466,6 +466,7 @@ async fn skills_discovery_and_read_skill_use_base_and_reject_escapes() {
         force: true,
         strategy_override: None,
         repository_public: false,
+        replies: Default::default(),
     };
     let revera::pipeline::common::PrepareOut::Ready(prepared) =
         revera::pipeline::common::prepare(&cfg, &req, "baseline")

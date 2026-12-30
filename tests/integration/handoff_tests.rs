@@ -400,7 +400,7 @@ async fn validator_checks_suggestions_against_pinned_head_not_dirty_worktree() {
         "Validate the finding",
         &revera::pipeline::validate::validator_terminal(),
         "validator",
-        false,
+        None,
         now + Duration::from_secs(30),
         &revera::timing::Recorder::default(),
         now,

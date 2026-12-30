@@ -1151,3 +1151,127 @@ fn unusable_out_path_is_rejected_before_any_model_call() {
     let left: Vec<_> = std::fs::read_dir(out.parent().unwrap()).unwrap().collect();
     assert_eq!(left.len(), 1, "{left:?}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_on_github_reaches_the_recheck_and_closes_the_comment() {
+    use serde_json::json;
+    use wiremock::{Mock, MockServer, Request, ResponseTemplate, matchers::method, matchers::path};
+    let repo = two_commit_repo();
+    let w = tempfile::tempdir().unwrap();
+    let event = w.path().join("event.json");
+    let mut value: serde_json::Value =
+        serde_json::from_str(include_str!("../fixtures/pr_event.json")).unwrap();
+    for (side, rev) in [("base", "HEAD~1"), ("head", "HEAD")] {
+        let out = Command::new("git")
+            .current_dir(repo.path())
+            .args(["rev-parse", rev])
+            .output()
+            .unwrap();
+        value["pull_request"][side]["sha"] = json!(String::from_utf8(out.stdout).unwrap().trim());
+    }
+    value["pull_request"]["user"] = json!({"login": "dev"});
+    std::fs::write(&event, value.to_string()).unwrap();
+    let head = value["pull_request"]["head"]["sha"].clone();
+
+    let finding: revera::findings::Finding =
+        serde_json::from_value(div_finding()["findings"][0].clone()).unwrap();
+    let mut state = revera::state::ReviewState::default();
+    state.upsert(&finding, revera::state::FindingState::Open);
+    state.mark_posted(&[finding.id()]);
+    let summary = format!(
+        "<!-- revera-summary -->\nOld\n{}",
+        revera::github::publish::encode_state(&state)
+    );
+    let bot = json!({"login": "github-actions[bot]", "type": "Bot"});
+
+    for replies in [true, false] {
+        let server = MockServer::start().await;
+        let get = |p: &str, body: serde_json::Value| {
+            Mock::given(method("GET"))
+                .and(path(format!("/repos/acme/widgets/{p}")))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+        };
+        get(
+            "pulls/42",
+            json!({"head": {"sha": head}, "base": {"ref": "main"}}),
+        )
+        .mount(&server)
+        .await;
+        get(
+            "issues/42/comments",
+            json!([{"id": 5, "body": summary, "user": bot}]),
+        )
+        .mount(&server)
+        .await;
+        let root = revera::report::finding_body(&finding);
+        get(
+            "pulls/42/comments",
+            json!([
+                {"id": 100, "body": root, "user": bot},
+                {"id": 101, "body": "b is never 1, see the caller", "in_reply_to_id": 100,
+                 "author_association": "NONE", "user": {"login": "dev", "type": "User"}},
+            ]),
+        )
+        .mount(&server)
+        .await;
+        Mock::given(method("PATCH"))
+            .respond_with(|r: &Request| {
+                let id: u64 = r.url.path().rsplit('/').next().unwrap().parse().unwrap();
+                ResponseTemplate::new(200).set_body_json(json!({"id": id}))
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(|r: &Request| {
+                let body = String::from_utf8_lossy(&r.body);
+                if !body.contains("Prior finding to recheck") {
+                    let none = json!({"findings": [], "coverage": "x"});
+                    return chat_reply("submit_findings", none);
+                }
+                let explained = body.contains("b is never 1, see the caller");
+                let status = if explained { "rejected" } else { "accepted" };
+                chat_reply(
+                    "submit_verdict",
+                    json!({"validation_status": status, "rationale": "caller guards",
+                           "explained_by_reply": explained,
+                           "confirming_code": [{"path": "src/lib.rs", "quote": "pub fn div(a: i32, b: i32) -> i32 {"}]}),
+                )
+            })
+            .mount(&server)
+            .await;
+        let cfg = write_tmp(&format!(
+            "review: {{replies: {replies}}}\nvera: {{enabled: false}}\nmodels:\n  investigator: {{protocol: openai-chat, base_url: \"{}/v1\", model: m, api_key_env: REVERA_T_CALLS_KEY}}\n",
+            server.uri()
+        ));
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(["review", "--repo", ".", "--publish", "comment", "--event"])
+            .arg(&event)
+            .arg("--config")
+            .arg(cfg.path())
+            .arg("--out")
+            .arg(w.path().join("report.json"))
+            .env("GITHUB_API_URL", server.uri())
+            .env("GITHUB_TOKEN", "ghs_fixture_token")
+            .env("REVERA_T_CALLS_KEY", "sk-calls-0123456789abcdef")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        assert_eq!(res.status.code(), Some(0), "{stderr}");
+        let edits: Vec<String> = server
+            .received_requests()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.url.path() == "/repos/acme/widgets/pulls/comments/100")
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect();
+        assert_eq!(edits.len(), usize::from(replies), "{edits:?}");
+        assert!(
+            edits
+                .iter()
+                .all(|e| e.contains("withdrawn after a reply. caller guards"))
+        );
+    }
+}

@@ -65,6 +65,10 @@ pub struct GhComment {
     pub commit_id: Option<String>,
     /// Original commit SHA where an inline review comment was first created.
     pub original_commit_id: Option<String>,
+    /// First comment of the thread this inline comment replies to.
+    pub in_reply_to: Option<u64>,
+    /// GitHub's relation of the author to the repository (`MEMBER`, `NONE`, ...).
+    pub author_association: Option<String>,
 }
 
 /// Comment payload for `create_review`: a RIGHT-side inline comment.
@@ -122,6 +126,8 @@ fn parse_comment(c: &Value, what: &str) -> Result<GhComment> {
         author_is_bot: c["user"]["type"].as_str() == Some("Bot"),
         commit_id: c["commit_id"].as_str().map(str::to_string),
         original_commit_id: c["original_commit_id"].as_str().map(str::to_string),
+        in_reply_to: c["in_reply_to_id"].as_u64(),
+        author_association: c["author_association"].as_str().map(str::to_string),
     })
 }
 
@@ -621,13 +627,37 @@ impl GitHubApi {
         comment_id: u64,
         body: &str,
     ) -> Result<GhComment> {
+        self.update_comment(owner, repo, "issues", comment_id, body)
+            .await
+    }
+
+    /// Edit an inline review comment. Needs only pull request write access.
+    pub async fn update_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<GhComment> {
+        self.update_comment(owner, repo, "pulls", comment_id, body)
+            .await
+    }
+
+    async fn update_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        kind: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<GhComment> {
         let body = crate::redact::text(body);
         let v = self
             .send_idempotent(
                 self.http
                     .patch(format!(
-                        "{}/repos/{}/{}/issues/comments/{}",
-                        self.base, owner, repo, comment_id
+                        "{}/repos/{}/{}/{}/comments/{}",
+                        self.base, owner, repo, kind, comment_id
                     ))
                     .json(&json!({"body": body})),
             )

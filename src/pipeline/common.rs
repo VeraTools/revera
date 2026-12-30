@@ -1,7 +1,10 @@
-use super::validate::{recheck_prompt, validate_candidates, validator_prompt, validator_terminal};
+use super::validate::{
+    recheck_prompt, recheck_terminal, validate_candidates, validator_prompt, validator_terminal,
+};
 use crate::config::{Config, Strategy};
 use crate::diff::{DiffSet, parse_unified};
 use crate::findings::{Finding, collapse};
+use crate::followup::{LastReview, Recheck, Replies};
 use crate::git;
 use crate::pipeline::anchor::{Placement, anchor, is_publishable};
 use crate::provider::LedgerHandle;
@@ -29,6 +32,8 @@ pub struct ReviewRequest {
     pub force: bool,
     /// Only trusted event metadata can establish public visibility. CLI is unknown.
     pub repository_public: bool,
+    /// Replies under earlier findings; empty unless `review.replies` is on.
+    pub replies: Replies,
 }
 
 /// Shared pre-review state: resolved refs, diff, index, prior-state rechecks.
@@ -49,6 +54,12 @@ pub struct Prepared {
     pub rechecks: Vec<Finding>,
     /// Titles of prior findings resolved by this run's rechecks.
     pub resolved_titles: Vec<String>,
+    /// Titles and reasons of prior findings a reply explained.
+    pub withdrawn_titles: Vec<String>,
+    /// Withdrawn findings whose code changed and that no verdict settled.
+    pub unsettled: Vec<String>,
+    /// The last complete review, when this one can be compared with it.
+    pub last_review: Option<LastReview>,
     pub partial_reasons: Vec<String>,
     /// Why vera retrieval is unavailable (`None` when it works or is off).
     pub retrieval_unavailable: Option<String>,
@@ -93,7 +104,8 @@ impl Prepared {
 const MAX_TRACKED_LISTED: usize = 30;
 
 fn tracked_block(state: &ReviewState, validate: bool) -> String {
-    let open = state.open_findings();
+    let mut open = state.open_findings();
+    open.extend(state.findings.iter().filter(|f| f.withdrawn.is_some()));
     if !validate || open.is_empty() {
         return String::new();
     }
@@ -376,16 +388,15 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         use sha2::{Digest, Sha256};
         hex::encode(Sha256::digest(intent.as_bytes()))
     };
-    let key = review_key(
-        &base_sha,
-        &head_tree,
-        &patch_id,
-        &json!({
-            "config": cfg.review_fingerprint(strategy_name),
-            "repository_public": req.repository_public,
-            "intent": intent_hash,
-        }),
-    );
+    let mut identity = json!({
+        "config": cfg.review_fingerprint(strategy_name),
+        "repository_public": req.repository_public,
+        "intent": intent_hash,
+    });
+    if !req.replies.is_empty() {
+        identity["replies"] = req.replies.digest().into();
+    }
+    let key = review_key(&base_sha, &head_tree, &patch_id, &identity);
     let ledger = LedgerHandle::new();
 
     let mut state = ReviewState::load(&repo)?.unwrap_or_default();
@@ -651,17 +662,40 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         }
     };
 
+    let last_review = LastReview::load(&repo, &state, &head_sha).await;
+    // code elsewhere can undo an explanation, so these are rechecked too
+    let withdrawn: Vec<(String, Finding)> = state
+        .findings
+        .iter()
+        .filter(|f| f.withdrawn.is_some())
+        .map(|f| (f.id.clone(), f.to_finding()))
+        .collect();
+    crate::followup::expire_withdrawals(&mut state, &repo, &head_sha).await;
+
     // ---- recheck prior open findings ----
     // validation-disabled runs are evaluation-only: no validator sessions,
     // and no prior finding may be re-accepted into this run's output
     let (prior_recheck_ids, mut rechecks) = if cfg.review.validate {
-        let ids: Vec<String> = state.open_findings().iter().map(|f| f.id.clone()).collect();
-        (ids, recheck_candidates(&state))
+        let mut ids: Vec<String> = state.open_findings().iter().map(|f| f.id.clone()).collect();
+        let mut candidates = recheck_candidates(&state);
+        for (id, f) in &withdrawn {
+            ids.push(id.clone());
+            candidates.push(f.clone());
+        }
+        (ids, candidates)
     } else {
         (vec![], vec![])
     };
     let mut resolved_titles = vec![];
+    let mut withdrawn_titles = vec![];
+    let mut unsettled = vec![];
     if !rechecks.is_empty() {
+        // verdicts correct line numbers; the stored ones fit the last review
+        let stored = rechecks.clone();
+        let mut recheck = Recheck {
+            replies: Some(&req.replies),
+            ..Default::default()
+        };
         let clean = validate_candidates(
             cfg,
             ledger.clone(),
@@ -669,10 +703,10 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             &diff,
             &intent,
             &mut rechecks,
-            recheck_prompt(),
-            &validator_terminal(),
+            &recheck_prompt(cfg.review.replies),
+            &recheck_terminal(cfg.review.replies),
             "validator",
-            true,
+            Some(&mut recheck),
             deadline,
             &timing,
             wall,
@@ -683,13 +717,61 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         if let Some(r) = clean {
             partial_reasons.push(r.replace("validations", "rechecks"));
         }
-        for (prior_id, rc) in prior_recheck_ids.iter().zip(&rechecks) {
-            if let Some(vs) = rc.validation_status {
-                let st = recheck_transition(vs);
-                if st == FindingState::Resolved {
-                    resolved_titles.push(rc.title.clone());
+        for (i, (prior_id, rc)) in prior_recheck_ids.iter().zip(&mut rechecks).enumerate() {
+            let st = rc.validation_status.map(recheck_transition);
+            let was_withdrawn = withdrawn.iter().any(|(id, _)| id == prior_id);
+            if was_withdrawn && st == Some(FindingState::Open) {
+                state.apply_recheck_by_id(prior_id, rc, FindingState::Open);
+                state.reinstate(prior_id);
+                continue;
+            }
+            if state.is_withdrawn(prior_id) {
+                // its code is intact and nothing speaks against it: as it was
+                rc.validation_status = None;
+                continue;
+            }
+            if let Some(rejection) = recheck.rejected.get(&i) {
+                let (prev, old) = (state.reviewed_head.clone(), &stored[i]);
+                let proof =
+                    crate::followup::proven(&repo, &prev, &head_sha, old, &rejection.quotes).await;
+                // an incomplete review may not have seen what changed before it
+                let comparable = state.last_status == Some(RunStatus::Complete);
+                let explained = rejection.explained || (comparable && prev == head_sha);
+                if let Some(proof) = proof.as_ref().filter(|_| explained) {
+                    let reason = rc.rationale.as_deref().unwrap_or_default();
+                    let mut code = crate::followup::cited_refs(&repo, &prev, &head_sha, old).await;
+                    code.extend(proof.iter().cloned());
+                    state.withdraw(prior_id, reason, code);
+                    withdrawn_titles.push(format!("{} ({reason})", rc.title));
+                    continue;
                 }
-                state.apply_recheck_by_id(prior_id, rc, st);
+                let fixed = !explained
+                    && (proof.is_some()
+                        || !comparable
+                        || crate::followup::cited_changed(&repo, &prev, &head_sha, old).await);
+                if !fixed {
+                    tracing::info!("finding {prior_id} stays open: rejected without proof");
+                    rc.validation_status = None;
+                    if was_withdrawn {
+                        unsettled.push(prior_id.clone());
+                    }
+                    continue;
+                }
+            }
+            match st {
+                // already closed and listed as such
+                Some(FindingState::Resolved) if was_withdrawn => rc.validation_status = None,
+                _ if was_withdrawn => {
+                    rc.validation_status = None;
+                    unsettled.push(prior_id.clone());
+                }
+                Some(st) => {
+                    if st == FindingState::Resolved {
+                        resolved_titles.push(rc.title.clone());
+                    }
+                    state.apply_recheck_by_id(prior_id, rc, st);
+                }
+                None => {}
             }
         }
     }
@@ -738,6 +820,9 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         state,
         rechecks,
         resolved_titles,
+        withdrawn_titles,
+        unsettled,
+        last_review,
         partial_reasons,
         retrieval_unavailable,
         stats,
@@ -856,6 +941,10 @@ pub async fn finish(
     // Validation-disabled runs skip this so every candidate is scored.
     collapsed.retain(|f| {
         let id = f.id();
+        // the code a reply explained has not changed: do not reopen the question
+        if cfg.review.validate && prep.state.is_withdrawn(&id) {
+            return false;
+        }
         !(cfg.review.validate
             && !below_threshold_unposted_recheck_ids.contains(&id)
             && (prep.state.is_tracked_open(&id) || reenter_ids.contains(&id)))
@@ -885,7 +974,7 @@ pub async fn finish(
             validator_prompt(),
             &validator_terminal(),
             "validator",
-            false,
+            None,
             prep.deadline,
             &prep.timing,
             prep.wall,
@@ -968,6 +1057,19 @@ pub async fn finish(
     // stays in the report (and state) without a placement
     let (publishable, unpublished): (Vec<Finding>, Vec<Finding>) =
         collapsed.into_iter().partition(is_publishable);
+    // A finding the last complete review could have raised, on code nobody
+    // touched since, is listed instead of posted inline. High severity and
+    // reopened findings are always worth the interruption.
+    let (unchanged, publishable): (Vec<Finding>, Vec<Finding>) =
+        publishable.into_iter().partition(|f| {
+            f.severity < crate::findings::Severity::High
+                && f.severity >= cfg.review.inline_min_severity
+                && prep
+                    .state
+                    .find(&f.id())
+                    .is_none_or(|p| p.status != FindingState::Resolved && !p.reopened)
+                && prep.last_review.as_ref().is_some_and(|r| r.covered(f))
+        });
     let anchored = anchor(
         &prep.diff,
         publishable,
@@ -996,7 +1098,9 @@ pub async fn finish(
         }
         final_findings.push(f.clone());
     }
+    final_findings.extend(unchanged.iter().cloned());
     final_findings.extend(unpublished);
+    let unchanged_code: Vec<&Finding> = unchanged.iter().collect();
 
     // ---- state update ----
     let mut state = prep.state.clone();
@@ -1017,13 +1121,26 @@ pub async fn finish(
             Some(crate::findings::ValidationStatus::Rejected) => FindingState::Rejected,
             _ => FindingState::Uncertain,
         };
-        if state.upsert(f, st) && st == FindingState::Open {
+        let returned = prep
+            .state
+            .find(&f.id())
+            .is_some_and(|p| p.reopened && !p.posted);
+        if (state.upsert(f, st) || returned) && st == FindingState::Open {
             reopened_titles.push(format!(
                 "{}:{} — {}",
                 crate::report::public_code_span(&f.file),
                 f.start_line,
                 f.title
             ));
+        }
+    }
+    for id in &prep.unsettled {
+        // the investigator may have raised it again meanwhile
+        if state
+            .find(id)
+            .is_some_and(|f| f.status == FindingState::Resolved)
+        {
+            state.reinstate(id);
         }
     }
     // A bad key, wrong endpoint or outage answers no call: nothing was
@@ -1116,6 +1233,7 @@ pub async fn finish(
         findings: &final_findings,
         outside_diff: &outside,
         lower_severity: &lower,
+        unchanged_code: &unchanged_code,
         coverage: &coverage,
         coverage_gaps: &prep.coverage_gaps,
         status: Some(status),
@@ -1129,6 +1247,7 @@ pub async fn finish(
         carried_open: carried.len(),
         retrieval_unavailable: prep.retrieval_unavailable.as_deref(),
         resolved: &prep.resolved_titles,
+        withdrawn: &prep.withdrawn_titles,
         reopened: &reopened_titles,
         unvalidated: stats.unvalidated,
     });
@@ -1267,6 +1386,7 @@ mod tests {
             strategy_override: None,
             force: false,
             repository_public: false,
+            replies: Default::default(),
         };
         (dir, cfg, req)
     }
@@ -1601,6 +1721,7 @@ mod tests {
             trigger: String::new(),
             impact: String::new(),
             evidence: vec![],
+            withdrawn: None,
         };
         let mut state = ReviewState {
             findings: vec![
@@ -1666,6 +1787,7 @@ mod tests {
             trigger: String::new(),
             impact: String::new(),
             evidence: vec![],
+            withdrawn: None,
         };
         let mut state = ReviewState::default();
         assert_eq!(super::tracked_block(&state, true), "");

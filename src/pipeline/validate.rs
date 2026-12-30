@@ -3,6 +3,7 @@ use crate::agent::{AgentBudget, AgentRun, StopReason, run_agent_checked};
 use crate::config::{Config, ReasoningEffort};
 use crate::diff::DiffSet;
 use crate::findings::{Finding, ValidationStatus, Verdict};
+use crate::followup::{Recheck, Rejection};
 use crate::prompts;
 use crate::provider::{
     ChatMessage, Completion, LedgerHandle, ModelClient, ProviderError, ToolSpec,
@@ -210,13 +211,15 @@ pub async fn validate_candidates(
     system_prompt: &str,
     terminal: &ToolSpec,
     role: &str,
-    recheck: bool,
+    // `None` when validating new candidates
+    mut rechecked: Option<&mut Recheck<'_>>,
     deadline: std::time::Instant,
     timing: &Recorder,
     wall: std::time::Instant,
     strategy_name: &str,
     phase_name: &str,
 ) -> Option<String> {
+    let recheck = rechecked.is_some();
     // Neither investigator proposals nor prior-run replacements are authority.
     for candidate in candidates.iter_mut() {
         candidate.suggestion = None;
@@ -249,10 +252,12 @@ pub async fn validate_candidates(
         .iter()
         .enumerate()
         .map(|(i, c)| {
-            let checklist = if recheck {
-                String::new()
-            } else {
-                class_checklist(&cfg.playbook, &c.category)
+            // a recheck gets the replies under its finding instead
+            let checklist = match &rechecked {
+                Some(r) => r
+                    .replies
+                    .map_or_else(String::new, |r| r.prompt_block(&c.id())),
+                None => class_checklist(&cfg.playbook, &c.category),
             };
             let full = &excerpts[c.file.as_str()];
             let excerpt = bounded_excerpt(diff, c, full, cfg.review.max_diff_bytes);
@@ -455,6 +460,16 @@ pub async fn validate_candidates(
                                 pending_suggestions.push((i, suggestion));
                             }
                             cand.rationale = Some(v.rationale);
+                            if v.validation_status == ValidationStatus::Rejected
+                                && let Some(r) = rechecked.as_deref_mut()
+                                && r.replies.is_some_and(|r| r.has(&cand_id))
+                            {
+                                let rejection = Rejection {
+                                    explained: v.explained_by_reply,
+                                    quotes: v.confirming_code,
+                                };
+                                r.rejected.insert(i, rejection);
+                            }
                             if v.validation_status == ValidationStatus::Accepted {
                                 "ok:accepted".to_string()
                             } else {
@@ -585,8 +600,30 @@ pub fn class_checklist(playbook: &crate::playbook::Playbook, category: &str) -> 
         .unwrap_or_default()
 }
 
-pub fn recheck_prompt() -> &'static str {
-    prompts::RECHECK
+pub fn recheck_prompt(replies: bool) -> String {
+    if replies {
+        format!("{}{}", prompts::RECHECK, prompts::RECHECK_REPLIES)
+    } else {
+        prompts::RECHECK.to_string()
+    }
+}
+
+pub fn recheck_terminal(replies: bool) -> ToolSpec {
+    let mut spec = validator_terminal();
+    if replies {
+        spec.parameters["properties"]["explained_by_reply"] = serde_json::json!({
+            "type": "boolean",
+            "description": "True only when you reject the finding because the source confirms what a reply explained.",
+        });
+        spec.parameters["properties"]["confirming_code"] = serde_json::json!({
+            "type": "array",
+            "description": "The exact lines at the PR head that prove a rejection, copied without line numbers. Required with explained_by_reply, and when the fix is outside the flagged code.",
+            "items": {"type": "object", "required": ["path", "quote"], "properties": {
+                "path": {"type": "string"}, "quote": {"type": "string"},
+            }},
+        });
+    }
+    spec
 }
 
 #[cfg(test)]
@@ -770,6 +807,8 @@ mod tests {
             rationale: String::new(),
             fix: Some("verified remedy".into()),
             suggestion: None,
+            explained_by_reply: false,
+            confirming_code: vec![],
         };
         assert_eq!(
             approved_fix(&verdict(ValidationStatus::Accepted)).as_deref(),

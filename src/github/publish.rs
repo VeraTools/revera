@@ -196,7 +196,7 @@ pub fn posted_revera_ids(review_comments: &[GhComment], me: &Identity) -> Vec<St
 
 /// Only the trailing marker Rust appends identifies a comment; earlier text
 /// (for example a suggested-change block) cannot spoof it.
-fn revera_id(body: &str) -> Option<String> {
+pub(crate) fn revera_id(body: &str) -> Option<String> {
     let line = body.trim_end().lines().next_back()?;
     let id = line
         .strip_prefix("<!-- revera-id:")?
@@ -232,6 +232,64 @@ fn open_section(state: &ReviewState) -> String {
         }
     }
     s
+}
+
+const CLOSED_PREFIX: &str = "**Closed by Revera:** ";
+/// Comments edited per run; the rest follow on later runs.
+const MAX_CLOSED_EDITS: usize = 20;
+/// GitHub's limit on a comment body, in characters.
+const MAX_COMMENT_CHARS: usize = 65_536;
+
+/// An inline comment body for a finding that is no longer open: what happened,
+/// then the original text folded. The trailing marker keeps identifying it.
+/// `None` when it already says so or the result would not fit.
+fn closed_body(body: &str, f: &StateFinding, head: &str) -> Option<String> {
+    let id = revera_id(body)?;
+    if body.starts_with(CLOSED_PREFIX) {
+        return None;
+    }
+    let (original, _) = body.trim_end().rsplit_once("<!-- revera-id:")?;
+    let what = match &f.withdrawn {
+        Some(w) => format!(
+            "withdrawn after a reply. {}",
+            crate::report::public_line(&w.reason)
+        ),
+        None => format!("resolved as of `{}`.", head.get(..7).unwrap_or(head)),
+    };
+    let out = format!(
+        "{CLOSED_PREFIX}{what}\n\n<details><summary>Original finding</summary>\n\n{}\n\n</details>\n\n<!-- revera-id:{id} -->",
+        original.trim_end()
+    );
+    (chars(&out) <= MAX_COMMENT_CHARS).then_some(out)
+}
+
+/// Mark our inline comments whose finding is resolved or withdrawn. The
+/// summary already says so, so a failed edit only stops further edits.
+async fn mark_closed(
+    api: &GitHubApi,
+    ev: &PrEvent,
+    me: &Identity,
+    comments: &[GhComment],
+    state: &ReviewState,
+    head: &str,
+) {
+    let (owner, repo) = ev.owner_repo();
+    let edits = comments.iter().filter(|c| me.owns(c)).filter_map(|c| {
+        let f = state.find(&revera_id(&c.body)?)?;
+        (f.status == FindingState::Resolved)
+            .then(|| closed_body(&c.body, f, head))
+            .flatten()
+            .map(|body| (c.id, body))
+    });
+    for (id, body) in edits.take(MAX_CLOSED_EDITS) {
+        if let Err(e) = api.update_review_comment(owner, repo, id, &body).await {
+            tracing::warn!(
+                "could not mark an inline comment as closed: {}",
+                crate::redact::diagnostic(&format!("{e:#}"))
+            );
+            return;
+        }
+    }
 }
 
 /// Lines that make a summary-only finding visible to reviewers: its summary
@@ -643,6 +701,7 @@ pub async fn publish(
     };
     pubn.summary_comment_id = Some(comment.id);
     *state = staged;
+    mark_closed(api, ev, &me, &existing_review_comments, state, &report.head).await;
 
     report.publication = pubn.clone();
     Ok(pubn)

@@ -754,7 +754,7 @@ async fn fresh_validator_independently_retrieves_and_keeps_missing_or_conflictin
             crate::prompts::VALIDATOR,
             &validator_terminal(),
             "validator",
-            false,
+            None,
             now + Duration::from_secs(10),
             &Recorder::default(),
             now,

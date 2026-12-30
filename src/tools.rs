@@ -1199,7 +1199,7 @@ mod tests {
         std::fs::create_dir_all(repo.path().join("src")).unwrap();
         std::fs::write(repo.path().join("src/lib.rs"), "tracked\n").unwrap();
         std::fs::write(repo.path().join(".env"), "secret\n").unwrap();
-        run_git(repo.path(), &["add", "--", "src/lib.rs", ".env"]);
+        run_git(repo.path(), &["add", "-f", "--", "src/lib.rs", ".env"]);
         run_git(
             repo.path(),
             &[

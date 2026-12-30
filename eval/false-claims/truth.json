@@ -1,0 +1,44 @@
+{
+  "profile_calls_removed_get_user": {
+    "label": "false"
+  },
+  "to_user_arguments_swapped": {
+    "label": "false"
+  },
+  "fetch_user_prefixes_id": {
+    "label": "false"
+  },
+  "serve_unwrap_panics_on_bad_port": {
+    "label": "false"
+  },
+  "cli_command_fails_without_port": {
+    "label": "false"
+  },
+  "validate_condition_inverted": {
+    "label": "false"
+  },
+  "report_uses_removed_format_row": {
+    "label": "false"
+  },
+  "report_prefix_changes": {
+    "label": "false"
+  },
+  "total_of_empty_cart_is_none": {
+    "label": "false"
+  },
+  "find_raises_stop_iteration": {
+    "label": "false"
+  },
+  "count_ignores_quantity": {
+    "label": "false"
+  },
+  "value_cut_at_second_equals": {
+    "label": "false"
+  },
+  "empty_value_rejected": {
+    "label": "false"
+  },
+  "parse_all_stops_at_bad_line": {
+    "label": "false"
+  }
+}

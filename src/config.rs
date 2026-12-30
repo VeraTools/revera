@@ -74,6 +74,9 @@ pub struct ReviewConfig {
     pub guidance_max_bytes: usize,
     #[serde(default)]
     pub notes: String,
+    /// Show rechecks the replies people wrote under Revera's inline findings.
+    #[serde(default)]
+    pub replies: bool,
 }
 
 #[derive(
@@ -804,6 +807,7 @@ impl Default for ReviewConfig {
             guidance: GuidanceMode::default(),
             guidance_max_bytes: default_guidance_bytes(),
             notes: String::new(),
+            replies: false,
         }
     }
 }
@@ -1817,6 +1821,7 @@ impl Config {
             "guidance": self.review.guidance.as_str(),
             "guidance_max_bytes": self.review.guidance_max_bytes,
             "notes": hex::encode(<sha2::Sha256 as sha2::Digest>::digest(self.review.notes.as_bytes())),
+            "replies": self.review.replies,
             "playbook": self.playbook.digest,
             "web_search": self.web_search,
             "concurrency": self.review.concurrency,

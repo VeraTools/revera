@@ -1,0 +1,64 @@
+{
+  "stats": {
+    "validation": "disabled"
+  },
+  "findings": [
+    {
+      "defect_key": "value_cut_at_second_equals",
+      "severity": "high",
+      "file": "src/lib.rs",
+      "start_line": 4,
+      "title": "parse_kv drops everything after a second '='",
+      "claim": "split_once keeps only the text up to the next '=', so a value that contains '=' is truncated.",
+      "trigger": "parse_kv(\"token=ab==\")",
+      "impact": "Base64 values and URLs are stored incomplete.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/lib.rs",
+          "start_line": 4,
+          "end_line": 4,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "empty_value_rejected",
+      "severity": "medium",
+      "file": "src/lib.rs",
+      "start_line": 7,
+      "title": "parse_kv returns None for an empty value",
+      "claim": "Lines such as `key=` used to parse with an empty value and are now rejected.",
+      "trigger": "parse_kv(\"key=\")",
+      "impact": "Settings that are cleared on purpose disappear.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/lib.rs",
+          "start_line": 7,
+          "end_line": 7,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "parse_all_stops_at_bad_line",
+      "severity": "high",
+      "file": "src/lib.rs",
+      "start_line": 14,
+      "title": "parse_all stops at the first line it cannot parse",
+      "claim": "The iterator chain ends at the first None, so valid lines after a comment or blank line are lost.",
+      "trigger": "parse_all(\"# note\\na=1\")",
+      "impact": "Most of a commented file is ignored.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/lib.rs",
+          "start_line": 14,
+          "end_line": 14,
+          "note": ""
+        }
+      ]
+    }
+  ]
+}

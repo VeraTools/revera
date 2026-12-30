@@ -10,6 +10,8 @@ pub struct PrEvent {
     pub number: u64,
     pub title: String,
     pub body: String,
+    /// Login of the PR author, when the payload has one.
+    pub author: Option<String>,
     pub head_sha: String,
     pub head_ref: String,
     /// `owner/repo` of the head repository (differs on forks).
@@ -85,6 +87,9 @@ pub fn parse(path: &Path) -> Result<PrEvent> {
             .unwrap_or_default()
             .to_string(),
         body: v["pull_request"]["body"].as_str().unwrap_or("").to_string(),
+        author: v["pull_request"]["user"]["login"]
+            .as_str()
+            .map(str::to_string),
         head_sha: str_at(&v, "pull_request.head.sha")?.to_string(),
         head_ref: str_at(&v, "pull_request.head.ref")?.to_string(),
         head_repo_full_name,

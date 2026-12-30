@@ -1,0 +1,64 @@
+{
+  "stats": {
+    "validation": "disabled"
+  },
+  "findings": [
+    {
+      "defect_key": "total_of_empty_cart_is_none",
+      "severity": "medium",
+      "file": "shop/cart.py",
+      "start_line": 11,
+      "title": "total() returns None for an empty cart",
+      "claim": "sum() over an empty generator has no start value, so total([]) no longer returns 0.",
+      "trigger": "total([])",
+      "impact": "Arithmetic on the result raises TypeError.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "shop/cart.py",
+          "start_line": 11,
+          "end_line": 11,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "find_raises_stop_iteration",
+      "severity": "high",
+      "file": "shop/cart.py",
+      "start_line": 21,
+      "title": "find() raises StopIteration for an unknown sku",
+      "claim": "next() raises StopIteration when no item matches, where the old loop returned None.",
+      "trigger": "find([], \"x\")",
+      "impact": "Callers that check for None crash.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "shop/cart.py",
+          "start_line": 21,
+          "end_line": 21,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "count_ignores_quantity",
+      "severity": "medium",
+      "file": "shop/cart.py",
+      "start_line": 16,
+      "title": "count() returns the number of lines instead of units",
+      "claim": "The comprehension counts cart lines, so an item with qty 3 is counted once.",
+      "trigger": "count([{\"qty\": 3}])",
+      "impact": "The cart shows too few units.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "shop/cart.py",
+          "start_line": 16,
+          "end_line": 16,
+          "note": ""
+        }
+      ]
+    }
+  ]
+}

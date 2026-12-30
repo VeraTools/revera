@@ -894,6 +894,7 @@ vera: {}
             strategy_override: None,
             force: false,
             repository_public: false,
+            replies: Default::default(),
         };
         let vera = Arc::new(VeraClient {
             exe: "true".into(),
@@ -925,6 +926,9 @@ vera: {}
             state: ReviewState::default(),
             rechecks: vec![],
             resolved_titles: vec![],
+            withdrawn_titles: vec![],
+            unsettled: vec![],
+            last_review: None,
             partial_reasons: vec![],
             retrieval_unavailable: None,
             stats: Default::default(),

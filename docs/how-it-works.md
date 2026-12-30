@@ -270,7 +270,27 @@ On a new push, prior open findings are re-checked by the validator against
 the new head: a finding that no longer holds is `resolved`; a resolved
 finding that reappears is `reopened` and published again; still-valid,
 already-posted findings are left alone. New candidates are deduplicated
-against prior ids.
+against prior ids. With [`review.replies`](configuration.md#review), the
+recheck also sees replies under the finding and can withdraw it when the code
+confirms them.
+
+- **Resolved:** the code changed and the defect is gone.
+- **Withdrawn:** the finding was wrong, and code quoted from outside the
+  flagged lines proves it.
+  This also applies to security findings; accepting a risk is not proof.
+- **Open:** everything else, including "won't fix".
+
+When a finding is resolved or withdrawn, Revera edits its inline comment to say
+so and folds the original text. The thread itself stays unresolved: resolving
+it would need permission to write repository contents. A failed edit does not
+affect the review.
+
+A new medium-severity finding is listed in the summary under "New findings on
+code unchanged since the last review", not posted inline, when the last
+complete review covered that file and neither the flagged lines nor the cited
+evidence changed since (within three lines). High-severity and reopened findings are still posted
+inline. If the last reviewed commit is unavailable, for example after a force
+push, or the same commit is reviewed again, placement does not change.
 
 ## Strategies
 
@@ -330,6 +350,7 @@ src/
   config.rs     revera.yaml schema, env expansion, profiles, effective validation
   diff.rs       unified diff → hunks → reviewable lines
   findings.rs   finding and verdict schema, ids, candidate collapsing
+  followup.rs   replies, withdrawn findings and code unchanged since the last review
   fix/          sandboxed fix generation, patch policy checks and verification
   fsutil.rs     symlink-safe, atomic repo and state file operations
   git.rs        git subprocesses: revisions, merge-base, diff, patch and tree ids, grep

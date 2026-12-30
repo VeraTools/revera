@@ -1,6 +1,8 @@
 pub const INVESTIGATOR: &str = include_str!("../prompts/investigator.md");
 pub const VALIDATOR: &str = include_str!("../prompts/validator.md");
 pub const RECHECK: &str = include_str!("../prompts/recheck.md");
+/// Added to `RECHECK` only when `review.replies` is on.
+pub const RECHECK_REPLIES: &str = include_str!("../prompts/recheck_replies.md");
 pub const LEAD_PLAN: &str = include_str!("../prompts/lead_plan.md");
 pub const LEAD_SYNTHESIZE: &str = include_str!("../prompts/lead_synthesize.md");
 pub const WORKER: &str = include_str!("../prompts/worker.md");
@@ -16,6 +18,7 @@ pub fn prompt_version() -> String {
         INVESTIGATOR,
         VALIDATOR,
         RECHECK,
+        RECHECK_REPLIES,
         LEAD_PLAN,
         LEAD_SYNTHESIZE,
         WORKER,

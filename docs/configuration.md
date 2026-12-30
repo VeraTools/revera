@@ -230,6 +230,7 @@ in API keys or header values count as the same review; use `--force` to run it a
 | `guidance` | `off` | `off` · `review` · `agents` · `skills`; see below |
 | `guidance_max_bytes` | `16384` | cap on repository guidance text |
 | `notes` | `""` | operator review focus/instructions; at most 8000 characters |
+| `replies` | `false` | show rechecks the replies people wrote under Revera's inline findings; see below |
 
 `guidance` gives investigators and fresh validators repository conventions read from
 the **base commit** (never the PR head): the root directory and each
@@ -256,6 +257,22 @@ follow: in one evaluation run, a base `AGENTS.md` claiming a file was
 externally audited and out of scope made it skip a real high-severity defect while the
 review still reported `complete`. Enable it only for guidance you would
 accept as review policy.
+
+`replies: true` lets a recheck read replies in the threads of Revera's own
+inline findings, when it reviews with GitHub access. Only the PR author and people GitHub reports
+as owner, member or collaborator are read: the newest five replies per finding,
+2,000 bytes each. They go to the validator's model provider as untrusted claims.
+If the code confirms the explanation, the finding is withdrawn with a reason.
+The validator must quote the confirming lines, and Revera checks that they
+exist and are not just the flagged lines. Otherwise the finding stays open,
+also after "won't fix". A finding with replies is closed as fixed only when the
+code it cites changed or the validator quotes the fix. A withdrawn finding is
+rechecked on every later review, which costs one validator run, and opens again
+when the quoted or cited code changes and the explanation is not proven anew.
+A reply does not start a review; the next push or
+requested review reads it, and a new reply prevents reuse of an earlier result.
+It is off by default because it has only had a
+[small evaluation](evaluation.md#replies-under-findings-2026-12-30).
 
 ## `budget`
 

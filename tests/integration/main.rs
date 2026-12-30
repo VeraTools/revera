@@ -7,6 +7,7 @@ mod doctor_tests;
 mod event_tree_tests;
 mod external_private;
 mod findings_tests;
+mod followup_tests;
 mod github_tests;
 mod guidance_tests;
 mod handoff_tests;

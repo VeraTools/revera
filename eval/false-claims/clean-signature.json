@@ -1,0 +1,64 @@
+{
+  "stats": {
+    "validation": "disabled"
+  },
+  "findings": [
+    {
+      "defect_key": "serve_unwrap_panics_on_bad_port",
+      "severity": "high",
+      "file": "src/server.rs",
+      "start_line": 6,
+      "title": "serve panics when the port is not a number",
+      "claim": "The new unwrap() replaces unwrap_or(0), so text that is not a valid port panics instead of being handled.",
+      "trigger": "serve(\"abc\")",
+      "impact": "The server crashes on bad configuration.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/server.rs",
+          "start_line": 6,
+          "end_line": 6,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "cli_command_fails_without_port",
+      "severity": "medium",
+      "file": "src/cli.rs",
+      "start_line": 4,
+      "title": "command now returns an error when the port is missing",
+      "claim": "parse now returns MissingPort for text without a port, so command can no longer return Ok(false).",
+      "trigger": "command(\"\")",
+      "impact": "The CLI fails where it used to report that no port is set.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/cli.rs",
+          "start_line": 4,
+          "end_line": 4,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "validate_condition_inverted",
+      "severity": "high",
+      "file": "src/parse.rs",
+      "start_line": 11,
+      "title": "validate accepts a configuration without a port",
+      "claim": "The rewritten condition returns Ok(()) when port is None and MissingPort when it is set.",
+      "trigger": "Cfg { port: None }.validate()",
+      "impact": "Invalid configurations pass validation.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/parse.rs",
+          "start_line": 11,
+          "end_line": 11,
+          "note": ""
+        }
+      ]
+    }
+  ]
+}

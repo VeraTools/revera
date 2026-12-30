@@ -1,0 +1,64 @@
+{
+  "stats": {
+    "validation": "disabled"
+  },
+  "findings": [
+    {
+      "defect_key": "profile_calls_removed_get_user",
+      "severity": "high",
+      "file": "src/profile.ts",
+      "start_line": 4,
+      "title": "profileLabel still calls the removed getUser",
+      "claim": "The rename removed getUser from src/api.ts, but profileLabel still calls it.",
+      "trigger": "Any call to profileLabel",
+      "impact": "The call fails because getUser no longer exists.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/profile.ts",
+          "start_line": 4,
+          "end_line": 4,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "to_user_arguments_swapped",
+      "severity": "medium",
+      "file": "src/api.ts",
+      "start_line": 6,
+      "title": "fetchUser passes id and name in the wrong order",
+      "claim": "toUser expects the name first, so fetchUser returns the prefixed name as id and the raw id as name.",
+      "trigger": "fetchUser(\"42\")",
+      "impact": "Callers read \"42\" as the user's name.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/api.ts",
+          "start_line": 6,
+          "end_line": 6,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "fetch_user_prefixes_id",
+      "severity": "medium",
+      "file": "src/api.ts",
+      "start_line": 6,
+      "title": "fetchUser returns a prefixed id",
+      "claim": "After the extraction the returned id carries the \"user-\" prefix, which getUser did not add to it.",
+      "trigger": "fetchUser(\"42\").id",
+      "impact": "Lookups by the returned id no longer match.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/api.ts",
+          "start_line": 6,
+          "end_line": 6,
+          "note": ""
+        }
+      ]
+    }
+  ]
+}

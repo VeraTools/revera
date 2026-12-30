@@ -260,6 +260,7 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
             assert_eq!(finding.id(), id1);
             st.findings.push(StateFinding {
                 id: id1,
+                withdrawn: None,
                 category: finding.category,
                 status: rng.pick(&states),
                 file,

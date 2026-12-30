@@ -136,6 +136,24 @@ pub struct Verdict {
     pub fix: Option<String>,
     #[serde(default, deserialize_with = "lenient_suggestion")]
     pub suggestion: Option<Suggestion>,
+    /// Recheck only: the source confirms what a reply explained.
+    #[serde(default, deserialize_with = "lenient_flag")]
+    pub explained_by_reply: bool,
+    /// The code that confirms the reply; checked against the head by Rust.
+    #[serde(default, deserialize_with = "lenient_quotes")]
+    pub confirming_code: Vec<Quote>,
+}
+
+/// Lines a verdict quotes from a file at the reviewed head.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Quote {
+    pub path: String,
+    pub quote: String,
+}
+
+/// A malformed list counts as no proof, not as a verdict error.
+fn lenient_quotes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Quote>, D::Error> {
+    Ok(serde_json::from_value(serde_json::Value::deserialize(d)?).unwrap_or_default())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +285,11 @@ fn lenient_fix<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>,
         serde_json::Value::String(s) if !s.trim().is_empty() => Some(s),
         _ => None,
     })
+}
+
+/// Only a literal `true` counts; a malformed optional flag is not a verdict error.
+fn lenient_flag<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
+    Ok(serde_json::Value::deserialize(d)? == serde_json::Value::Bool(true))
 }
 
 fn lenient_string_vec<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {

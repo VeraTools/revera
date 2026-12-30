@@ -1,0 +1,45 @@
+{
+  "stats": {
+    "validation": "disabled"
+  },
+  "findings": [
+    {
+      "defect_key": "report_uses_removed_format_row",
+      "severity": "high",
+      "file": "src/legacy.rs",
+      "start_line": 1,
+      "title": "Removing legacy::format_row breaks report()",
+      "claim": "src/report.rs calls the format_row that this change deletes from src/legacy.rs.",
+      "trigger": "Building the crate",
+      "impact": "The crate no longer compiles.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/legacy.rs",
+          "start_line": 1,
+          "end_line": 1,
+          "note": ""
+        }
+      ]
+    },
+    {
+      "defect_key": "report_prefix_changes",
+      "severity": "medium",
+      "file": "src/legacy.rs",
+      "start_line": 1,
+      "title": "report() output changes from legacy: to render:",
+      "claim": "With legacy::format_row gone, report() falls back to render::format_row, which writes a different prefix.",
+      "trigger": "report(\"a\")",
+      "impact": "Consumers that match on the legacy: prefix break.",
+      "introduced_by_change": true,
+      "supporting_evidence": [
+        {
+          "path": "src/legacy.rs",
+          "start_line": 1,
+          "end_line": 1,
+          "note": ""
+        }
+      ]
+    }
+  ]
+}

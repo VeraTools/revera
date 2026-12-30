@@ -55,6 +55,7 @@ fn fixture() -> (tempfile::TempDir, ReviewRequest) {
         strategy_override: None,
         force: true,
         repository_public: false,
+        replies: Default::default(),
     };
     (d, req)
 }

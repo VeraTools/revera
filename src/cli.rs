@@ -663,6 +663,7 @@ async fn review(a: ReviewArgs) -> i32 {
         .out
         .clone()
         .unwrap_or_else(|| PathBuf::from(".revera/last-report.json"));
+    let mut replies = crate::followup::Replies::default();
     let (base, head, title, pr_body) = match &ev {
         Some(e) => {
             let current = match crate::git::current_head(&repo).await {
@@ -705,6 +706,23 @@ async fn review(a: ReviewArgs) -> i32 {
                         let me =
                             crate::github::publish::Identity::resolve(api, &cfg.github.bot_login)
                                 .await;
+                        if cfg.review.replies {
+                            match api.list_review_comments(owner, rname, e.number).await {
+                                Ok(inline) => {
+                                    replies = crate::followup::Replies::collect(
+                                        &inline,
+                                        &me,
+                                        e.author.as_deref(),
+                                    );
+                                }
+                                // findings stay open without them; the next
+                                // review reads the thread again
+                                Err(err) => tracing::warn!(
+                                    "could not read replies to earlier findings: {}",
+                                    crate::redact::diagnostic(&format!("{err:#}"))
+                                ),
+                            }
+                        }
                         crate::github::publish::find_managed(
                             &comments,
                             &cfg.github.summary_marker,
@@ -783,6 +801,7 @@ async fn review(a: ReviewArgs) -> i32 {
         strategy_override: strategy,
         force: a.force,
         repository_public: ev.as_ref().is_some_and(|e| e.repository_public),
+        replies,
     };
     match pipeline_run(&cfg, &req).await {
         Ok((mut report, mut state)) => {

@@ -1747,7 +1747,7 @@ async fn inline_rejected_escapes_backtick_path_and_neutralizes_state_spoof() {
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.method == "PATCH")
+        .find(|r| r.method == "PATCH" && r.url.path().contains("/issues/comments/"))
         .expect("summary patch");
     let v: serde_json::Value = serde_json::from_slice(&patch_req.body).unwrap();
     let summary_body = v["body"].as_str().unwrap();
@@ -1855,7 +1855,7 @@ async fn last_summary_body(server: &MockServer) -> String {
         .unwrap()
         .into_iter()
         .rev()
-        .find(|r| r.method == "PATCH")
+        .find(|r| r.method == "PATCH" && r.url.path().contains("/issues/comments/"))
         .expect("summary patch");
     let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
     v["body"].as_str().unwrap().to_string()
@@ -2149,4 +2149,109 @@ async fn reopened_comment_posted_before_a_failed_summary_is_not_duplicated() {
     ]);
     let st = republish_reopened(&f, &body, st, &summary, both, 0).await;
     assert!(st.has_posted(&f.id()));
+}
+
+// ---------- inline comments of closed findings ----------
+
+/// Publish a run that closed `f`, whose thread is `comments`; returns the
+/// PATCH bodies sent to inline comments, by comment id.
+async fn closing_edits(
+    f: &Finding,
+    withdrawn: Option<&str>,
+    comments: serde_json::Value,
+    patch_status: u16,
+) -> Vec<(String, String)> {
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    mount_issue_comments(&server, json!([])).await;
+    mount_summary_writes(&server, 555).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(wiremock::matchers::path_regex(
+            "^/repos/acme/widgets/pulls/comments/[0-9]+$",
+        ))
+        .respond_with(move |r: &wiremock::Request| {
+            let id: u64 = r.url.path().rsplit('/').next().unwrap().parse().unwrap();
+            ResponseTemplate::new(patch_status).set_body_json(json!({"id": id}))
+        })
+        .mount(&server)
+        .await;
+    let mut st = ReviewState::default();
+    st.upsert(f, FindingState::Open);
+    st.mark_posted(&[f.id()]);
+    match withdrawn {
+        Some(reason) => st.withdraw(&f.id(), reason, vec![]),
+        None => st.mark(&f.id(), FindingState::Resolved),
+    }
+    let mut rep = report(vec![]);
+    run_publish(&fast_api(&server), &mut rep, &mut st)
+        .await
+        .unwrap();
+    assert_eq!(rep.status, RunStatus::Complete);
+    server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method.as_str() == "PATCH" && r.url.path().contains("/pulls/comments/"))
+        .map(|r| {
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            let id = r.url.path().rsplit('/').next().unwrap().to_string();
+            (id, v["body"].as_str().unwrap().to_string())
+        })
+        .collect()
+}
+
+fn inline_comment(id: u64, author: &str, body: &str) -> serde_json::Value {
+    json!({"id": id, "body": body, "user": {"login": author}})
+}
+
+#[tokio::test]
+async fn resolved_finding_marks_only_our_comment_and_only_once() {
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    let bot = "github-actions[bot]";
+    let thread = json!([
+        inline_comment(100, bot, &body),
+        inline_comment(101, "mallory", &body),
+        inline_comment(102, bot, "unrelated"),
+    ]);
+    let edits = closing_edits(&f, None, thread, 200).await;
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    let (id, text) = &edits[0];
+    assert_eq!(id, "100");
+    assert!(
+        text.starts_with("**Closed by Revera:** resolved as of `aaaaaaa`.\n\n<details>"),
+        "{text}"
+    );
+    assert!(text.contains("**[high] t**"), "{text}");
+    let marker = format!("\n<!-- revera-id:{} -->", f.id());
+    assert!(text.ends_with(&marker) && text.matches("revera-id").count() == 1);
+
+    let again = json!([inline_comment(100, bot, text)]);
+    assert!(closing_edits(&f, None, again, 200).await.is_empty());
+}
+
+#[tokio::test]
+async fn withdrawn_reason_is_neutralized_and_a_refused_edit_is_harmless() {
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    let bot = "github-actions[bot]";
+    let thread = json!([
+        inline_comment(100, bot, &body),
+        inline_comment(101, bot, &body)
+    ]);
+    // 403: the review above still completes, and no further edit is tried
+    let edits = closing_edits(&f, Some("ok @everyone <!-- x"), thread, 403).await;
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    let text = &edits[0].1;
+    assert!(text.contains("withdrawn after a reply. ok "), "{text}");
+    assert!(
+        !text.contains("@everyone") && !text.contains("<!-- x"),
+        "{text}"
+    );
 }

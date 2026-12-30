@@ -219,6 +219,7 @@ impl CarriedFinding {
             status: crate::state::FindingState::Open,
             posted: true,
             reopened: false,
+            withdrawn: None,
         };
         Finding {
             source: "carried".into(),
@@ -504,6 +505,8 @@ pub struct Summary<'a> {
     pub outside_diff: &'a [&'a Finding],
     /// Accepted findings below `review.inline_min_severity`.
     pub lower_severity: &'a [&'a Finding],
+    /// Accepted findings on code the last complete review already covered.
+    pub unchanged_code: &'a [&'a Finding],
     pub coverage: &'a str,
     pub coverage_gaps: &'a [String],
     pub status: Option<RunStatus>,
@@ -521,6 +524,8 @@ pub struct Summary<'a> {
     /// Retrieval degradation to surface (`None` when Vera worked or is off).
     pub retrieval_unavailable: Option<&'a str>,
     pub resolved: &'a [String],
+    /// Prior findings a reply explained, with the validator's reason.
+    pub withdrawn: &'a [String],
     pub reopened: &'a [String],
     /// Candidates reported without validation (evaluation-only runs).
     pub unvalidated: usize,
@@ -622,6 +627,7 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
         .outside_diff
         .iter()
         .chain(inp.lower_severity)
+        .chain(inp.unchanged_code)
         .map(|f| f.id())
         .collect();
     for f in accepted.iter().filter(|f| !outside_ids.contains(&f.id())) {
@@ -642,6 +648,12 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
             s.push_str(&format!("- {}\n", summary_entry(f)));
         }
     }
+    if !inp.unchanged_code.is_empty() {
+        s.push_str("\n### New findings on code unchanged since the last review\n\n");
+        for f in inp.unchanged_code {
+            s.push_str(&format!("- {}\n", summary_entry(f)));
+        }
+    }
     if !inp.lower_severity.is_empty() {
         s.push_str("\n### Lower-severity findings (not posted inline)\n\n");
         for f in inp.lower_severity {
@@ -657,6 +669,12 @@ pub fn summary_markdown(inp: &Summary<'_>) -> String {
     if !inp.resolved.is_empty() {
         s.push_str("\n### Resolved since last review\n\n");
         for t in inp.resolved {
+            s.push_str(&format!("- {}\n", public_line(t)));
+        }
+    }
+    if !inp.withdrawn.is_empty() {
+        s.push_str("\n### Withdrawn after a reply\n\n");
+        for t in inp.withdrawn {
             s.push_str(&format!("- {}\n", public_line(t)));
         }
     }
