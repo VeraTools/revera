@@ -761,17 +761,16 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 && (ledger.request_count() >= limits.budget.run_max_requests
                     || Instant::now() >= until);
             if share_used {
-                let skipped = batch
-                    .iter()
-                    .filter(|f| f.validation_status.is_none())
-                    .count();
+                let unsettled = batch.iter().filter(|f| f.validation_status.is_none());
+                let skipped = unsettled.count() - recheck.failed;
                 if skipped > 0 {
                     let s = if skipped == 1 { "" } else { "s" };
                     coverage_gaps.push(format!(
                         "{skipped} withdrawn finding{s} not rechecked (their share of the budget is used up)"
                     ));
                 }
-            } else if let Some(r) = clean {
+            }
+            if let Some(r) = clean.filter(|_| !share_used || recheck.failed > 0) {
                 partial_reasons.push(r.replace("validations", "rechecks"));
             }
             let offset = if kept { due } else { 0 };
@@ -815,9 +814,14 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                         .await;
                 // an incomplete review may not have seen what changed before it
                 let comparable = state.last_status == Some(RunStatus::Complete);
-                // quoting only the edited flagged lines shows a fix
+                let changed = !comparable
+                    || crate::followup::cited_changed(&repo, &read, &head_sha, old).await;
+                let quotes_old_code = proof.as_ref().is_some_and(|p| !p.is_new);
+                // quoting only the edited flagged lines shows a fix, and code
+                // that was there before cannot be one
                 let explained = (rejection.explained && proof.as_ref().is_none_or(|p| p.explains))
-                    || (comparable && read.lines == head_sha);
+                    || (comparable && read.lines == head_sha)
+                    || (quotes_old_code && !changed);
                 if let Some(proof) = proof
                     .as_ref()
                     .filter(|_| explained && req.replies.has(prior_id))
@@ -830,12 +834,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                     continue;
                 }
                 // a withdrawal that lost its proof needs a new one
-                let fixed = !explained
-                    && (proof.is_some()
-                        || !was_withdrawn
-                            && (!comparable
-                                || crate::followup::cited_changed(&repo, &read, &head_sha, old)
-                                    .await));
+                let fixed = !explained && (proof.is_some() || !was_withdrawn && changed);
                 if !fixed {
                     tracing::info!("finding {prior_id} stays open: rejected without proof");
                     rc.validation_status = None;

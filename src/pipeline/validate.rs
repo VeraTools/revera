@@ -413,6 +413,22 @@ pub async fn validate_candidates(
         let cand = &mut candidates[i];
         // only this run's verdict may approve a remedy
         cand.validated_fix = None;
+        // stopped by the limits all candidates share, not by a failure
+        let out_of_budget = skipped
+            || match &run {
+                Err(e) => matches!(e, ProviderError::BudgetExhausted),
+                Ok(run) => match run.stopped {
+                    StopReason::ProviderError(why) => {
+                        why == ProviderError::BudgetExhausted.public_reason()
+                    }
+                    // budgets are whole seconds, so a run can end a little early
+                    StopReason::TimeBudget => {
+                        deadline.saturating_duration_since(std::time::Instant::now())
+                            < std::time::Duration::from_secs(2)
+                    }
+                    _ => false,
+                },
+            };
         let outcome: String = if skipped {
             clean = false;
             reason = Some("run time budget exhausted".into());
@@ -538,6 +554,12 @@ pub async fn validate_candidates(
                 }
             }
         };
+        if let Some(r) = rechecked.as_deref_mut()
+            && cand.validation_status.is_none()
+            && !out_of_budget
+        {
+            r.failed += 1;
+        }
         timing.record_queued(phase_name, &cand_id, exec_start, queue_ms, wall, &outcome);
     }
     // Check optional suggestions after all validators finish so git blob reads

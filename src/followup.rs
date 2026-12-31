@@ -137,6 +137,8 @@ pub struct Recheck<'a> {
     pub unproven: HashSet<String>,
     /// By index of the rechecked finding.
     pub rejected: HashMap<usize, Rejection>,
+    /// Rechecks without a verdict for another reason than the shared limits.
+    pub failed: usize,
 }
 
 /// A rejection of a finding that has, or may have, replies. It closes the
@@ -397,6 +399,9 @@ pub struct Proof {
     /// It shows more than an edit of the flagged lines, so it can also prove
     /// that the finding was wrong.
     pub explains: bool,
+    /// Some of it was not there when the finding was read. Code that was there
+    /// already cannot be the fix.
+    pub is_new: bool,
 }
 
 /// The quoted code as references, or `None` unless every quote is present at
@@ -424,7 +429,13 @@ pub async fn proven(
     let edited = replacements(repo, prev, head, f).await;
     let mut beyond_flagged = false;
     let mut explains = false;
+    let mut is_new = false;
     let mut out = vec![];
+    let find = |lines: &[String], want: &[&str]| {
+        lines
+            .windows(want.len())
+            .position(|w| w.iter().map(|l| l.trim()).eq(want.iter().copied()))
+    };
     for q in quotes {
         let want: Vec<&str> = q.quote.trim().lines().map(str::trim).collect();
         // a brace or a blank line proves nothing
@@ -438,14 +449,16 @@ pub async fn proven(
         beyond_flagged |= q.path != f.file || beyond.peek().is_some();
         explains |= q.path != f.file || beyond.any(|l| !edited.contains(*l));
         let lines = lines_at(repo, head, &q.path).await?;
-        let at = lines
-            .windows(want.len())
-            .position(|w| w.iter().map(|l| l.trim()).eq(want.iter().copied()))?;
+        let at = find(&lines, &want)?;
+        is_new |= !lines_at(repo, prev, &q.path)
+            .await
+            .is_some_and(|before| find(&before, &want).is_some());
         out.push(new_ref(&q.path, &lines[at..at + want.len()]));
     }
     beyond_flagged.then_some(Proof {
         code: out,
         explains,
+        is_new,
     })
 }
 

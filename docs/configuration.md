@@ -266,7 +266,8 @@ If the code confirms the explanation, the finding is withdrawn with a reason.
 The validator must quote the confirming lines, and Revera checks that they
 exist and are not just the flagged lines or an edit of them. Otherwise the finding stays open,
 also after "won't fix". A finding with replies is closed as fixed only when the
-code it cites changed or the validator quotes the fix. The same applies to every
+code it cites changed or the validator quotes the fix, which must be code that was
+not there before. The same applies to every
 finding when GitHub does not return the replies. If the last review was
 incomplete, or the commit the finding was read at is gone, Revera cannot compare
 the code and accepts the validator's verdict that the defect is fixed. A withdrawn finding is
