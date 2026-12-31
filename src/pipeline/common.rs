@@ -782,8 +782,12 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 }
             }
             match st {
-                // already closed and listed as such
-                Some(FindingState::Resolved) if was_withdrawn => rc.validation_status = None,
+                // already closed and listed as such; the proof was checked above
+                Some(FindingState::Resolved)
+                    if was_withdrawn && recheck.rejected.contains_key(&i) =>
+                {
+                    rc.validation_status = None;
+                }
                 _ if was_withdrawn => {
                     rc.validation_status = None;
                     unsettled.push(prior_id.clone());

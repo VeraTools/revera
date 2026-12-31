@@ -745,3 +745,58 @@ async fn late_placement_is_for_medium_findings_and_cleans_their_range() {
     assert_eq!(inline_keys(&r), ["**[low] title small**"]);
     assert_eq!(state.find(&id("late", "a.rs")).unwrap().end_line, None);
 }
+
+#[tokio::test]
+async fn a_withdrawal_that_lost_its_proof_reopens_without_a_reply() {
+    let mut pr = withdrawn_pr().await;
+    pr.replies = Replies::default();
+    pr.push(&[("b.rs", numbered("b").replace("b line 5\n", ""))]);
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(
+        state.find(&id("k", "a.rs")).unwrap().status,
+        FindingState::Open
+    );
+}
+
+#[tokio::test]
+async fn a_withdrawal_watches_the_cited_code_after_a_shift_and_a_nearby_edit() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+    pr.reply(&fid, "the caller checks this");
+    let moved = format!(
+        "{}{}",
+        "top\n".repeat(12),
+        numbered("a").replace("a line 19\n", "a line 19 edited\n")
+    );
+    pr.push(&[("a.rs", moved.clone())]);
+    pr.on_recheck("rejected", true);
+    let (_, state) = pr.review(vec![]).await;
+    assert!(state.is_withdrawn(&fid));
+    // only the cited line changes; the quoted code in b.rs stays
+    pr.push(&[("a.rs", moved.replace("a line 20\n", "a line 20 edited\n"))]);
+    pr.on_recheck("uncertain", false);
+    let (_, state) = pr.review(vec![]).await;
+    assert!(!state.is_withdrawn(&fid));
+}
+
+#[test]
+fn a_full_state_drops_closed_findings_before_withdrawn_ones() {
+    let add = |state: &mut ReviewState, key: &str| {
+        let f = serde_json::from_value(finding(key, "low", "a.rs", 1)).unwrap();
+        state.upsert(&f, FindingState::Open);
+        id(key, "a.rs")
+    };
+    let mut state = ReviewState::default();
+    let withdrawn = add(&mut state, "withdrawn");
+    state.withdraw(&withdrawn, "the caller checks", vec![]);
+    for i in 0..250 {
+        let closed = add(&mut state, &format!("k{i}"));
+        state.mark(&closed, FindingState::Resolved);
+    }
+    state.record_outcome("b", "h", "p", "k", revera::report::RunStatus::Complete);
+    assert!(state.findings.len() < 251);
+    assert!(state.is_withdrawn(&withdrawn));
+}

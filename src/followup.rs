@@ -2,7 +2,7 @@
 //! wrote under them, the code a withdrawn finding depended on, and which code
 //! the last complete review already covered.
 
-use crate::diff::{DiffLineKind, DiffSet, parse_unified};
+use crate::diff::{DiffLineKind, DiffSet, FileStatus, Hunk, parse_unified};
 use crate::findings::{Finding, Quote};
 use crate::github::api::GhComment;
 use crate::github::publish::{Identity, revera_id};
@@ -225,6 +225,29 @@ fn spans<'a>(f: &'a Finding, at: &'a ReadAt) -> impl Iterator<Item = (&'a str, &
     }))
 }
 
+/// Where an old line is after the changes in `hunks`; for a removed line,
+/// where it was.
+fn line_now(hunks: &[Hunk], line: u32) -> u32 {
+    let mut now = line;
+    for h in hunks {
+        if line < h.old_start {
+            break;
+        }
+        if line < h.old_start + h.old_len {
+            let mut at = h.new_start;
+            for l in &h.lines {
+                at = l.new_no.unwrap_or(at);
+                if l.old_no == Some(line) {
+                    break;
+                }
+            }
+            return at.max(1);
+        }
+        now = (line + h.new_start + h.new_len).saturating_sub(h.old_start + h.old_len);
+    }
+    now.max(1)
+}
+
 /// The code a stored finding cites, as content that can be found again after
 /// lines shift. The commit its line numbers were read at is preferred while
 /// that text is still present at `head`.
@@ -239,10 +262,17 @@ pub async fn cited_refs(repo: &Path, at: &ReadAt, head: &str, f: &Finding) -> Ve
         } else {
             lines_at(repo, prev, path).await
         };
-        let code = before
+        let mut code = before
             .and_then(|b| code_ref(path, start, end, &b))
-            .filter(|c| holds(c, &now))
-            .or_else(|| code_ref(path, start, end, &now));
+            .filter(|c| holds(c, &now));
+        if code.is_none() {
+            // edited since: take the same place in the current file
+            let diff = crate::git::diff_trees(repo, prev, head, Some(path)).await;
+            let files = parse_unified(&diff.unwrap_or_default()).files;
+            let hunks = files.first().map_or(&[][..], |d| &d.hunks);
+            let (start, end) = (line_now(hunks, start), line_now(hunks, end.max(start)));
+            code = code_ref(path, start, end, &now);
+        }
         if let Some(c) = code
             && !out.contains(&c)
         {
@@ -436,8 +466,10 @@ impl LastReview {
             .iter()
             .filter(|d| d.new_path == path || d.old_path == path)
             .any(|d| {
-                // a rename or binary change has no hunks to compare with
+                // a rename or binary change has no hunks to compare with, and a
+                // deleted file no lines at the head
                 d.hunks.is_empty()
+                    || d.status == FileStatus::Deleted
                     || d.hunks.iter().any(|h| {
                         start < h.new_start.saturating_add(h.new_len.max(1)) && h.new_start <= end
                     })
@@ -595,5 +627,37 @@ mod tests {
             "diff --git a/a.rs b/a.rs\nindex 1..2 100644\nBinary files a/a.rs and b/a.rs differ\n";
         assert_eq!(parse_unified(binary).files.len(), 1);
         assert!(!review(binary).covered(&f));
+    }
+
+    #[test]
+    fn old_lines_are_found_after_insertions_edits_and_removals() {
+        let text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1,2 +1,4 @@\n+n\n+n\n l1\n l2\n@@ -10,4 +12,3 @@\n l10\n-l11\n-l12\n+e11\n l13\n";
+        let hunks = &parse_unified(text).files[0].hunks;
+        let now: Vec<u32> = [1, 2, 5, 10, 13, 20]
+            .iter()
+            .map(|l| line_now(hunks, *l))
+            .collect();
+        assert_eq!(now, [3, 4, 7, 12, 14, 21]);
+        // removed lines map to the place of the edit
+        assert!((12..=13).contains(&line_now(hunks, 11)));
+        assert_eq!(line_now(&[], 9), 9);
+    }
+
+    #[test]
+    fn deleting_cited_code_counts_as_a_change() {
+        let text = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        let gone = "diff --git a/b.rs b/b.rs\ndeleted file mode 100644\n--- a/b.rs\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n";
+        let f: Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "medium", "file": "a.rs", "start_line": 1,
+            "title": "t", "claim": "c", "trigger": "t", "impact": "i",
+            "introduced_by_change": true,
+            "supporting_evidence": [{"path": "b.rs", "start_line": 2, "end_line": 2}],
+        }))
+        .unwrap();
+        let last = LastReview {
+            reviewed: parse_unified(text),
+            since: parse_unified(gone),
+        };
+        assert!(!last.covered(&f));
     }
 }

@@ -428,19 +428,17 @@ impl ReviewState {
     }
 
     fn prune(&mut self) {
+        let closed =
+            |f: &StateFinding| matches!(f.status, FindingState::Resolved | FindingState::Rejected);
         while self.findings.len() > MAX_STATE_FINDINGS {
-            match self
+            // withdrawn findings are still rechecked, so they go after the other closed ones
+            let oldest = self
                 .findings
                 .iter()
-                .position(|f| matches!(f.status, FindingState::Resolved | FindingState::Rejected))
-            {
-                Some(i) => {
-                    self.findings.remove(i);
-                }
-                None => {
-                    self.findings.remove(0);
-                }
-            }
+                .position(|f| closed(f) && f.withdrawn.is_none())
+                .or_else(|| self.findings.iter().position(closed))
+                .unwrap_or(0);
+            self.findings.remove(oldest);
         }
     }
 
