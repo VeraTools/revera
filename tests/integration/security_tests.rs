@@ -769,3 +769,53 @@ fn checked_suggestion_rejects_every_unsafe_control_range() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_pull_request_cannot_hide_its_changes_with_attributes() {
+    let d = tempfile::tempdir().unwrap();
+    let r = d.path();
+    sh_git(r, &["init", "-q", "-b", "main"]);
+    std::fs::write(r.join(".gitattributes"), "*.gen -diff\n").unwrap();
+    for file in ["a.rs", "b.gen", "c.bin"] {
+        std::fs::write(r.join(file), "old\n").unwrap();
+    }
+    std::fs::write(
+        r.join(".gitmodules"),
+        "[submodule \"s\"]\n\tpath = s\n\turl = ./s\n",
+    )
+    .unwrap();
+    sh_git(r, &["add", "."]);
+    let link = |n: &str| format!("160000,{},s", n.repeat(40));
+    sh_git(r, &["update-index", "--add", "--cacheinfo", &link("1")]);
+    sh_git(r, &["commit", "-qm", "base"]);
+    let base = sh_git(r, &["rev-parse", "HEAD"]);
+    std::fs::write(r.join(".gitattributes"), "* -diff\n").unwrap();
+    std::fs::write(r.join("a.rs"), "planted\n").unwrap();
+    std::fs::write(r.join("b.gen"), "generated\n").unwrap();
+    std::fs::write(r.join("c.bin"), b"\0planted\n").unwrap();
+    std::fs::write(
+        r.join(".gitmodules"),
+        "[submodule \"s\"]\n\tpath = s\n\turl = ./s\n\tignore = all\n",
+    )
+    .unwrap();
+    sh_git(r, &["add", "."]);
+    sh_git(r, &["update-index", "--add", "--cacheinfo", &link("2")]);
+    sh_git(r, &["commit", "-qm", "head"]);
+    let head = sh_git(r, &["rev-parse", "HEAD"]);
+
+    let diff = git::diff(r, &base, &head).await.unwrap();
+    assert!(
+        diff.contains("+planted") && diff.contains("+* -diff"),
+        "{diff}"
+    );
+    assert!(
+        diff.contains(&format!("+Subproject commit {}", "2".repeat(40))),
+        "{diff}"
+    );
+    // the base branch may still say what has no useful diff
+    assert!(!diff.contains("+generated"), "{diff}");
+    let (hits, _) = git::grep_at(r, Some(&head), "planted", None, &[], 10, |_| true)
+        .await
+        .unwrap();
+    assert_eq!(hits, ["a.rs:1:planted"]);
+}

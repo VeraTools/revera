@@ -368,28 +368,53 @@ pub async fn merge_base(repo: &Path, base: &str, head: &str) -> Result<String> {
     )
 }
 
+/// A git command that finds no `.gitattributes`. In the checked-out head the
+/// pull request controls that file, and `-diff` there makes git treat text as
+/// binary. For commands that read commits, not the working tree.
+async fn git_cmd_without_attributes(repo: &Path) -> Result<Command> {
+    let dir = git(repo, &["rev-parse", "--absolute-git-dir"]).await?;
+    let dir = Path::new(dir.trim_end_matches(['\n', '\r']));
+    let mut cmd = git_cmd(dir);
+    // attributes come from the work tree, then from the index
+    cmd.env("GIT_DIR", dir)
+        .env("GIT_WORK_TREE", dir)
+        .env("GIT_INDEX_FILE", dir.join("revera-no-index"));
+    Ok(cmd)
+}
+
 /// `git diff base...head` (merge-base form) with external diff and
 /// textconv drivers disabled. Never degrades to a two-dot diff.
+/// `.gitattributes` and submodule settings of the head do not apply.
 pub async fn diff(repo: &Path, base: &str, head: &str) -> Result<String> {
     let mb = merge_base(repo, base, head).await?;
-    git(
-        repo,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-relative",
-            "--unified=3",
-            "--end-of-options",
-            &mb,
-            head,
-            "--",
-        ],
-    )
-    .await
+    let args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-relative",
+        "--ignore-submodules=none",
+        "--unified=3",
+        "--end-of-options",
+        &mb,
+        head,
+        "--",
+    ];
+    let mut cmd = git_cmd(repo);
+    cmd.arg(format!("--attr-source={mb}")).args(args);
+    let (mut code, mut out, mut err) = run_bounded(cmd, "git diff").await?;
+    if code == Some(129) {
+        // a usage error: git before 2.41 cannot read attributes from a commit
+        let mut cmd = git_cmd_without_attributes(repo).await?;
+        cmd.args(args);
+        (code, out, err) = run_bounded(cmd, "git diff").await?;
+    }
+    if code != Some(0) {
+        bail!("git diff {mb} {head} failed: {err}");
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
 /// `git patch-id --stable` of an already-computed unified diff, piped
@@ -539,7 +564,10 @@ where
         _ => args.push(".".into()),
     }
     args.extend(exclude_pathspecs(exclude));
-    let mut cmd = git_cmd(repo);
+    let mut cmd = match rev {
+        Some(_) => git_cmd_without_attributes(repo).await?,
+        None => git_cmd(repo),
+    };
     cmd.args(&args);
     let mut child = cmd.spawn().context("failed to run git grep")?;
     let stdout = child.stdout.take().context("git grep stdout")?;
