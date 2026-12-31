@@ -393,6 +393,13 @@ async fn git_command(
     .await
 }
 
+/// The Vera program the server's own configuration names.
+async fn server_vera(server: &Server) -> Option<String> {
+    let text = std::fs::read_to_string(&server.config).ok()?;
+    let config = server.dashboard.lock().await.parse(&text).ok()?;
+    Some(config.vera.executable)
+}
+
 pub(super) async fn config(
     server: &Server,
     ws: &Path,
@@ -401,14 +408,25 @@ pub(super) async fn config(
 ) -> Result<(PathBuf, crate::config::Config)> {
     let blob = crate::git::read_blob_with_env(ws, base, "revera.yaml", 1024 * 1024, env).await?;
     match blob {
-        Some(bytes) => Ok((
-            PathBuf::from("revera.yaml"),
-            server
+        Some(bytes) => {
+            let config = server
                 .dashboard
                 .lock()
                 .await
-                .parse(std::str::from_utf8(&bytes)?)?,
-        )),
+                .parse(std::str::from_utf8(&bytes)?)?;
+            // Anyone who can push a branch can write this file, and the program
+            // would run as the server's user, next to the App key.
+            let program = &config.vera.executable;
+            if config.vera.enabled
+                && *program != crate::config::VeraConfig::default().executable
+                && server_vera(server).await.as_ref() != Some(program)
+            {
+                bail!(
+                    "vera.executable {program:?} in the repository's revera.yaml is not allowed on this server; remove it, or set it in the server's configuration"
+                );
+            }
+            Ok((PathBuf::from("revera.yaml"), config))
+        }
         None => Ok((
             server.config.clone(),
             server

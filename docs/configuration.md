@@ -287,7 +287,7 @@ key or index is needed. Present: enabled unless `enabled: false`.
 | key | default | notes |
 |---|---|---|
 | `enabled` | `true` when the block is present | |
-| `executable` | `vera` | binary name or path |
+| `executable` | `vera` | binary name or path; the self-hosted server accepts another value only from its own configuration, not from a repository's `revera.yaml` |
 | `version` | — | expected Vera version; mismatch is reported by `doctor` |
 | `backend` | `local` | `local` (Potion Code), `blink-code` (on-device int8, Vera 2.6+), or `api`. The dashboard selects Blink Code for new retrieval configurations. Switching models rebuilds the index. |
 | `embedding` | — | `api` backend: `{base_url, model, api_key_env, max_concurrent_requests?, max_in_flight_inputs?, timeout_secs?}` |

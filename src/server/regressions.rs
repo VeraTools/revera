@@ -1235,3 +1235,33 @@ async fn partial_clone_reads_and_reconcile_use_git_auth_environment() {
     reconcile::once(&server).await.unwrap();
     assert!(server.dashboard.lock().await.repos["owner/repo"].has_override);
 }
+
+#[tokio::test]
+async fn repository_config_cannot_choose_the_vera_program() {
+    let mock = MockServer::start().await;
+    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let source = data.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-qb", "main"]);
+    let marker = source.join("x.sh").display().to_string();
+    // a bare name is no safer: `sh index .` runs a file called `index`
+    for (program, allowed) in [("vera", true), (marker.as_str(), false), ("sh", false)] {
+        let yaml = format!("{CONFIG}\nvera: {{enabled: true, executable: {program:?}}}\n");
+        std::fs::write(source.join("revera.yaml"), yaml).unwrap();
+        git(&source, &["add", "."]);
+        let identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+        git(
+            &source,
+            &[&identity[..], &["commit", "-qm", "config"]].concat(),
+        );
+        let base = crate::git::current_head(&source).await.unwrap();
+        let result = runner::config(&server, &source, &base, &[]).await;
+        assert_eq!(result.is_ok(), allowed, "{program}");
+        if let Err(error) = result {
+            assert!(
+                format!("{error:#}").contains("vera.executable"),
+                "{error:#}"
+            );
+        }
+    }
+}
