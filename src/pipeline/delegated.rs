@@ -732,10 +732,7 @@ async fn delegated_candidates(
                     c.source = origin.unwrap_or_else(|| "delegated:lead".into());
                     c.sources = vec![c.source.clone()];
                 }
-                // the lead checked its own version of a defect; do not let an
-                // unchecked copy replace that claim when they are collapsed
-                unseen.retain(|u| !candidates.iter().any(|c| same_defect(c, u)));
-                candidates.append(&mut unseen);
+                add_unseen(&mut candidates, unseen);
             } else {
                 prep.partial_reasons
                     .push("lead synthesis ended without a submission".into());
@@ -756,6 +753,22 @@ async fn delegated_candidates(
     Ok(candidates)
 }
 
+/// Add findings the lead was not shown. For a defect the lead also reported,
+/// its checked claim stays, at the higher of the two severities, so a low
+/// rating cannot drop the finding before validation.
+fn add_unseen(candidates: &mut Vec<Finding>, unseen: Vec<Finding>) {
+    let from_lead = candidates.len();
+    for u in unseen {
+        match candidates[..from_lead]
+            .iter_mut()
+            .find(|c| same_defect(c, &u))
+        {
+            Some(c) => c.severity = c.severity.max(u.severity),
+            None => candidates.push(u),
+        }
+    }
+}
+
 fn select_worker_route<'a>(
     workers: &'a [crate::config::ModelRoute],
     investigator: &'a crate::config::ModelRoute,
@@ -774,11 +787,42 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::diff::DiffSet;
+    use crate::findings::Severity;
     use crate::provider::{LedgerEntry, LedgerHandle};
     use crate::tools::ToolBox;
     use crate::vera::VeraClient;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_low_lead_rating_does_not_hide_a_high_unseen_finding() {
+        let finding = |file: &str, severity: &str, claim: &str| -> Finding {
+            parse_findings_checked(&serde_json::json!({"findings": [{
+                "defect_key": "k", "severity": severity, "file": file, "start_line": 3,
+                "title": "t", "claim": claim, "trigger": "x", "impact": "y",
+                "introduced_by_change": true, "supporting_evidence": []
+            }]}))
+            .findings
+            .remove(0)
+        };
+        let mut candidates = vec![finding("a.rs", "low", "lead")];
+        let unseen = vec![
+            finding("a.rs", "high", "a longer worker claim"),
+            finding("b.rs", "medium", "worker"),
+        ];
+        add_unseen(&mut candidates, unseen);
+        let got: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.file.as_str(), c.severity, c.claim.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a.rs", Severity::High, "lead"),
+                ("b.rs", Severity::Medium, "worker")
+            ]
+        );
+    }
 
     fn cfg() -> Config {
         serde_saphyr::from_str(
