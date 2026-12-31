@@ -132,6 +132,9 @@ impl Replies {
 #[derive(Debug, Default)]
 pub struct Recheck<'a> {
     pub replies: Option<&'a Replies>,
+    /// Withdrawn findings that lost their proof: they stay closed only with a
+    /// new one, also when the replies are gone.
+    pub unproven: HashSet<String>,
     /// By index of the rechecked finding.
     pub rejected: HashMap<usize, Rejection>,
 }
@@ -225,23 +228,29 @@ fn spans<'a>(f: &'a Finding, at: &'a ReadAt) -> impl Iterator<Item = (&'a str, &
     }))
 }
 
-/// Changes to one file between two commits; none when they cannot be compared.
-async fn hunks_between(repo: &Path, prev: &str, head: &str, path: &str) -> Vec<Hunk> {
-    let diff = crate::git::diff_trees(repo, prev, head, Some(path)).await;
-    let files = parse_unified(&diff.unwrap_or_default()).files;
-    files.into_iter().flat_map(|d| d.hunks).collect()
+/// Changes to one file between two commits; `None` when they cannot be compared.
+async fn hunks_between(repo: &Path, prev: &str, head: &str, path: &str) -> Option<Vec<Hunk>> {
+    let diff = crate::git::diff_trees(repo, prev, head, Some(path))
+        .await
+        .ok()?;
+    let files = parse_unified(&diff).files;
+    Some(files.into_iter().flat_map(|d| d.hunks).collect())
 }
 
-/// Move the flagged lines of `f`, read at `prev`, to where that code is at `head`.
-pub async fn follow_lines(repo: &Path, prev: &str, head: &str, f: &mut Finding) {
+/// Move the flagged lines of `f`, read at `prev`, to where that code is at
+/// `head`. False when the commits cannot be compared: the lines still belong to `prev`.
+pub async fn follow_lines(repo: &Path, prev: &str, head: &str, f: &mut Finding) -> bool {
     if prev == head {
-        return;
+        return true;
     }
-    let hunks = hunks_between(repo, prev, head, &f.file).await;
+    let Some(hunks) = hunks_between(repo, prev, head, &f.file).await else {
+        return false;
+    };
     f.start_line = line_now(&hunks, f.start_line);
     f.end_line = f
         .end_line
         .map(|end| line_now(&hunks, end).max(f.start_line));
+    true
 }
 
 /// Where an old line is after the changes in `hunks`; for a removed line,
@@ -262,7 +271,9 @@ fn line_now(hunks: &[Hunk], line: u32) -> u32 {
             }
             return at.max(1);
         }
-        now = (line + h.new_start + h.new_len).saturating_sub(h.old_start + h.old_len);
+        let end = u64::from(line) + u64::from(h.new_start) + u64::from(h.new_len);
+        let shifted = end.saturating_sub(u64::from(h.old_start) + u64::from(h.old_len));
+        now = u32::try_from(shifted).unwrap_or(u32::MAX);
     }
     now.max(1)
 }
@@ -273,27 +284,36 @@ fn line_now(hunks: &[Hunk], line: u32) -> u32 {
 pub async fn cited_refs(repo: &Path, at: &ReadAt, head: &str, f: &Finding) -> Vec<CodeRef> {
     let mut out: Vec<CodeRef> = vec![];
     for (prev, path, start, end) in spans(f, at) {
-        let Some(now) = lines_at(repo, head, path).await else {
-            continue;
-        };
-        let before = if prev == head {
-            None
-        } else {
-            lines_at(repo, prev, path).await
-        };
-        let mut code = before
-            .and_then(|b| code_ref(path, start, end, &b))
-            .filter(|c| holds(c, &now));
-        if code.is_none() {
-            // edited since: take the same place in the current file
-            let hunks = hunks_between(repo, prev, head, path).await;
-            let (start, end) = (line_now(&hunks, start), line_now(&hunks, end.max(start)));
-            code = code_ref(path, start, end, &now);
+        let mut code = None;
+        if let Some(now) = lines_at(repo, head, path).await {
+            let before = if prev == head {
+                None
+            } else {
+                lines_at(repo, prev, path).await
+            };
+            code = before
+                .and_then(|b| code_ref(path, start, end, &b))
+                .filter(|c| holds(c, &now));
+            if code.is_none()
+                && let Some(hunks) = hunks_between(repo, prev, head, path).await
+            {
+                // edited since: take the same place in the current file
+                let (start, end) = (line_now(&hunks, start), line_now(&hunks, end.max(start)));
+                code = code_ref(path, start, end, &now);
+            }
         }
-        if let Some(c) = code
-            && !out.contains(&c)
-        {
-            out.push(c);
+        let code = match code {
+            Some(c) => c,
+            // the cited lines cannot be found: watch the whole file, or its return
+            None => CodeRef {
+                path: path.to_string(),
+                lines: 0,
+                hash: blob_id(repo, head, path).await.unwrap_or_default(),
+                sum: 0,
+            },
+        };
+        if !out.contains(&code) {
+            out.push(code);
         }
     }
     out
@@ -338,7 +358,10 @@ async fn replacements(repo: &Path, prev: &str, head: &str, f: &Finding) -> HashS
     let flagged = f.start_line..=f.end_line.unwrap_or(f.start_line);
     let is_flagged = |old: Option<u32>| old.is_some_and(|n| flagged.contains(&n));
     let mut out = HashSet::new();
-    for h in hunks_between(repo, prev, head, &f.file).await {
+    for h in hunks_between(repo, prev, head, &f.file)
+        .await
+        .unwrap_or_default()
+    {
         let (mut added, mut removed, mut hit) = (vec![], false, false);
         let mut before = false;
         for l in &h.lines {
@@ -434,6 +457,10 @@ pub async fn expire_withdrawals(state: &mut ReviewState, repo: &Path, head: &str
         let Some(w) = &f.withdrawn else { continue };
         let mut intact = !w.code.is_empty();
         for c in &w.code {
+            if c.lines == 0 {
+                intact &= blob_id(repo, head, &c.path).await.unwrap_or_default() == c.hash;
+                continue;
+            }
             if !files.contains_key(&c.path) {
                 files.insert(c.path.clone(), lines_at(repo, head, &c.path).await);
             }
@@ -672,6 +699,8 @@ mod tests {
         // removed lines map to the place of the edit
         assert!((12..=13).contains(&line_now(hunks, 11)));
         assert_eq!(line_now(&[], 9), 9);
+        // a model can return any number
+        assert_eq!(line_now(hunks, u32::MAX), u32::MAX);
     }
 
     #[test]

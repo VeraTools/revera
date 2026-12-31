@@ -32,7 +32,9 @@ for path in sorted(Path(sys.argv[1]).glob("clean-*.jsonl")):
             print(f"{path.stem:18} {row['arm']:14} no report (exit {row['exit']})")
             continue
         s = row["score"]
-        print(f"{path.stem:18} {row['arm']:14} accepted {s['false_accepted']} "
+        # accepted is accepted, also when the arm would not publish it
+        accepted = s["false_accepted"] + s["false_below_threshold"]
+        print(f"{path.stem:18} {row['arm']:14} accepted {accepted} "
               f"rejected {s['false_rejected']} uncertain {s['false_uncertain']} "
               f"failed {s['failures']}")
 PY

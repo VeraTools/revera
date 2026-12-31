@@ -271,7 +271,9 @@ finding when GitHub does not return the replies. If the last review was
 incomplete, or the commit the finding was read at is gone, Revera cannot compare
 the code and accepts the validator's verdict that the defect is fixed. A withdrawn finding is
 rechecked on every later review, which costs one validator run, unless nothing
-changed and the earlier result is reused. It opens again when the quoted or cited
+changed and the earlier result is reused. These rechecks get at most a quarter of
+the requests and investigation time left; findings that do not fit stay withdrawn
+and the summary counts them. It opens again when the quoted or cited
 code changes and the validator does not quote new proof.
 A reply does not start a review; the next push or
 requested review reads it, and a new reply prevents reuse of an earlier result.

@@ -2260,13 +2260,14 @@ async fn resolved_finding_marks_only_our_comment_and_only_once() {
     assert_eq!(edits.len(), 1, "{edits:?}");
     let (id, text) = &edits[0];
     assert_eq!(id, "100");
-    assert!(
-        text.starts_with("**Closed by Revera:** resolved as of `aaaaaaa`.\n\n<details>"),
-        "{text}"
+    let marker = format!("<!-- revera-id:{} -->", f.id());
+    let original = body.trim_end().strip_suffix(&marker).unwrap().trim_end();
+    assert_eq!(
+        *text,
+        format!(
+            "**Closed by Revera:** resolved as of `aaaaaaa`.\n\n<details><summary>Original finding</summary>\n\n{original}\n\n</details>\n\n{marker}"
+        )
     );
-    assert!(text.contains("**[high] t**"), "{text}");
-    let marker = format!("\n<!-- revera-id:{} -->", f.id());
-    assert!(text.ends_with(&marker) && text.matches("revera-id").count() == 1);
 
     let again = json!([inline_comment(100, bot, text)]);
     assert!(closing_edits(&f, None, again, 200).await.is_empty());

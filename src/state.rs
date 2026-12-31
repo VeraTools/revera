@@ -85,6 +85,7 @@ pub struct Withdrawal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeRef {
     pub path: String,
+    /// 0 for the whole file: `hash` is then its blob id, empty while the file is absent.
     pub lines: u32,
     pub hash: String,
     /// Sum of the line hashes, to find the range without hashing every window.
@@ -347,7 +348,7 @@ impl ReviewState {
             .iter()
             .filter_map(|f| match f.status {
                 FindingState::Open => Some(f.clone()),
-                FindingState::Resolved if f.posted && f.withdrawn.is_some() => Some(f.clone()),
+                FindingState::Resolved if f.withdrawn.is_some() => Some(f.clone()),
                 FindingState::Uncertain if f.posted || publish_uncertain => Some(f.clone()),
                 FindingState::Uncertain | FindingState::Rejected => None,
                 FindingState::Resolved if f.posted => Some(StateFinding {
@@ -388,6 +389,13 @@ impl ReviewState {
                     *pin = Some(self.reviewed_head.clone());
                 }
             }
+        }
+    }
+
+    /// The stored line numbers of this finding also fit `head`.
+    pub fn confirm_lines(&mut self, id: &str, head: &str) {
+        if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
+            f.lines_at = Some(head.to_string());
         }
     }
 
@@ -518,7 +526,7 @@ impl ReviewState {
     ) {
         if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
             let moved = (f.start_line, f.end_line) != (rc.start_line, rc.end_line);
-            if moved || status == FindingState::Open {
+            if moved {
                 f.lines_at = Some(head.to_string());
             }
             f.status = status;

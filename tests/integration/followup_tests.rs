@@ -153,24 +153,32 @@ impl Pr {
     }
 
     fn reply(&mut self, finding: &str, text: &str) {
-        let root = GhComment {
-            id: 1,
-            body: format!("x\n<!-- revera-id:{finding} -->"),
-            author: Some("revera[bot]".into()),
-            ..Default::default()
-        };
-        let reply = GhComment {
-            id: 2,
-            body: text.into(),
-            author: Some("dev".into()),
-            in_reply_to: Some(1),
-            ..Default::default()
-        };
+        self.reply_to(&[finding.to_string()], text);
+    }
+
+    fn reply_to(&mut self, findings: &[String], text: &str) {
+        let mut comments = vec![];
+        for (n, finding) in findings.iter().enumerate() {
+            let root = 2 * n as u64 + 1;
+            comments.push(GhComment {
+                id: root,
+                body: format!("x\n<!-- revera-id:{finding} -->"),
+                author: Some("revera[bot]".into()),
+                ..Default::default()
+            });
+            comments.push(GhComment {
+                id: root + 1,
+                body: text.into(),
+                author: Some("dev".into()),
+                in_reply_to: Some(root),
+                ..Default::default()
+            });
+        }
         let me = Identity {
             viewer: None,
             bot_login: "revera[bot]".into(),
         };
-        self.replies = Replies::collect(&[root, reply], &me, Some("dev"));
+        self.replies = Replies::collect(&comments, &me, Some("dev"));
     }
 
     fn on_recheck(&self, status: &str, explained: bool) {
@@ -838,4 +846,109 @@ async fn a_guard_added_between_flagged_lines_is_a_fix_not_an_explanation() {
     let (_, state) = pr.review(vec![]).await;
     let f = state.find(&fid).unwrap();
     assert!(f.status == FindingState::Resolved && f.withdrawn.is_none());
+}
+
+#[tokio::test]
+async fn a_confirmed_finding_keeps_its_commit_when_its_lines_cannot_be_followed() {
+    let pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    let (_, mut state) = pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+    let gone = "1".repeat(40);
+    state.reviewed_head = gone.clone();
+    state.save(pr.dir.path()).unwrap();
+    pr.on_recheck("accepted", false);
+    // the second review can compare with the first, but the lines were never read there
+    for text in ["c\n", "d\n"] {
+        pr.push(&[
+            ("a.rs", format!("top\n{}", numbered("a"))),
+            ("c.rs", text.into()),
+        ]);
+        let (_, state) = pr.review(vec![]).await;
+        let f = state.find(&fid).unwrap();
+        assert_eq!((f.status, f.start_line), (FindingState::Open, 20));
+        assert_eq!(f.lines_at.as_ref(), Some(&gone));
+    }
+}
+
+#[tokio::test]
+async fn a_finding_withdrawn_again_before_it_was_posted_is_still_tracked() {
+    let pr = withdrawn_pr().await;
+    let fid = id("k", "a.rs");
+    pr.push(&[("b.rs", numbered("b").replace("b line 5\n", ""))]);
+    pr.on_recheck("uncertain", false);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().status, FindingState::Open);
+    pr.push(&[("c.rs", "c\n".into())]);
+    pr.on_recheck("rejected", true);
+    pr.model.lock().unwrap().recheck["confirming_code"][0]["quote"] = json!("b line 7");
+    pr.review(vec![]).await;
+    let stored = ReviewState::load(pr.dir.path()).unwrap().unwrap();
+    assert!(stored.is_withdrawn(&fid));
+}
+
+#[tokio::test]
+async fn a_withdrawal_ends_when_a_deleted_cited_file_returns() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    pr.push(&[("d.rs", numbered("d"))]);
+    let mut f = finding("k", "high", "a.rs", 20);
+    f["supporting_evidence"] = json!([{"path": "d.rs", "start_line": 5, "end_line": 5}]);
+    pr.review(vec![f]).await;
+    std::fs::remove_file(pr.dir.path().join("d.rs")).unwrap();
+    pr.push(&[]);
+    pr.reply(&fid, "the caller checks this");
+    pr.on_recheck("rejected", true);
+    let (_, state) = pr.review(vec![]).await;
+    assert!(state.is_withdrawn(&fid));
+
+    pr.on_recheck("uncertain", false);
+    for (file, withdrawn) in [("c.rs", true), ("d.rs", false)] {
+        pr.push(&[(file, numbered("d"))]);
+        let (_, state) = pr.review(vec![]).await;
+        assert_eq!(state.is_withdrawn(&fid), withdrawn, "{file}");
+    }
+}
+
+#[tokio::test]
+async fn a_quoted_fix_settles_a_lost_withdrawal_without_a_reply() {
+    let mut pr = withdrawn_pr().await;
+    pr.replies = Replies::default();
+    pr.push(&[
+        ("b.rs", numbered("b").replace("b line 5\n", "")),
+        ("c.rs", "the fix\n".into()),
+    ]);
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] =
+        json!([{"path": "c.rs", "quote": "the fix"}]);
+    let (_, state) = pr.review(vec![]).await;
+    let f = state.find(&id("k", "a.rs")).unwrap();
+    assert!(f.status == FindingState::Resolved && f.withdrawn.is_none());
+}
+
+#[tokio::test]
+async fn withdrawn_findings_leave_budget_for_new_code() {
+    let mut pr = Pr::new(true).await;
+    let keys: Vec<String> = (0..6).map(|i| format!("k{i}")).collect();
+    let ids: Vec<String> = keys.iter().map(|k| id(k, "a.rs")).collect();
+    let bugs = keys.iter().zip(1..);
+    pr.review(
+        bugs.map(|(k, n)| finding(k, "high", "a.rs", n * 6))
+            .collect(),
+    )
+    .await;
+    pr.reply_to(&ids, "the caller checks this");
+    pr.on_recheck("rejected", true);
+    let (_, state) = pr.review(vec![]).await;
+    assert!(ids.iter().all(|i| state.is_withdrawn(i)));
+
+    pr.push(&[("c.rs", "c\n".into())]);
+    pr.model.lock().unwrap().recheck_bodies.clear();
+    pr.cfg.budget.run_max_requests = 6;
+    let (r, state) = pr.review(vec![finding("new", "high", "c.rs", 1)]).await;
+    assert_eq!(inline_keys(&r), ["**[high] title new**"]);
+    assert_eq!(r.status, revera::report::RunStatus::Complete);
+    assert_eq!(pr.model.lock().unwrap().recheck_bodies.len(), 1);
+    assert!(ids.iter().all(|i| state.is_withdrawn(i)));
+    let md = &r.plan.summary_markdown;
+    assert!(md.contains("5 withdrawn findings not rechecked"), "{md}");
 }

@@ -679,10 +679,16 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     // ---- recheck prior open findings ----
     // validation-disabled runs are evaluation-only: no validator sessions,
     // and no prior finding may be re-accepted into this run's output
+    let mut kept_withdrawn = 0;
     let (prior_recheck_ids, mut rechecks) = if cfg.review.validate {
         let mut ids: Vec<String> = state.open_findings().iter().map(|f| f.id.clone()).collect();
         let mut candidates = recheck_candidates(&state);
-        for (id, f) in &withdrawn {
+        let (mut kept, unproven): (Vec<_>, Vec<_>) =
+            withdrawn.iter().partition(|(id, _)| state.is_withdrawn(id));
+        kept_withdrawn = kept.len();
+        // not all of them may fit, so each head starts with different ones
+        kept.sort_by_cached_key(|(id, _)| crate::findings::finding_id(&head_sha, id));
+        for (id, f) in unproven.into_iter().chain(kept) {
             ids.push(id.clone());
             candidates.push(f.clone());
         }
@@ -694,33 +700,82 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     let mut withdrawn_titles = vec![];
     let mut unsettled = vec![];
     let mut recheck_notes = vec![];
+    let mut coverage_gaps = policy_gaps;
     if !rechecks.is_empty() {
         // verdicts correct line numbers; the stored ones fit the last review
         let stored = rechecks.clone();
-        let mut recheck = Recheck {
-            replies: Some(&req.replies),
-            ..Default::default()
-        };
-        let clean = validate_candidates(
-            cfg,
-            ledger.clone(),
-            &toolbox,
-            &diff,
-            &intent,
-            &mut rechecks,
-            &recheck_prompt(cfg.review.replies),
-            &recheck_terminal(cfg.review.replies),
-            "validator",
-            Some(&mut recheck),
-            deadline,
-            &timing,
-            wall,
-            strategy_name,
-            "recheck",
-        )
-        .await;
-        if let Some(r) = clean {
-            partial_reasons.push(r.replace("validations", "rechecks"));
+        let mut rejected = std::collections::HashMap::new();
+        let due = rechecks.len() - kept_withdrawn;
+        for kept in [false, true] {
+            let batch = if kept {
+                &mut rechecks[due..]
+            } else {
+                &mut rechecks[..due]
+            };
+            if batch.is_empty() {
+                continue;
+            }
+            // findings whose withdrawal still holds get a share of what is
+            // left, so that new code is reviewed too
+            let mut limits = std::borrow::Cow::Borrowed(cfg);
+            let mut until = deadline;
+            if kept {
+                let used = ledger.request_count();
+                let left = cfg.budget.run_max_requests.saturating_sub(used);
+                limits.to_mut().budget.run_max_requests = used + left / WITHDRAWN_SHARE;
+                let now = Instant::now();
+                let window = deadline
+                    .checked_sub(reserve)
+                    .unwrap_or(deadline)
+                    .saturating_duration_since(now);
+                until = now + window / WITHDRAWN_SHARE;
+            }
+            let mut recheck = Recheck {
+                replies: Some(&req.replies),
+                unproven: withdrawn
+                    .iter()
+                    .map(|(id, _)| id.clone())
+                    .filter(|id| !state.is_withdrawn(id))
+                    .collect(),
+                ..Default::default()
+            };
+            let clean = validate_candidates(
+                &limits,
+                ledger.clone(),
+                &toolbox,
+                &diff,
+                &intent,
+                batch,
+                &recheck_prompt(cfg.review.replies),
+                &recheck_terminal(cfg.review.replies),
+                "validator",
+                Some(&mut recheck),
+                until,
+                &timing,
+                wall,
+                strategy_name,
+                "recheck",
+            )
+            .await;
+            let share_used = kept
+                && (ledger.request_count() >= limits.budget.run_max_requests
+                    || Instant::now() >= until);
+            if share_used {
+                let skipped = batch
+                    .iter()
+                    .filter(|f| f.validation_status.is_none())
+                    .count();
+                if skipped > 0 {
+                    let s = if skipped == 1 { "" } else { "s" };
+                    coverage_gaps.push(format!(
+                        "{skipped} withdrawn finding{s} not rechecked (their share of the budget is used up)"
+                    ));
+                }
+            } else if let Some(r) = clean {
+                partial_reasons.push(r.replace("validations", "rechecks"));
+            }
+            let offset = if kept { due } else { 0 };
+            rejected.extend(recheck.rejected.into_iter().map(|(i, r)| (i + offset, r)));
         }
         for (i, (prior_id, rc)) in prior_recheck_ids.iter().zip(&mut rechecks).enumerate() {
             let st = rc.validation_status.map(recheck_transition);
@@ -730,7 +785,9 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             {
                 // confirmed, but not said where: the code may have moved
                 let read = state.read_at(prior_id);
-                crate::followup::follow_lines(&repo, &read.lines, &head_sha, rc).await;
+                if crate::followup::follow_lines(&repo, &read.lines, &head_sha, rc).await {
+                    state.confirm_lines(prior_id, &head_sha);
+                }
             }
             if let Some(verdict) = rc.validation_status {
                 let rationale = rc.rationale.as_deref().unwrap_or_default();
@@ -751,7 +808,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 rc.validation_status = None;
                 continue;
             }
-            if let Some(rejection) = recheck.rejected.get(&i) {
+            if let Some(rejection) = rejected.get(&i) {
                 let read = state.read_at(prior_id);
                 let proof =
                     crate::followup::proven(&repo, &read.lines, &head_sha, old, &rejection.quotes)
@@ -790,9 +847,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             }
             match st {
                 // already closed and listed as such; the proof was checked above
-                Some(FindingState::Resolved)
-                    if was_withdrawn && recheck.rejected.contains_key(&i) =>
-                {
+                Some(FindingState::Resolved) if was_withdrawn && rejected.contains_key(&i) => {
                     rc.validation_status = None;
                 }
                 _ if was_withdrawn => {
@@ -810,11 +865,10 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         }
     }
 
-    // the investigator never sees diffs omitted by max_diff_bytes: that is
-    // unchecked scope, not a clean result
-    let mut coverage_gaps = policy_gaps;
     // listed without making the run partial, like policy exclusions
     coverage_gaps.extend(diff.opaque_changes());
+    // the investigator never sees diffs omitted by max_diff_bytes: that is
+    // unchecked scope, not a clean result
     let omitted = diff.omitted_files(cfg.review.max_diff_bytes);
     if !omitted.is_empty() {
         partial_reasons.push(format!(
@@ -887,6 +941,10 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     }
     Ok(PrepareOut::Ready(prep))
 }
+
+/// Rechecks of findings whose withdrawal still holds get one part in this many
+/// of the requests and investigation time left.
+const WITHDRAWN_SHARE: u32 = 4;
 
 /// Prior open/uncertain findings -> recheck validator verdicts.
 fn recheck_candidates(state: &ReviewState) -> Vec<Finding> {
