@@ -386,6 +386,7 @@ fn fork_skip(
         strategy: format!("{:?}", strategy).to_lowercase(),
         findings: vec![],
         carried: vec![],
+        rechecks: vec![],
         plan: crate::report::PublicationPlan {
             inline: vec![],
             summary_markdown: crate::report::summary_markdown(&crate::report::Summary {
@@ -715,12 +716,14 @@ async fn review(a: ReviewArgs) -> i32 {
                                         e.author.as_deref(),
                                     );
                                 }
-                                // findings stay open without them; the next
-                                // review reads the thread again
-                                Err(err) => tracing::warn!(
-                                    "could not read replies to earlier findings: {}",
-                                    crate::redact::diagnostic(&format!("{err:#}"))
-                                ),
+                                // the next review reads the threads again
+                                Err(err) => {
+                                    tracing::warn!(
+                                        "could not read replies to earlier findings: {}",
+                                        crate::redact::diagnostic(&format!("{err:#}"))
+                                    );
+                                    replies = crate::followup::Replies::unread();
+                                }
                             }
                         }
                         crate::github::publish::find_managed(

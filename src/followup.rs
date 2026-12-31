@@ -21,7 +21,11 @@ const MAX_FILE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Replies per finding id, oldest first.
 #[derive(Debug, Clone, Default)]
-pub struct Replies(BTreeMap<String, Vec<String>>);
+pub struct Replies {
+    by_finding: BTreeMap<String, Vec<String>>,
+    /// The threads could not be read, so any finding may have replies.
+    unread: bool,
+}
 
 impl Replies {
     /// Replies in the thread of each finding's newest Revera comment, from the
@@ -69,26 +73,42 @@ impl Replies {
                 out.insert(id, texts);
             }
         }
-        Self(out)
+        Self {
+            by_finding: out,
+            unread: false,
+        }
+    }
+
+    /// GitHub did not return the threads.
+    pub fn unread() -> Self {
+        Self {
+            unread: true,
+            ..Default::default()
+        }
+    }
+
+    /// A rejection of this finding closes it only with proof.
+    pub fn need_proof(&self, id: &str) -> bool {
+        self.unread || self.has(id)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        self.by_finding.is_empty()
     }
 
     pub fn has(&self, id: &str) -> bool {
-        self.0.contains_key(id)
+        self.by_finding.contains_key(id)
     }
 
     /// Part of the review identity: a new reply must not reuse an old result.
     pub fn digest(&self) -> String {
-        let json = serde_json::to_vec(&self.0).expect("a string map serializes");
+        let json = serde_json::to_vec(&self.by_finding).expect("a string map serializes");
         hex::encode(Sha256::digest(json))
     }
 
     /// Block appended to one finding's recheck message; empty without replies.
     pub fn prompt_block(&self, id: &str) -> String {
-        let Some(replies) = self.0.get(id) else {
+        let Some(replies) = self.by_finding.get(id) else {
             return String::new();
         };
         let mut s = String::from(
@@ -101,7 +121,7 @@ impl Replies {
     }
 }
 
-/// Replies shown to a recheck, and the rejections given after reading them.
+/// Replies shown to a recheck, and the rejections that need proof.
 #[derive(Debug, Default)]
 pub struct Recheck<'a> {
     pub replies: Option<&'a Replies>,
@@ -109,8 +129,8 @@ pub struct Recheck<'a> {
     pub rejected: HashMap<usize, Rejection>,
 }
 
-/// A rejection by a validator that had seen replies. It closes the finding
-/// only with proof, because a reply may have talked the model into it.
+/// A rejection of a finding that has, or may have, replies. It closes the
+/// finding only with proof: a reply may have talked the model into it.
 #[derive(Debug)]
 pub struct Rejection {
     /// The reply was right, as opposed to the code having been fixed.
@@ -168,7 +188,7 @@ fn spans(f: &Finding) -> impl Iterator<Item = (&str, u32, u32)> {
 }
 
 /// The code a stored finding cites, as content that can be found again after
-/// lines shift. Stored line numbers belong to `prev`, so that revision is
+/// lines shift. Its line numbers belong to `prev`, so that revision is
 /// preferred while its text is still present at `head`.
 pub async fn cited_refs(repo: &Path, prev: &str, head: &str, f: &Finding) -> Vec<CodeRef> {
     let mut out: Vec<CodeRef> = vec![];

@@ -88,6 +88,8 @@ tested patch. See [finding details](how-it-works.md#findings).
 The separate `carried` list contains previously published findings still open
 from earlier reviews, excluding this run's findings. It keeps instructions and
 fix requests available without changing accepted counts or posting them again.
+The `rechecks` list holds the validator's verdict and reason for each earlier
+finding, also when a rejection was refused for lack of proof.
 A repeated dry run also prints them under **Still open from earlier runs**.
 
 An identical completed review can be reused. Add `--force` to run it again.

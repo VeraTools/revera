@@ -134,6 +134,7 @@ fn surfaced_ids_only_returns_accepted_findings() {
     rejected.validation_status = Some(ValidationStatus::Rejected);
     let report = RunReport {
         carried: vec![],
+        rechecks: vec![],
         status: RunStatus::Complete,
         reason: None,
         base: "b".into(),

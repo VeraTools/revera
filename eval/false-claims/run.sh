@@ -1,0 +1,35 @@
+#!/usr/bin/env bash
+# eval/false-claims/run.sh OUT ARM.yaml [ARM.yaml ...]
+# Each arm's validator judges the 14 false claims; prints accepted and rejected
+# counts per corpus and arm. Needs PyYAML and the credentials the arms name.
+set -euo pipefail
+HERE="$(cd "$(dirname "$0")" && pwd)"
+EVAL="$(dirname "$HERE")"
+OUT="$1"
+shift
+mkdir -p "$OUT"
+[ -d "$EVAL/corpus/clean-refactor" ] || bash "$EVAL/build-corpus.sh" >/dev/null
+[ -d "$EVAL/corpus/clean-signature" ] || bash "$EVAL/build-corpus-hard.sh" >/dev/null
+[ -d "$EVAL/corpus/clean-multi-py" ] || bash "$EVAL/build-corpus-multi.sh" >/dev/null
+pids=()
+for claims in "$HERE"/clean-*.json; do
+    c="$(basename "$claims" .json)"
+    python3 "$EVAL/frozen.py" --candidates "$claims" --truth "$HERE/truth.json" \
+        --repo "$EVAL/corpus/$c" --base base --head head --out "$OUT/$c" "$@" \
+        >"$OUT/$c.jsonl" 2>"$OUT/$c.log" &
+    pids+=("$!")
+done
+failed=0
+for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+python3 -I - "$OUT" <<'PY'
+import json, sys
+from pathlib import Path
+
+for path in sorted(Path(sys.argv[1]).glob("clean-*.jsonl")):
+    for row in map(json.loads, path.read_text().splitlines()):
+        s = row["score"]
+        print(f"{path.stem:18} {row['arm']:14} accepted {s['false_accepted']} "
+              f"rejected {s['false_rejected']} uncertain {s['false_uncertain']} "
+              f"failed {s['failures']}")
+PY
+[ "$failed" -eq 0 ] || { echo "a comparison failed; see $OUT/*.log" >&2; exit 1; }

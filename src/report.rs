@@ -152,6 +152,10 @@ pub struct RunReport {
     /// Previously published findings still open, not newly validated or publishable.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub carried: Vec<CarriedFinding>,
+    /// The validator's verdict on each earlier finding, never published. A
+    /// rejection without the required proof leaves the finding as it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rechecks: Vec<RecheckNote>,
     pub plan: PublicationPlan,
     pub ledger: LedgerReport,
     #[serde(default)]
@@ -163,6 +167,13 @@ pub struct RunReport {
     pub timing: Timing,
     #[serde(default)]
     pub stats: RunStats,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecheckNote {
+    pub id: String,
+    pub verdict: crate::findings::ValidationStatus,
+    pub rationale: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -220,6 +231,7 @@ impl CarriedFinding {
             posted: true,
             reopened: false,
             withdrawn: None,
+            lines_at: None,
         };
         Finding {
             source: "carried".into(),

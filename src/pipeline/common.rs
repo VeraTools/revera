@@ -58,6 +58,7 @@ pub struct Prepared {
     pub withdrawn_titles: Vec<String>,
     /// Withdrawn findings whose code changed and that no verdict settled.
     pub unsettled: Vec<String>,
+    pub recheck_notes: Vec<crate::report::RecheckNote>,
     /// The last complete review, when this one can be compared with it.
     pub last_review: Option<LastReview>,
     pub partial_reasons: Vec<String>,
@@ -454,6 +455,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             strategy: strategy_name.into(),
             findings: vec![],
             carried,
+            rechecks: vec![],
             plan: PublicationPlan {
                 inline: vec![],
                 summary_markdown: summary,
@@ -505,6 +507,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             )
         };
         if cfg.review.validate {
+            state.pin_lines(&head_sha, &Default::default());
             state.record_outcome(&base_sha, &head_sha, &patch_id, &key, status);
             state.save(&repo)?;
         }
@@ -529,6 +532,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             strategy: strategy_name.into(),
             findings: vec![],
             carried,
+            rechecks: vec![],
             plan: PublicationPlan {
                 inline: vec![],
                 summary_markdown: summary,
@@ -689,6 +693,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
     let mut resolved_titles = vec![];
     let mut withdrawn_titles = vec![];
     let mut unsettled = vec![];
+    let mut recheck_notes = vec![];
     if !rechecks.is_empty() {
         // verdicts correct line numbers; the stored ones fit the last review
         let stored = rechecks.clone();
@@ -719,6 +724,14 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         }
         for (i, (prior_id, rc)) in prior_recheck_ids.iter().zip(&mut rechecks).enumerate() {
             let st = rc.validation_status.map(recheck_transition);
+            if let Some(verdict) = rc.validation_status {
+                let rationale = rc.rationale.as_deref().unwrap_or_default();
+                recheck_notes.push(crate::report::RecheckNote {
+                    id: prior_id.clone(),
+                    verdict,
+                    rationale: crate::redact::text(rationale).into_owned(),
+                });
+            }
             let was_withdrawn = withdrawn.iter().any(|(id, _)| id == prior_id);
             if was_withdrawn && st == Some(FindingState::Open) {
                 state.apply_recheck_by_id(prior_id, rc, FindingState::Open);
@@ -731,15 +744,24 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 continue;
             }
             if let Some(rejection) = recheck.rejected.get(&i) {
-                let (prev, old) = (state.reviewed_head.clone(), &stored[i]);
+                let old = &stored[i];
+                let lines_at = state
+                    .find(prior_id)
+                    .and_then(|f| f.lines_at.clone())
+                    .unwrap_or_else(|| state.reviewed_head.clone());
                 let proof =
-                    crate::followup::proven(&repo, &prev, &head_sha, old, &rejection.quotes).await;
+                    crate::followup::proven(&repo, &lines_at, &head_sha, old, &rejection.quotes)
+                        .await;
                 // an incomplete review may not have seen what changed before it
                 let comparable = state.last_status == Some(RunStatus::Complete);
-                let explained = rejection.explained || (comparable && prev == head_sha);
-                if let Some(proof) = proof.as_ref().filter(|_| explained) {
+                let explained = rejection.explained || (comparable && lines_at == head_sha);
+                if let Some(proof) = proof
+                    .as_ref()
+                    .filter(|_| explained && req.replies.has(prior_id))
+                {
                     let reason = rc.rationale.as_deref().unwrap_or_default();
-                    let mut code = crate::followup::cited_refs(&repo, &prev, &head_sha, old).await;
+                    let mut code =
+                        crate::followup::cited_refs(&repo, &lines_at, &head_sha, old).await;
                     code.extend(proof.iter().cloned());
                     state.withdraw(prior_id, reason, code);
                     withdrawn_titles.push(format!("{} ({reason})", rc.title));
@@ -748,7 +770,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 let fixed = !explained
                     && (proof.is_some()
                         || !comparable
-                        || crate::followup::cited_changed(&repo, &prev, &head_sha, old).await);
+                        || crate::followup::cited_changed(&repo, &lines_at, &head_sha, old).await);
                 if !fixed {
                     tracing::info!("finding {prior_id} stays open: rejected without proof");
                     rc.validation_status = None;
@@ -822,6 +844,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         resolved_titles,
         withdrawn_titles,
         unsettled,
+        recheck_notes,
         last_review,
         partial_reasons,
         retrieval_unavailable,
@@ -1168,6 +1191,15 @@ pub async fn finish(
         RunStatus::Partial
     };
     if !validation_disabled {
+        // a new candidate or a confirming recheck was read at this head
+        let accepted = Some(crate::findings::ValidationStatus::Accepted);
+        let rechecked = prep.rechecks.iter();
+        let confirmed = final_findings
+            .iter()
+            .chain(rechecked.filter(|f| f.validation_status == accepted))
+            .map(Finding::id)
+            .collect();
+        state.pin_lines(&prep.head_sha, &confirmed);
         state.record_outcome(
             &prep.base_sha,
             &prep.head_sha,
@@ -1260,6 +1292,7 @@ pub async fn finish(
         strategy: prep.strategy_name.clone(),
         findings: final_findings,
         carried,
+        rechecks: std::mem::take(&mut prep.recheck_notes),
         plan: PublicationPlan {
             inline,
             summary_markdown: summary,
@@ -1722,6 +1755,7 @@ mod tests {
             impact: String::new(),
             evidence: vec![],
             withdrawn: None,
+            lines_at: None,
         };
         let mut state = ReviewState {
             findings: vec![
@@ -1788,6 +1822,7 @@ mod tests {
             impact: String::new(),
             evidence: vec![],
             withdrawn: None,
+            lines_at: None,
         };
         let mut state = ReviewState::default();
         assert_eq!(super::tracked_block(&state, true), "");

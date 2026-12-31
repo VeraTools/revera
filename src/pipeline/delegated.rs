@@ -928,6 +928,7 @@ vera: {}
             resolved_titles: vec![],
             withdrawn_titles: vec![],
             unsettled: vec![],
+            recheck_notes: vec![],
             last_review: None,
             partial_reasons: vec![],
             retrieval_unavailable: None,

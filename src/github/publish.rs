@@ -701,7 +701,19 @@ pub async fn publish(
     };
     pubn.summary_comment_id = Some(comment.id);
     *state = staged;
-    mark_closed(api, ev, &me, &existing_review_comments, state, &report.head).await;
+    let closed = |f: &StateFinding| f.posted && f.status == FindingState::Resolved;
+    let mut to_mark = existing_review_comments;
+    if !listed && state.findings.iter().any(closed) {
+        // an earlier run may have left edits unfinished
+        match api.list_review_comments(owner, repo, ev.number).await {
+            Ok(c) => to_mark = c,
+            Err(e) => tracing::warn!(
+                "could not list inline comments to mark as closed: {}",
+                crate::redact::diagnostic(&format!("{e:#}"))
+            ),
+        }
+    }
+    mark_closed(api, ev, &me, &to_mark, state, &report.head).await;
 
     report.publication = pubn.clone();
     Ok(pubn)

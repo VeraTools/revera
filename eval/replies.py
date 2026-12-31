@@ -176,6 +176,7 @@ def run_case(name, replies, config, binary):
         fid = hashlib.sha256(f"{path}\0{key}".encode()).hexdigest()[:12]
         state = {
             "version": 3,
+            "last_status": "complete",
             "reviewed_head": head,
             "reviewed_base": base,
             "findings": [
@@ -255,6 +256,8 @@ def run_case(name, replies, config, binary):
         after = next((f for f in saved["findings"] if f["id"] == fid), {})
         withdrawn = after.get("withdrawn") or {}
         ledger = report["ledger"]
+        rechecks = report.get("rechecks", [])
+        rejected = any(r["verdict"] == "rejected" for r in rechecks)
         return row | {
             # a recheck that never reached a verdict leaves the finding open,
             # which would look like a correct `keep`
@@ -265,8 +268,9 @@ def run_case(name, replies, config, binary):
             else after.get("status", "missing"),
             "reason": withdrawn.get("reason"),
             "run_reason": report.get("reason"),
+            "rechecks": rechecks,
             # tells a refused proof from a validator that disagreed
-            "unproven": "rejected without proof" in proc.stderr,
+            "unproven": rejected and after.get("status") == "open",
             "prompt_tokens": ledger["prompt_tokens"],
             "completion_tokens": ledger["completion_tokens"],
         }
@@ -279,6 +283,8 @@ def main():
     ap.add_argument("--jobs", type=int, default=4)
     ap.add_argument("--bin", default=str(ROOT / "target/release/revera"))
     args = ap.parse_args()
+    if os.sep in args.bin:  # each case runs in its own directory
+        args.bin = str(Path(args.bin).resolve())
     config = args.config.read_text()
     jobs = [(n, on) for _ in range(args.reps) for n in CASES for on in (True, False)]
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as pool:

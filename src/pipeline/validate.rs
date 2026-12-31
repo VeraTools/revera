@@ -462,7 +462,7 @@ pub async fn validate_candidates(
                             cand.rationale = Some(v.rationale);
                             if v.validation_status == ValidationStatus::Rejected
                                 && let Some(r) = rechecked.as_deref_mut()
-                                && r.replies.is_some_and(|r| r.has(&cand_id))
+                                && r.replies.is_some_and(|r| r.need_proof(&cand_id))
                             {
                                 let rejection = Rejection {
                                     explained: v.explained_by_reply,

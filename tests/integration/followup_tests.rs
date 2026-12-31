@@ -146,7 +146,9 @@ impl Pr {
         };
         let (report, mut state) = revera::pipeline::run(&self.cfg, &req).await.unwrap();
         state.mark_posted(&revera::report::surfaced_ids(&report));
-        state.save(self.dir.path()).unwrap();
+        // the next review on GitHub starts from the summary comment
+        let stored = state.public_projection(false);
+        stored.save(self.dir.path()).unwrap();
         (report, state)
     }
 
@@ -521,4 +523,77 @@ async fn a_withdrawal_keeps_watching_the_same_code_after_lines_shift() {
     pr.on_recheck("uncertain", false);
     let (_, state) = pr.review(vec![]).await;
     assert!(!state.is_withdrawn(&fid));
+}
+
+#[tokio::test]
+async fn a_withdrawn_finding_is_rechecked_with_its_details() {
+    let pr = withdrawn_pr().await;
+    pr.push(&[("c.rs", "c\n".into())]);
+    pr.review(vec![]).await;
+    let m = pr.model.lock().unwrap();
+    let sent: Value = serde_json::from_str(m.recheck_bodies.last().unwrap()).unwrap();
+    let text: String = sent["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect();
+    assert!(text.contains(r#""claim": "claim""#), "{text}");
+    assert!(text.contains(r#""path": "a.rs""#), "{text}");
+}
+
+#[tokio::test]
+async fn a_change_anywhere_in_a_cited_block_counts() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    let mut f = finding("k", "high", "a.rs", 20);
+    f["supporting_evidence"] = json!([{"path": "b.rs", "start_line": 10, "end_line": 30}]);
+    pr.review(vec![f]).await;
+    pr.reply(&fid, "fixed in b.rs");
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    pr.push(&[("b.rs", numbered("b").replace("b line 25\n", "b fixed\n"))]);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().status, FindingState::Resolved);
+}
+
+#[tokio::test]
+async fn unread_replies_do_not_let_a_rejection_close_a_finding() {
+    let fid = id("k", "a.rs");
+    for quotes in [json!([]), json!([{"path": "b.rs", "quote": "b line 5"}])] {
+        let mut pr = Pr::new(true).await;
+        pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+        pr.replies = Replies::unread();
+        pr.force = true;
+        pr.on_recheck("rejected", true);
+        pr.model.lock().unwrap().recheck["confirming_code"] = quotes;
+        let (r, state) = pr.review(vec![]).await;
+        let f = state.find(&fid).unwrap();
+        assert!(f.status == FindingState::Open && f.withdrawn.is_none());
+        // the report still says what the validator thought
+        assert_eq!(r.rechecks[0].rationale, "caller checks at a.rs:3");
+    }
+}
+
+#[tokio::test]
+async fn an_unrelated_edit_at_the_old_line_number_is_not_a_fix() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+    pr.reply(&fid, "fixed");
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    // line 20 moves to 32; then something else changes at line 20
+    let shifted = format!("{}{}", "top\n".repeat(12), numbered("a"));
+    let unrelated = shifted.replace("a line 8\n", "a line 8 edited\n");
+    let fixed = unrelated.replace("a line 20\n", "a line 20 fixed\n");
+    for (text, status) in [
+        (shifted, FindingState::Open),
+        (unrelated, FindingState::Open),
+        (fixed, FindingState::Resolved),
+    ] {
+        pr.push(&[("a.rs", text)]);
+        let (_, state) = pr.review(vec![]).await;
+        assert_eq!(state.find(&fid).unwrap().status, status);
+    }
 }

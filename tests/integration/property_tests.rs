@@ -261,6 +261,7 @@ fn property_review_state_round_trip_and_finding_id_determinism() {
             st.findings.push(StateFinding {
                 id: id1,
                 withdrawn: None,
+                lines_at: None,
                 category: finding.category,
                 status: rng.pick(&states),
                 file,

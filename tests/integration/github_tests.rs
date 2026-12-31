@@ -22,6 +22,7 @@ fn report_with_findings(inline: Vec<InlineComment>, findings: Vec<Finding>) -> R
         strategy: "baseline".into(),
         findings,
         carried: vec![],
+        rechecks: vec![],
         plan: PublicationPlan {
             inline,
             summary_markdown: "## Revera review\n\n- finding\n".into(),
@@ -2254,4 +2255,41 @@ async fn withdrawn_reason_is_neutralized_and_a_refused_edit_is_harmless() {
         !text.contains("@everyone") && !text.contains("<!-- x"),
         "{text}"
     );
+}
+
+#[tokio::test]
+async fn a_later_quiet_run_finishes_unfinished_closing_edits() {
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    // the summary already records the resolution, the comment does not
+    let (mut st, summary) = summary_after_resolution(&f, &body).await;
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    mount_issue_comments(
+        &server,
+        json!([{"id": 555, "body": summary, "user": {"login": "github-actions[bot]"}}]),
+    )
+    .await;
+    mount_summary_writes(&server, 555).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(json!([inline_comment(
+                100,
+                "github-actions[bot]",
+                &body
+            )])),
+        )
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/widgets/pulls/comments/100"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"id": 100})))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut rep = report(vec![]);
+    run_publish(&fast_api(&server), &mut rep, &mut st)
+        .await
+        .unwrap();
 }

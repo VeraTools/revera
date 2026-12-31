@@ -1,0 +1,25 @@
+# replies-glm.yaml with a validator from another model family (GPT-6 Sol).
+budget:
+  run_max_seconds: 600
+  agent_max_seconds: 300
+  agent_max_tool_calls: 30
+  run_max_requests: 120
+models:
+  investigator:
+    protocol: openai-responses
+    base_url: ${REVERA_MODEL_BASE_URL}
+    api_key_env: REVERA_MODEL_API_KEY
+    model: factory/glm-5.3
+    max_output_tokens: 16000
+    temperature: 0.2
+    reasoning: high
+  validator:
+    protocol: openai-responses
+    base_url: ${REVERA_MODEL_BASE_URL}
+    api_key_env: REVERA_MODEL_API_KEY
+    model: factory/gpt-6-sol
+    max_output_tokens: 8000
+    reasoning: high
+vera:
+  enabled: false
+  executable: vera

@@ -1178,13 +1178,15 @@ async fn a_reply_on_github_reaches_the_recheck_and_closes_the_comment() {
     let mut state = revera::state::ReviewState::default();
     state.upsert(&finding, revera::state::FindingState::Open);
     state.mark_posted(&[finding.id()]);
+    state.reviewed_head = head.as_str().unwrap().into();
+    state.last_status = Some(revera::report::RunStatus::Complete);
     let summary = format!(
         "<!-- revera-summary -->\nOld\n{}",
         revera::github::publish::encode_state(&state)
     );
     let bot = json!({"login": "github-actions[bot]", "type": "Bot"});
 
-    for replies in [true, false] {
+    for (replies, readable) in [(true, true), (false, true), (true, false)] {
         let server = MockServer::start().await;
         let get = |p: &str, body: serde_json::Value| {
             Mock::given(method("GET"))
@@ -1203,6 +1205,13 @@ async fn a_reply_on_github_reaches_the_recheck_and_closes_the_comment() {
         )
         .mount(&server)
         .await;
+        if !readable {
+            Mock::given(method("GET"))
+                .and(path("/repos/acme/widgets/pulls/42/comments"))
+                .respond_with(ResponseTemplate::new(403))
+                .mount(&server)
+                .await;
+        }
         let root = revera::report::finding_body(&finding);
         get(
             "pulls/42/comments",
@@ -1223,14 +1232,14 @@ async fn a_reply_on_github_reaches_the_recheck_and_closes_the_comment() {
             .await;
         Mock::given(method("POST"))
             .and(path("/v1/chat/completions"))
-            .respond_with(|r: &Request| {
+            .respond_with(move |r: &Request| {
                 let body = String::from_utf8_lossy(&r.body);
                 if !body.contains("Prior finding to recheck") {
                     let none = json!({"findings": [], "coverage": "x"});
                     return chat_reply("submit_findings", none);
                 }
                 let explained = body.contains("b is never 1, see the caller");
-                let status = if explained { "rejected" } else { "accepted" };
+                let status = if explained || !readable { "rejected" } else { "accepted" };
                 chat_reply(
                     "submit_verdict",
                     json!({"validation_status": status, "rationale": "caller guards",
@@ -1258,6 +1267,16 @@ async fn a_reply_on_github_reaches_the_recheck_and_closes_the_comment() {
             .output()
             .unwrap();
         let stderr = String::from_utf8_lossy(&res.stderr);
+        if !readable {
+            // a rejection must not close what may have unread replies
+            assert!(stderr.contains("could not read replies"), "{stderr}");
+            let report: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(w.path().join("report.json")).unwrap())
+                    .unwrap();
+            assert_eq!(report["rechecks"][0]["verdict"], "rejected");
+            assert_eq!(report["carried"][0]["id"], finding.id());
+            continue;
+        }
         assert_eq!(res.status.code(), Some(0), "{stderr}");
         let edits: Vec<String> = server
             .received_requests()

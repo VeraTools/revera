@@ -207,7 +207,7 @@ validators, so it is compared with ordinary paired runs, not this harness.
 
 `eval/false-claims` holds 14 plausible but false claims about five clean
 corpora, one candidates file per corpus and one `truth.json` for all, to
-measure how often a validator accepts a false claim. The corpora are small, so
+measure how often a validator accepts a false claim. `eval/false-claims/run.sh` runs them. The corpora are small, so
 a good result says little about large changes. No model has been run on it yet;
 the authored claims used for E1 below were not kept.
 
@@ -685,7 +685,10 @@ tokens.
 The code lines cited in the two withdrawals are correct. No rejection was
 refused for lack of proof: in the four misses the validator did not reject the
 finding. The runs do not record its reasons. The prompt changed between the
-runs, but 4 of 6 against 2 of 6 is too few to call a difference.
+runs, but 4 of 6 against 2 of 6 is too few to call a difference. Both runs
+started from a state without a completed earlier review, where a plain rejection
+needs no proof. None closed a finding that way, but the runs did not test that
+rule. The script now seeds a completed review and records each verdict and reason.
 
 Repetitions of one case are not independent, so this is evidence from seven
 cases, not a rate. We wrote the cases, they are short, and none covers a long

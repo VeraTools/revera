@@ -50,7 +50,7 @@ pub struct StateFinding {
     pub trigger: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub impact: String,
-    /// Compact `path:line note` references.
+    /// Compact `path:line note` or `path:first-last note` references.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub evidence: Vec<String>,
     /// Set on a `Resolved` finding that a reply explained. It is not raised
@@ -58,6 +58,10 @@ pub struct StateFinding {
     /// see an ordinary resolved finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<Withdrawal>,
+    /// The commit the line numbers belong to, when it is not `reviewed_head`:
+    /// the last verdict that confirmed the finding is older than that.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lines_at: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,15 +132,18 @@ impl StateFinding {
                 .iter()
                 .take(MAX_EVIDENCE)
                 .map(|e| {
-                    let path = crate::redact::text(&e.path);
-                    if e.note.is_empty() {
-                        format!("{path}:{}", e.start_line)
-                    } else {
-                        format!("{path}:{} {}", e.start_line, redact_and_clip(&e.note))
+                    let mut s = format!("{}:{}", crate::redact::text(&e.path), e.start_line);
+                    if e.end_line > e.start_line {
+                        s.push_str(&format!("-{}", e.end_line));
                     }
+                    if !e.note.is_empty() {
+                        s.push_str(&format!(" {}", redact_and_clip(&e.note)));
+                    }
+                    s
                 })
                 .collect(),
             withdrawn: None,
+            lines_at: None,
         }
     }
 
@@ -172,6 +179,7 @@ impl StateFinding {
                 reason: redact_and_clip(&w.reason),
                 code: w.code.clone(),
             }),
+            lines_at: self.lines_at.clone(),
         }
     }
 
@@ -195,28 +203,34 @@ impl StateFinding {
                 .evidence
                 .iter()
                 .map(|e| {
-                    let (path, line, note) = e
+                    let (path, line, end, note) = e
                         .match_indices(':')
                         .find_map(|(index, _)| {
                             let tail = &e[index + 1..];
                             let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
-                            let (line, rest) = tail.split_at(digits);
+                            let (line, mut rest) = tail.split_at(digits);
+                            let mut end = line;
+                            if let Some(range) = rest.strip_prefix('-') {
+                                let digits = range.bytes().take_while(u8::is_ascii_digit).count();
+                                if digits > 0 {
+                                    (end, rest) = range.split_at(digits);
+                                }
+                            }
                             if digits == 0 || (!rest.is_empty() && !rest.starts_with(' ')) {
                                 return None;
                             }
-                            Some((&e[..index], line, rest.strip_prefix(' ').unwrap_or("")))
+                            Some((&e[..index], line, end, rest.strip_prefix(' ').unwrap_or("")))
                         })
                         .unwrap_or_else(|| {
                             let (loc, note) = e.split_once(' ').unwrap_or((e.as_str(), ""));
                             let (path, line) = loc.rsplit_once(':').unwrap_or((loc, "0"));
-                            (path, line, note)
+                            (path, line, line, note)
                         });
-                    // Compact references keep only the first line.
                     let start_line = line.parse().unwrap_or(0);
                     crate::findings::Evidence {
                         path: path.to_string(),
                         start_line,
-                        end_line: start_line,
+                        end_line: end.parse().unwrap_or(start_line),
                         note: note.to_string(),
                     }
                 })
@@ -306,7 +320,8 @@ impl ReviewState {
     /// The state that may leave the machine (embedded in the PR summary
     /// comment and the report plan). Rejected candidates and unpublished
     /// uncertain candidates are dropped entirely; resolved findings keep
-    /// only their identity and location. Publishable (open) findings keep
+    /// only their identity and location, unless a reply withdrew them, because
+    /// those are rechecked. Publishable (open) findings keep
     /// the detail needed for rechecks; uncertain ones only when uncertain
     /// findings are published.
     pub fn public_projection(&self, publish_uncertain: bool) -> Self {
@@ -315,6 +330,7 @@ impl ReviewState {
             .iter()
             .filter_map(|f| match f.status {
                 FindingState::Open => Some(f.clone()),
+                FindingState::Resolved if f.posted && f.withdrawn.is_some() => Some(f.clone()),
                 FindingState::Uncertain if f.posted || publish_uncertain => Some(f.clone()),
                 FindingState::Uncertain | FindingState::Rejected => None,
                 FindingState::Resolved if f.posted => Some(StateFinding {
@@ -341,6 +357,18 @@ impl ReviewState {
             && !self.review_key.is_empty()
             && self.review_key == review_key
             && self.last_status == Some(RunStatus::Complete)
+    }
+
+    /// Before `reviewed_head` moves to `head`: findings outside `confirmed`
+    /// keep the commit their line numbers were read at.
+    pub fn pin_lines(&mut self, head: &str, confirmed: &std::collections::HashSet<String>) {
+        for f in &mut self.findings {
+            if confirmed.contains(&f.id) {
+                f.lines_at = None;
+            } else if f.lines_at.is_none() && self.reviewed_head != head {
+                f.lines_at = Some(self.reviewed_head.clone());
+            }
+        }
     }
 
     /// Record the outcome of this run.

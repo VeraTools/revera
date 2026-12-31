@@ -274,7 +274,8 @@ against prior ids. With [`review.replies`](configuration.md#review), the
 recheck also sees replies under the finding and can withdraw it when the code
 confirms them.
 
-- **Resolved:** the code changed and the defect is gone.
+- **Resolved:** the validator found the defect gone. A finding with replies also
+  needs [proof of the change](configuration.md#review).
 - **Withdrawn:** the finding was wrong, and code quoted from outside the
   flagged lines proves it.
   This also applies to security findings; accepting a risk is not proof.
