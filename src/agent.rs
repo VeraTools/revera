@@ -186,6 +186,7 @@ fn merge_submissions(
                 (None, v) => {
                     out.insert(key.clone(), v.clone());
                 }
+                (Some(slot @ Value::Null), v) => *slot = v.clone(),
                 (Some(Value::Array(a)), Value::Array(b)) => a.extend(b.iter().cloned()),
                 (Some(Value::String(a)), Value::String(b)) if a != b => {
                     if key != "result" {

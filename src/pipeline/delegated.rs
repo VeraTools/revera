@@ -754,8 +754,8 @@ async fn delegated_candidates(
 }
 
 /// Add findings the lead was not shown. For a defect the lead also reported,
-/// its checked claim stays, at the higher of the two severities, so a low
-/// rating cannot drop the finding before validation.
+/// its checked claim stays, with the evidence of both and the higher severity,
+/// so a low rating cannot drop the finding before validation.
 fn add_unseen(candidates: &mut Vec<Finding>, unseen: Vec<Finding>) {
     let from_lead = candidates.len();
     for u in unseen {
@@ -763,7 +763,10 @@ fn add_unseen(candidates: &mut Vec<Finding>, unseen: Vec<Finding>) {
             .iter_mut()
             .find(|c| same_defect(c, &u))
         {
-            Some(c) => c.severity = c.severity.max(u.severity),
+            Some(c) => {
+                c.severity = c.severity.max(u.severity);
+                c.supporting_evidence.extend(u.supporting_evidence);
+            }
             None => candidates.push(u),
         }
     }
@@ -797,10 +800,12 @@ mod tests {
     #[test]
     fn a_low_lead_rating_does_not_hide_a_high_unseen_finding() {
         let finding = |file: &str, severity: &str, claim: &str| -> Finding {
+            let evidence =
+                serde_json::json!({"path": format!("{claim}.rs"), "start_line": 1, "note": "n"});
             parse_findings_checked(&serde_json::json!({"findings": [{
                 "defect_key": "k", "severity": severity, "file": file, "start_line": 3,
                 "title": "t", "claim": claim, "trigger": "x", "impact": "y",
-                "introduced_by_change": true, "supporting_evidence": []
+                "introduced_by_change": true, "supporting_evidence": [evidence]
             }]}))
             .findings
             .remove(0)
@@ -811,6 +816,7 @@ mod tests {
             finding("b.rs", "medium", "worker"),
         ];
         add_unseen(&mut candidates, unseen);
+        assert_eq!(candidates[0].supporting_evidence.len(), 2);
         let got: Vec<_> = candidates
             .iter()
             .map(|c| (c.file.as_str(), c.severity, c.claim.as_str()))

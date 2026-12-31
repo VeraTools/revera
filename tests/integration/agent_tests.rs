@@ -1186,7 +1186,7 @@ async fn several_different_submissions_in_one_reply_are_not_reduced_to_the_first
     let rec = recorder(vec![submissions(
         &worker.name,
         vec![
-            json!({"result": "answered", "answer": "a", "candidate_findings": [{"title": "f1"}]}),
+            json!({"result": null, "answer": "a", "candidate_findings": [{"title": "f1"}]}),
             json!({"result": "blocked", "answer": "b"}),
         ],
     )]);

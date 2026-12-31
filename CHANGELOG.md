@@ -1,11 +1,12 @@
 # Changelog
 
-## Unreleased
+## v0.19.0
 
 - When a finding is resolved, Revera edits its inline comment to say so and folds the original text. The thread itself stays unresolved, and no new permission is needed.
 - When a model sends several answers in one reply, Revera no longer drops all but the first. Findings are joined; conflicting verdicts are asked for again.
 - Delegated reviews report worker results that were cut off and questions that were skipped, and check findings that did not fit the lead's prompt.
 - Revera stops before the review when GitHub cannot say which account the token belongs to, instead of posting a second summary.
+- Vera 3.2.0: C++ and Lua functions declared outside their class or table can be looked up by name, and files with the usual names for keys and credentials are no longer indexed. Repositories with C++, Lua or Luau files get one full index rebuild. See [Vera's release notes](https://github.com/VeraTools/vera/blob/master/docs/whats-new.md#v320).
 
 ## v0.18.4
 

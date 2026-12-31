@@ -2,7 +2,7 @@ FROM debian:trixie-slim AS binaries
 
 ARG TARGETARCH
 ARG DEBIAN_FRONTEND=noninteractive
-ARG VERA_VERSION=3.1.0
+ARG VERA_VERSION=3.2.0
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl python3 \
