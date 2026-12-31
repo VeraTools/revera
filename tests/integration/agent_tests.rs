@@ -1136,53 +1136,146 @@ async fn tool_batch_keeps_finished_results_and_marks_only_the_overdue_call() {
     assert_eq!(last.1, vec!["submit_findings".to_string()]);
 }
 
+fn submissions(name: &str, arguments: Vec<serde_json::Value>) -> ChatMessage {
+    let mut msg = assistant_calls(arguments.into_iter().map(|a| (name, a)).collect());
+    for (i, call) in msg.tool_calls.iter_mut().enumerate() {
+        call.id = format!("call-{i}");
+    }
+    msg
+}
+
+fn recorder(replies: Vec<ChatMessage>) -> Recorder {
+    Recorder::new(replies.into())
+}
+
 #[tokio::test]
 async fn several_different_submissions_in_one_reply_are_not_reduced_to_the_first() {
-    let finding = |n: u32| json!({"findings": [{"title": format!("f{n}")}], "coverage": ""});
-    let twice = || {
-        let mut msg = assistant_calls(vec![
-            ("submit_findings", finding(1)),
-            ("submit_findings", finding(2)),
-        ]);
-        msg.tool_calls[1].id = "second".into();
+    let finding =
+        |n: u32| json!({"findings": [{"title": format!("f{n}")}], "coverage": format!("c{n}")});
+    // lists of candidates are joined without another request, even when no
+    // time is left for one
+    let short = AgentBudget {
+        max_tool_calls: 5,
+        max_seconds: 10,
+    };
+    let rec = recorder(vec![submissions(
+        "submit_findings",
+        vec![finding(1), finding(2), finding(1)],
+    )]);
+    let r = run_agent(&rec, "s", "u", &toolbox(), &terminal(), &short)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.final_call.unwrap().arguments,
+        json!({"findings": [{"title": "f1"}, {"title": "f2"}], "coverage": "c1\nc2"})
+    );
+    assert_eq!(rec.requests.lock().unwrap().len(), 1);
+
+    // a submission that was cut off is not lost silently
+    let cut = json!({"_raw": "{\"findings\": [{\"tit"});
+    let rec = recorder(vec![submissions("submit_findings", vec![cut, finding(2)])]);
+    let r = run_agent(&rec, "s", "u", &toolbox(), &terminal(), &short)
+        .await
+        .unwrap();
+    let args = r.final_call.unwrap().arguments;
+    assert_eq!(args["findings"], json!([null, {"title": "f2"}]));
+    assert!(revera::pipeline::common::findings_terminal_check(&args).is_err());
+
+    // one worker report that is blocked makes the joined report blocked
+    let worker = revera::tools::terminal_submit_worker_result_spec();
+    let rec = recorder(vec![submissions(
+        &worker.name,
+        vec![
+            json!({"result": "answered", "answer": "a", "candidate_findings": [{"title": "f1"}]}),
+            json!({"result": "blocked", "answer": "b"}),
+        ],
+    )]);
+    let r = run_agent(&rec, "s", "u", &toolbox(), &worker, &short)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.final_call.unwrap().arguments,
+        json!({"result": "blocked", "answer": "a\nb", "candidate_findings": [{"title": "f1"}]})
+    );
+}
+
+#[tokio::test]
+async fn conflicting_verdicts_are_sent_back_once_and_never_picked_from() {
+    let spec = revera::tools::terminal_submit_verdict_spec();
+    let verdict = |s: &str| json!({"validation_status": s, "rationale": "r"});
+    let conflict = || {
+        let mut msg = submissions(&spec.name, vec![verdict("accepted"), verdict("rejected")]);
+        msg.tool_calls.push(ToolCall {
+            id: "read".into(),
+            name: "read_file".into(),
+            arguments: json!({"path": "a.rs"}),
+        });
         msg
     };
-    let both = json!({"findings": [{"title": "f1"}, {"title": "f2"}], "coverage": ""});
-    let budget = AgentBudget {
-        max_tool_calls: 5,
-        max_seconds: 60,
-    };
-    // asked once to submit a single call
-    let stub = Stub {
-        replies: Mutex::new(VecDeque::from([
-            twice(),
-            assistant_calls(vec![("submit_findings", both.clone())]),
-        ])),
-    };
-    let r = run_agent(&stub, "s", "u", &toolbox(), &terminal(), &budget)
+    let single = |s: &str| submissions(&spec.name, vec![verdict(s)]);
+    let malformed = || submissions(&spec.name, vec![json!({"validation_status": "accepted"})]);
+    let run = async |replies: Vec<ChatMessage>, seconds: u64| {
+        let rec = recorder(replies);
+        let budget = AgentBudget {
+            max_tool_calls: 5,
+            max_seconds: seconds,
+        };
+        let r = revera::agent::run_agent_checked(
+            &rec,
+            "s",
+            &["u"],
+            &toolbox(),
+            &spec,
+            &budget,
+            &revera::pipeline::validate::verdict_terminal_check,
+        )
         .await
         .unwrap();
-    assert_eq!(r.final_call.unwrap().arguments, both);
-    // a second time, none of them is taken
-    let stub = Stub {
-        replies: Mutex::new(VecDeque::from([twice(), twice()])),
+        (r, rec.requests.into_inner().unwrap())
     };
-    let r = run_agent(&stub, "s", "u", &toolbox(), &terminal(), &budget)
-        .await
-        .unwrap();
-    assert!(r.final_call.is_none());
-    assert_eq!(r.stopped, StopReason::NoTerminalCall);
-    // the same submission twice is one submission
-    let mut same = assistant_calls(vec![
-        ("submit_findings", finding(1)),
-        ("submit_findings", finding(1)),
-    ]);
-    same.tool_calls[1].id = "second".into();
-    let stub = Stub {
-        replies: Mutex::new(VecDeque::from([same])),
-    };
-    let r = run_agent(&stub, "s", "u", &toolbox(), &terminal(), &budget)
-        .await
-        .unwrap();
-    assert_eq!(r.final_call.unwrap().arguments, finding(1));
+
+    let (r, seen) = run(vec![conflict(), single("rejected")], 60).await;
+    assert_eq!(r.final_call.unwrap().arguments, verdict("rejected"));
+    assert!(r.repaired);
+    // every call of the refused reply is answered, and only the
+    // submissions are told that they conflict
+    let answers: Vec<(&str, bool)> = seen[1]
+        .0
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .map(|m| {
+            (
+                m.tool_call_id.as_deref().unwrap(),
+                m.content.as_deref().unwrap().contains("more than once"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        answers,
+        [("call-0", true), ("call-1", true), ("read", false)]
+    );
+
+    // a repair of a malformed verdict does not use up the conflict retry
+    let (r, _) = run(vec![malformed(), conflict(), single("accepted")], 60).await;
+    assert_eq!(r.final_call.unwrap().arguments, verdict("accepted"));
+
+    // repeated, or without time for another request: no verdict, and the
+    // reason is not a spent budget
+    for (replies, max_seconds) in [(vec![conflict(), conflict()], 60), (vec![conflict()], 10)] {
+        let spent = AgentBudget {
+            max_tool_calls: 0,
+            max_seconds,
+        };
+        let r = run_agent(&recorder(replies), "s", "u", &toolbox(), &spec, &spent)
+            .await
+            .unwrap();
+        assert!(r.final_call.is_none());
+        assert_eq!(r.stopped, StopReason::NoTerminalCall);
+    }
+
+    // the same verdict twice is one verdict
+    let same = submissions(&spec.name, vec![verdict("accepted"), verdict("accepted")]);
+    let (r, seen) = run(vec![same], 60).await;
+    assert_eq!(r.final_call.unwrap().arguments, verdict("accepted"));
+    assert_eq!(seen.len(), 1);
 }
