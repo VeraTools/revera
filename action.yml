@@ -26,7 +26,7 @@ inputs:
     default: failed
   revera-version:
     description: Revera release version to install
-    default: "0.18.3"
+    default: "0.18.4"
   vera-version:
     description: Vera release version to install
     default: "3.1.0"
