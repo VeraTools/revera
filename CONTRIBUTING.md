@@ -75,7 +75,9 @@ otherwise).
    reviewed before: the first run has to be a fresh review, and the
    second run proves identical-head reuse. Put `[skip ci]` in the fixture
    commit message so `self-review.yml` and `dogfood-released.yml` do not
-   review the head first. `require_rerank` (default on) also requires the
+   review the head first. A defect that works: change
+   `(None, _) => false` to `true` in `src/github/publish.rs`, with
+   `expect_terms=author|owner|ownership,comment`. `require_rerank` (default on) also requires the
    first run to report `retrieval: vera+rerank`, and reranked results from
    either an error-free `vera_search` call or a direct
    `vera search --rerank-status` probe the workflow runs after the review.
