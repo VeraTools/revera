@@ -1070,10 +1070,21 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
     // Lifecycle events from unapproved installers can refresh account status,
     // but must never reach the job mapper (or expose their repositories).
     if reconcile::installation_event(event, &payload) {
-        if matches!(
+        let account = &payload["installation"]["account"];
+        // Only an approved account has repositories that a running reconcile
+        // pass could bring back. Anyone can install a public App, and their
+        // events must not make every pass start over.
+        let approved_removal = matches!(
             payload["action"].as_str(),
             Some("deleted" | "removed" | "suspend")
-        ) {
+        ) && server
+            .allowed_account(
+                &app,
+                account["login"].as_str().unwrap_or(""),
+                account["id"].as_u64(),
+            )
+            .await;
+        if approved_removal {
             server
                 .installation_epoch
                 .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -1092,18 +1103,7 @@ async fn webhook(State(server): State<Arc<Server>>, headers: HeaderMap, body: By
                 installation.repo_count = None;
             }
         }
-        let account = &payload["installation"]["account"];
-        if matches!(
-            payload["action"].as_str(),
-            Some("deleted" | "removed" | "suspend")
-        ) && server
-            .allowed_account(
-                &app,
-                account["login"].as_str().unwrap_or(""),
-                account["id"].as_u64(),
-            )
-            .await
-        {
+        if approved_removal {
             let mapped = if payload["action"] == "suspend" {
                 payload["installation"]["id"]
                     .as_u64()

@@ -1265,3 +1265,24 @@ async fn repository_config_cannot_choose_the_vera_program() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_removal_by_an_unapproved_account_does_not_restart_reconcile() {
+    let mock = MockServer::start().await;
+    let (_data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let epoch = || {
+        server
+            .installation_epoch
+            .load(std::sync::atomic::Ordering::Acquire)
+    };
+    let removed = |login: &str| {
+        json!({"action": "removed", "installation": {"id": 9, "account": {"login": login}},
+            "repositories_removed": [repository()]})
+    };
+    let before = epoch();
+    let status = deliver(&server, "installation_repositories", removed("outside")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(epoch(), before);
+    deliver(&server, "installation_repositories", removed("owner")).await;
+    assert_eq!(epoch(), before + 1);
+}
