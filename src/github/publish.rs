@@ -141,11 +141,11 @@ pub struct Identity {
 }
 
 impl Identity {
-    pub async fn resolve(api: &GitHubApi, bot_login: &str) -> Self {
-        Self {
-            viewer: api.viewer_login().await,
+    pub async fn resolve(api: &GitHubApi, bot_login: &str) -> Result<Self> {
+        Ok(Self {
+            viewer: api.viewer_login().await?,
             bot_login: bot_login.to_string(),
-        }
+        })
     }
 
     /// A comment is ours only when its author is our identity (ASCII case-insensitive).
@@ -307,7 +307,7 @@ pub async fn publish(
     // Inline comments already on the PR count as posted even when a prior
     // summary upsert failed before it could record them — except for findings
     // explicitly reopened since an earlier commit, which must be re-posted.
-    let me = Identity::resolve(api, bot_login).await;
+    let me = Identity::resolve(api, bot_login).await?;
     let mut listed_review_comments = if report.plan.inline.is_empty() {
         None
     } else {

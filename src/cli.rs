@@ -700,24 +700,27 @@ async fn review(a: ReviewArgs) -> i32 {
             // state from another PR in a reused workspace is never inherited.
             let seeded_state = if let Some((_, api)) = &api {
                 let (owner, rname) = e.owner_repo();
-                match api.list_issue_comments(owner, rname, e.number).await {
+                let listed = match api.list_issue_comments(owner, rname, e.number).await {
                     Ok(comments) => {
-                        let me =
-                            crate::github::publish::Identity::resolve(api, &cfg.github.bot_login)
-                                .await;
-                        crate::github::publish::find_managed(
-                            &comments,
-                            &cfg.github.summary_marker,
-                            None,
-                            &me,
-                        )
-                        .and_then(|c| {
-                            let mut s = crate::github::publish::decode_state(&c.body)?;
-                            s.summary_comment_id = Some(c.id);
-                            Some(s)
-                        })
-                        .unwrap_or_default()
+                        crate::github::publish::Identity::resolve(api, &cfg.github.bot_login)
+                            .await
+                            .map(|me| (comments, me))
                     }
+                    Err(err) => Err(err),
+                };
+                match listed {
+                    Ok((comments, me)) => crate::github::publish::find_managed(
+                        &comments,
+                        &cfg.github.summary_marker,
+                        None,
+                        &me,
+                    )
+                    .and_then(|c| {
+                        let mut s = crate::github::publish::decode_state(&c.body)?;
+                        s.summary_comment_id = Some(c.id);
+                        Some(s)
+                    })
+                    .unwrap_or_default(),
                     Err(err) => {
                         let msg = crate::redact::diagnostic(&format!("{err:#}"));
                         if publish == PublishMode::Comment {
