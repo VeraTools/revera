@@ -567,25 +567,24 @@ impl GitHubApi {
 
     /// Login of the authenticated identity; `None` when the token cannot
     /// answer `/user` (e.g. the Actions installation token returning 403/404).
-    /// Logs a warning on unexpected transient failures.
-    pub async fn viewer_login(&self) -> Option<String> {
+    /// Any other failure is an error.
+    pub async fn viewer_login(&self) -> Result<Option<String>> {
         match self
             .send_idempotent(self.http.get(format!("{}/user", self.base)))
             .await
         {
-            Ok(v) => v["login"].as_str().map(str::to_string),
-            Err(err) => {
-                if !err
+            Ok(v) => Ok(v["login"].as_str().map(str::to_string)),
+            // a token that cannot name itself, such as an installation token
+            Err(err)
+                if err
                     .downcast_ref::<GitHubHttpError>()
-                    .is_some_and(|e| matches!(e.status, 401 | 403 | 404))
-                {
-                    tracing::warn!(
-                        "GET /user failed unexpectedly; falling back to bot_login: {}",
-                        crate::redact::diagnostic(&format!("{err:#}"))
-                    );
-                }
-                None
+                    .is_some_and(|e| matches!(e.status, 401 | 403 | 404)) =>
+            {
+                Ok(None)
             }
+            // Not knowing who we are is not the same as being the bot: our
+            // own earlier comments would look like someone else's.
+            Err(err) => Err(err.context("GET /user failed")),
         }
     }
 
