@@ -963,7 +963,10 @@ items when jumping across older releases:
 The App can be private or public-installable. Installed-repository jobs require
 an approved owner; public installability never bypasses that policy. External
 public PR reviews are a separate administrator-requested path, not installation
-approval. Dashboard access remains limited to administrators. Webhook signatures are
+approval. Dashboard access remains limited to administrators. An administrator's
+first sign-in records the GitHub account, so whoever registers that login after a
+rename gets no access, and the administrator keeps it under the new login. An
+administrator who has not signed in yet is known only by login. Webhook signatures are
 checked before parsing. Setup is token-gated, checks callback state and closes
 when the App is configured.
 

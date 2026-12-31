@@ -323,6 +323,7 @@ async fn call(
     let session = auth::Session {
         user: auth::User {
             login: "admin".into(),
+            id: 0,
             avatar_url: String::new(),
         },
         csrf: "csrf-fixture".into(),

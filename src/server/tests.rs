@@ -1021,12 +1021,13 @@ async fn administrator(server: &Server) -> (String, String) {
         .dashboard
         .lock()
         .await
-        .authorize("admin", true, &server.settings.data_dir)
+        .authorize("admin", 0, true, &server.settings.data_dir)
         .unwrap();
     let csrf = uuid::Uuid::new_v4().simple().to_string();
     let session = auth::Session {
         user: auth::User {
             login: "admin".into(),
+            id: 0,
             avatar_url: "https://example.com/avatar".into(),
         },
         csrf: csrf.clone(),
@@ -1774,18 +1775,32 @@ async fn bootstrap_admin_requires_setup_cookie_and_is_consumed_once() {
     assert!(auth::bootstrap(&server, &headers));
     assert!(!auth::bootstrap(&server, &axum::http::HeaderMap::new()));
     let mut dashboard = server.dashboard.lock().await;
-    assert!(dashboard.authorize("intruder", false, data.path()).is_err());
+    assert!(
+        dashboard
+            .authorize("intruder", 2, false, data.path())
+            .is_err()
+    );
     dashboard
         .authorize(
             "first-admin",
+            1,
             auth::bootstrap(&server, &headers),
             data.path(),
         )
         .unwrap();
     assert_eq!(dashboard.preferences.admins, ["first-admin"]);
-    assert!(dashboard.authorize("intruder", true, data.path()).is_err());
+    assert_eq!(dashboard.preferences.admin_accounts["first-admin"], 1);
+    assert!(
+        dashboard
+            .authorize("intruder", 2, true, data.path())
+            .is_err()
+    );
     dashboard.preferences.admins.clear();
-    assert!(dashboard.authorize("intruder", true, data.path()).is_err());
+    assert!(
+        dashboard
+            .authorize("intruder", 2, true, data.path())
+            .is_err()
+    );
     task.abort();
 }
 
@@ -2919,6 +2934,7 @@ async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_no
             &auth::Session {
                 user: auth::User {
                     login: "Second".into(),
+                    id: 0,
                     avatar_url: String::new(),
                 },
                 csrf: second_csrf.clone(),
@@ -2954,6 +2970,7 @@ async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_no
         let session = auth::Session {
             user: auth::User {
                 login: "admin".into(),
+                id: 0,
                 avatar_url: String::new(),
             },
             csrf: "fresh-csrf".into(),
@@ -3155,3 +3172,85 @@ mod pulls_tests;
 
 #[path = "playbook_tests.rs"]
 mod playbook_tests;
+
+/// Sign in through GitHub as `login` with this account id; the callback status.
+async fn sign_in(mock: &MockServer, server: &Arc<Server>, login: &str, id: u64) -> u16 {
+    mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "t"})))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "login": login, "id": id, "avatar_url": "https://example.com/avatar"
+        })))
+        .mount(mock)
+        .await;
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let start = client.get(format!("{url}/auth/login")).send();
+    let start = start.await.unwrap();
+    let cookie = start.headers()["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap();
+    let state: Value =
+        auth::verify(&server.session_key, cookie.split_once('=').unwrap().1).unwrap();
+    let nonce = state["nonce"].as_str().unwrap();
+    let response = client
+        .get(format!("{url}/auth/callback?code=abc&state={nonce}"))
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    task.abort();
+    response.status().as_u16()
+}
+
+#[tokio::test]
+async fn administrator_access_follows_the_account_not_the_login() {
+    let mock = MockServer::start().await;
+    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    {
+        let mut dashboard = server.dashboard.lock().await;
+        dashboard.preferences.admins = vec!["Alice".into()];
+        dashboard.installations = 1;
+    }
+    assert_eq!(sign_in(&mock, &server, "alice", 1).await, 303);
+    // alice renames her account, and someone else registers the old login
+    assert_eq!(sign_in(&mock, &server, "alice", 2).await, 403);
+    assert_eq!(sign_in(&mock, &server, "alice-new", 1).await, 303);
+    assert_eq!(sign_in(&mock, &server, "mallory", 3).await, 403);
+    assert_eq!(sign_in(&mock, &server, "alice", 2).await, 403);
+    // also after a restart
+    let saved = std::fs::read(data.path().join("settings.json")).unwrap();
+    let saved: dashboard::Preferences = serde_json::from_slice(&saved).unwrap();
+    assert!(saved.admin("alice-new", 1) && !saved.admin("alice", 2));
+    // the new login is what approvals check
+    assert_eq!(saved.admins, ["alice-new"]);
+
+    // an open session of the wrong account ends too
+    let session = |id: u64| {
+        let session = auth::Session {
+            user: auth::User {
+                login: "alice".into(),
+                id,
+                avatar_url: String::new(),
+            },
+            csrf: "c".into(),
+            exp: crate::timeutil::now_unix() + 3600,
+            kind: "session".into(),
+            epoch: 0,
+        };
+        let cookie = auth::sign(&server.session_key, &session);
+        let mut headers = axum::http::HeaderMap::new();
+        let value = format!("{}={cookie}", auth::SESSION);
+        headers.insert("Cookie", value.parse().unwrap());
+        headers
+    };
+    assert!(auth::session(&server, &session(1)).await.is_some());
+    assert!(auth::session(&server, &session(2)).await.is_none());
+}

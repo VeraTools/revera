@@ -28,6 +28,9 @@ pub(super) type Refresh =
 #[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub login: String,
+    /// 0 in sessions from versions that did not record it.
+    #[serde(default)]
+    pub id: u64,
     pub avatar_url: String,
 }
 
@@ -154,7 +157,7 @@ pub async fn session(server: &Server, headers: &HeaderMap) -> Option<Session> {
     let dashboard = server.dashboard.lock().await;
     dashboard
         .preferences
-        .admin(&session.user.login)
+        .admin(&session.user.login, session.user.id)
         .then_some(session)
 }
 
@@ -285,6 +288,7 @@ pub async fn callback(
         // This lock makes first-admin bootstrap a single atomic decision.
         server.dashboard.lock().await.authorize(
             &user.login,
+            user.id,
             bootstrap(&server, &headers),
             &server.settings.data_dir,
         )?;

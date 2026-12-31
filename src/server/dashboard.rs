@@ -44,6 +44,10 @@ impl Mode {
 #[serde(from = "PreferencesFile")]
 pub struct Preferences {
     pub admins: Vec<String>,
+    /// GitHub account IDs of administrators, by lowercase login, from their
+    /// first sign-in: GitHub gives a released login to whoever registers it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub admin_accounts: BTreeMap<String, u64>,
     pub allowed_owners: Vec<String>,
     /// Login aliases pinned to GitHub account IDs. Keep old aliases to prevent
     /// a newly registered account taking over a previously approved login.
@@ -112,6 +116,7 @@ impl From<RepoPreferenceFile> for RepoPreference {
 #[serde(default, deny_unknown_fields)]
 struct PreferencesFile {
     admins: Vec<String>,
+    admin_accounts: BTreeMap<String, u64>,
     allowed_owners: Vec<String>,
     owner_accounts: BTreeMap<String, u64>,
     revoked_owners: Vec<String>,
@@ -132,6 +137,7 @@ impl From<PreferencesFile> for Preferences {
     fn from(file: PreferencesFile) -> Self {
         Self {
             admins: file.admins,
+            admin_accounts: file.admin_accounts,
             allowed_owners: file.allowed_owners,
             owner_accounts: file.owner_accounts,
             revoked_owners: file.revoked_owners,
@@ -161,6 +167,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             admins: vec![],
+            admin_accounts: BTreeMap::new(),
             allowed_owners: vec![],
             owner_accounts: BTreeMap::new(),
             revoked_owners: vec![],
@@ -285,8 +292,38 @@ impl Preferences {
             })
             && pr["state"].as_str() != Some("closed")
     }
-    pub fn admin(&self, login: &str) -> bool {
+    /// Whether this GitHub account is an administrator. Once its ID is known,
+    /// the login alone gives no access.
+    pub fn admin(&self, login: &str, id: u64) -> bool {
+        self.admins
+            .iter()
+            .any(|a| match self.admin_accounts.get(&a.to_ascii_lowercase()) {
+                Some(pinned) => *pinned == id,
+                None => a.eq_ignore_ascii_case(login),
+            })
+    }
+    /// For a login taken from a session, whose account was checked already.
+    pub fn admin_login(&self, login: &str) -> bool {
         self.admins.iter().any(|a| a.eq_ignore_ascii_case(login))
+    }
+    /// Record the account of an administrator who signs in, and its new login
+    /// after a rename. `None` when nothing changes.
+    fn with_admin_account(&self, login: &str, id: u64) -> Option<Self> {
+        let key = login.to_ascii_lowercase();
+        if id == 0 || self.admin_accounts.get(&key) == Some(&id) {
+            return None;
+        }
+        let mut next = self.clone();
+        next.admin_accounts.retain(|_, pinned| *pinned != id);
+        next.admins.retain(|a| {
+            a.eq_ignore_ascii_case(login)
+                || self.admin_accounts.get(&a.to_ascii_lowercase()) != Some(&id)
+        });
+        if !next.admin_login(login) {
+            next.admins.push(login.to_owned());
+        }
+        next.admin_accounts.insert(key, id);
+        Some(next)
     }
 }
 
@@ -753,8 +790,12 @@ impl Dashboard {
             })
             .collect()
     }
-    pub fn authorize(&mut self, login: &str, bootstrap: bool, data: &Path) -> Result<()> {
-        if self.preferences.admin(login) {
+    pub fn authorize(&mut self, login: &str, id: u64, bootstrap: bool, data: &Path) -> Result<()> {
+        if self.preferences.admin(login, id) {
+            if let Some(preferences) = self.preferences.with_admin_account(login, id) {
+                write_preferences(data, &preferences)?;
+                self.preferences = preferences;
+            }
             return Ok(());
         }
         if self.bootstrap_used || !self.preferences.admins.is_empty() || !bootstrap {
@@ -762,6 +803,9 @@ impl Dashboard {
         }
         let mut preferences = self.preferences.clone();
         preferences.admins.push(login.into());
+        if let Some(pinned) = preferences.with_admin_account(login, id) {
+            preferences = pinned;
+        }
         // Write settings.json before bootstrap-admin so a disk failure cannot
         // mark bootstrap consumed while leaving the admin list empty. Roll back
         // settings.json if the marker write fails so memory and disk stay in sync.
