@@ -812,8 +812,16 @@ async fn a_pull_request_cannot_hide_its_changes_with_attributes() {
         diff.contains(&format!("+Subproject commit {}", "2".repeat(40))),
         "{diff}"
     );
-    // the base branch may still say what has no useful diff
-    assert!(!diff.contains("+generated"), "{diff}");
+    // the base branch may still say what has no useful diff, if git can read it
+    let source = format!("--attr-source={base}");
+    let reads_base = std::process::Command::new("git")
+        .current_dir(r)
+        .args([&source, "rev-parse", "HEAD"])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert_eq!(!diff.contains("+generated"), reads_base, "{diff}");
     let (hits, _) = git::grep_at(r, Some(&head), "planted", None, &[], 10, |_| true)
         .await
         .unwrap();

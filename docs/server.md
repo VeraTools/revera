@@ -827,7 +827,25 @@ bodies and signature headers unchanged.
 For installed reviews, `revera.yaml` from the PR's **base commit** replaces
 the server review configuration in full, rather than merging. Indexing uses
 the default branch. A PR cannot change its own review configuration. Without
-that file, the server default is used. External reviews always use the server
+that file, the server default is used.
+
+That file chooses models and review settings, but the server keeps control of
+its programs, keys and environment:
+
+- Each model, embedding and reranker route must use a combination of host,
+  `api_key_env` and `extra_headers` that the server's own configuration also
+  uses. To let repositories use another provider, add it to the server's
+  configuration, for example in a [model preset](configuration.md#model_presets).
+- `${VAR}` works only in `extra_headers`, and in a `base_url` that the server's
+  configuration spells the same way.
+- `vera.executable`, `vera.home` and `web_search.api_key_env` must be absent or
+  match the server's.
+- `github.token_env` must not name a variable that the server already uses.
+- The `scripted` protocol is not available.
+
+A job whose configuration breaks one of these rules fails and names the field.
+
+External reviews always use the server
 configuration and disable repository guidance.
 
 Web search is separately opt-in through trusted [`web_search`](configuration.md#web_search)
@@ -841,6 +859,7 @@ selects keyed REST. Store keys in the dashboard or server environment, never YAM
 /data/revera.yaml             default review configuration
 /data/app.json                app credentials and OAuth client secret (0600)
 /data/settings.json           admins, owner approvals, repo, external and fix preferences
+/data/admin-accounts.json     GitHub account IDs of administrators who have signed in
 /data/secrets.json            dashboard-managed environment values (0600)
 /data/health.json             redacted model probe results
 /data/inventory.json          last successful installation/repository inventory
@@ -894,6 +913,17 @@ Back up the data directory, then update with the same volume:
 Check the [existing-app permission step](#enable-mentions-on-an-existing-github-app).
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
+
+### From 0.18.3 to 0.18.4
+
+- If a repository has its own `revera.yaml`, check it against the
+  [per-repository limits](#per-repository-configuration). A key or host
+  that the server's configuration does not use now makes the job fail.
+- If an administrator has renamed their GitHub account, remove the old login and
+  add the new one. Then ask every administrator to sign in once, which ties
+  their access to the account.
+
+Going back to 0.18.3 needs no change to the data directory.
 
 ### Going back from 0.18.3
 
@@ -971,7 +1001,7 @@ checked before parsing. Setup is token-gated, checks callback state and closes
 when the App is configured.
 
 Sessions use signed, HttpOnly, Secure, SameSite=Lax cookies and last 14 days.
-Signing out revokes all existing sessions for that GitHub login across browsers and devices.
+Signing out revokes all existing sessions for that GitHub account across browsers and devices.
 Dashboard writes also need a CSRF token, which protects against requests from
 another site. Sign out from the avatar menu.
 `/healthz` returns `ok`; repository and review data require an administrator.
@@ -984,8 +1014,9 @@ Git authentication uses environment configuration, not command arguments or
 `.git/config`. Model keys come from the dashboard or server environment after
 configuration trust checks.
 
-Base-branch configuration is trusted administrative input. Review changes
-to it carefully. Review jobs have process isolation, not a sandbox for arbitrary
+Base-branch configuration is trusted for review settings, within the
+[limits above](#per-repository-configuration). Whoever can push to that branch
+can change them, so review changes to it carefully. Review jobs have process isolation, not a sandbox for arbitrary
 untrusted executables. Use the same precautions as in Actions.
 
 ### If a secret leaks

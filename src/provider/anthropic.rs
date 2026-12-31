@@ -54,7 +54,7 @@ impl AnthropicAdapter {
         let base = route
             .base_url
             .as_deref()
-            .unwrap_or("https://api.anthropic.com")
+            .unwrap_or(crate::config::ANTHROPIC_URL)
             .to_string();
         Self {
             route,

@@ -424,12 +424,19 @@ pub async fn tracked_index_files(repo: &Path) -> Result<bool> {
         "ls-files",
         "-z",
         "--",
-        ":(top,icase).vera",
-        ":(top,icase).vera.resume",
-        ":(top,icase).revera/vera-cache.json",
-        ":(top,icase).revera/vera-pending-key",
+        ":(icase).vera",
+        ":(icase).vera.resume",
+        ":(icase).revera/vera-cache.json",
+        ":(icase).revera/vera-pending-key",
     ];
-    Ok(!git(repo, &args).await?.is_empty())
+    let mut cmd = git_cmd(repo);
+    // the checkout's own index, not one a caller such as a commit hook set
+    cmd.env_remove("GIT_INDEX_FILE").args(args);
+    let (code, out, err) = run_bounded(cmd, "git ls-files").await?;
+    if code != Some(0) {
+        bail!("git ls-files failed: {err}");
+    }
+    Ok(!out.is_empty())
 }
 
 /// `git patch-id --stable` of an already-computed unified diff, piped

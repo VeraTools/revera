@@ -898,9 +898,18 @@ impl VeraClient {
 
     async fn index_or_update(&self) -> Result<Value> {
         let index_dir = self.repo_root.join(".vera");
-        if crate::git::is_repo(&self.repo_root).await
-            && crate::git::tracked_index_files(&self.repo_root).await?
-        {
+        // Asked of the file system, so that a failing git is an error here.
+        let versioned = self
+            .repo_root
+            .ancestors()
+            .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok());
+        if versioned && crate::git::tracked_index_files(&self.repo_root).await? {
+            if std::fs::symlink_metadata(index_dir.join(".git")).is_ok() {
+                bail!(
+                    "{} is a Git repository of its own, not a Vera index; move it to use retrieval here",
+                    index_dir.display()
+                );
+            }
             // its text could differ from the code it claims to describe
             tracing::warn!("discarding a vera index that is committed to the repository");
             self.discard_index(&index_dir)?;
@@ -1170,7 +1179,12 @@ mod tests {
 
     #[tokio::test]
     async fn an_index_committed_to_the_repository_is_not_used() {
-        for planted in [".vera/metadata.db", ".vera.resume/embeddings.db"] {
+        // also when the reviewed directory is only a part of the repository
+        for (planted, top) in [
+            (".vera/metadata.db", "repo"),
+            (".vera.resume/embeddings.db", "repo"),
+            (".vera/metadata.db", "."),
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("repo");
             for path in [".vera", ".vera.resume", ".revera"] {
@@ -1184,9 +1198,13 @@ mod tests {
                 r#"{"vera_version":"3.1.0","backend":"api","embedding_model":"m","dim":null,"updated_at":"","index_key":"same"}"#,
             )
             .unwrap();
-            for args in [&["init", "-q"][..], &["add", "-f", planted]] {
+            let top = dir.path().join(top);
+            for (at, args) in [
+                (&top, &["init", "-q"][..]),
+                (&root, &["add", "-f", planted]),
+            ] {
                 let git = std::process::Command::new("git")
-                    .current_dir(&root)
+                    .current_dir(at)
                     .env_remove("GIT_DIR")
                     .env_remove("GIT_WORK_TREE")
                     .env_remove("GIT_INDEX_FILE")

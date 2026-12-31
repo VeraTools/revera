@@ -100,8 +100,8 @@ pub async fn models(route: &ModelRoute, key: &str) -> Result<Vec<String>, Provid
     let _secret_guard = crate::redact::ScopedSecret::new(key);
     let http = shared_http_client()?;
     let base = route.base_url.as_deref().unwrap_or(match route.protocol {
-        Protocol::Anthropic => "https://api.anthropic.com",
-        Protocol::Gemini => "https://generativelanguage.googleapis.com",
+        Protocol::Anthropic => crate::config::ANTHROPIC_URL,
+        Protocol::Gemini => crate::config::GEMINI_URL,
         _ => "",
     });
     let (url, auth) = match route.protocol {

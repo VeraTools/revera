@@ -196,10 +196,17 @@
         configSaved = true;
       }
       if (saveServer) {
-        // Another tab may have changed the default since this one loaded.
-        const { default_preset, ...others } = pendingServer;
-        const changed = default_preset !== JSON.parse(savedServer).default_preset;
-        await api.saveServer(changed ? pendingServer : others);
+        // Another tab may have changed the rest since this one loaded.
+        const saved = JSON.parse(savedServer) as ServerSettingsUpdate;
+        const changed: Partial<ServerSettingsUpdate> = Object.fromEntries(
+          Object.entries(pendingServer).filter(
+            ([key, value]) =>
+              JSON.stringify(value) !== JSON.stringify(saved[key as keyof ServerSettingsUpdate]),
+          ),
+        );
+        await api.saveServer(
+          changed.admins ? { ...changed, previous_admins: saved.admins } : changed,
+        );
         savedServer = pendingServerJson;
       }
       if (saveFixes && pendingFixes) {

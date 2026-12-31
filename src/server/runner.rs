@@ -393,11 +393,90 @@ async fn git_command(
     .await
 }
 
-/// The Vera program the server's own configuration names.
-async fn server_vera(server: &Server) -> Option<String> {
-    let text = std::fs::read_to_string(&server.config).ok()?;
-    let config = server.dashboard.lock().await.parse(&text).ok()?;
-    Some(config.vera.executable)
+const INDEX_CONFIG: &str = "config.yaml";
+
+/// What a repository's own `revera.yaml` may not decide on this server. Anyone
+/// who can push to one connected repository can write that file, while the
+/// programs, files, provider keys and environment belong to the server. So it
+/// may only use a key where the server's own configuration uses it.
+fn check_repository_config(
+    text: &str,
+    config: &crate::config::Config,
+    server: Option<(&str, &crate::config::Config)>,
+) -> Result<()> {
+    let refuse = |field: &str| -> Result<()> {
+        bail!(
+            "{field} in the repository's revera.yaml is not allowed on this server; remove it, or set it in the server's configuration"
+        )
+    };
+    let own = server.map(|(_, config)| config);
+    let (urls, other) = crate::config::interpolations(text)?;
+    if let Some(field) = other {
+        bail!(
+            "{field} in the repository's revera.yaml uses ${{...}}; on this server only base_url and extra_headers may"
+        );
+    }
+    let own_urls = match server {
+        Some((text, _)) => crate::config::interpolations(text)?.0,
+        None => vec![],
+    };
+    if urls.iter().any(|url| !own_urls.contains(url)) {
+        bail!(
+            "base_url in the repository's revera.yaml uses ${{...}} in a way the server's configuration does not; write the address out"
+        );
+    }
+    let vera = &config.vera;
+    if vera.executable != crate::config::VeraConfig::default().executable
+        && own.map(|c| &c.vera.executable) != Some(&vera.executable)
+    {
+        refuse("vera.executable")?;
+    }
+    if vera.home.is_some() && own.map(|c| &c.vera.home) != Some(&vera.home) {
+        refuse("vera.home")?;
+    }
+    // The review gets its token in this variable, which must not replace one
+    // that it, git or Vera reads.
+    let token_env = &config.github.token_env;
+    if token_env != "GITHUB_TOKEN"
+        && own.map(|c| &c.github.token_env) != Some(token_env)
+        && (dashboard::is_reserved_env_name(token_env)
+            || token_env.to_ascii_uppercase().contains("VERA_")
+            || crate::config::env_is_set(token_env))
+    {
+        refuse("github.token_env")?;
+    }
+    let search = &config.web_search;
+    if search.enabled
+        && !search.api_key_env.is_empty()
+        && search.api_key_env != crate::config::WebSearchConfig::default().api_key_env
+        && own.map(|c| &c.web_search.api_key_env) != Some(&search.api_key_env)
+    {
+        refuse("web_search.api_key_env")?;
+    }
+    let origin = |url: &str| Some(url::Url::parse(url).ok()?.origin());
+    let allowed = own.map(|c| c.destinations()).unwrap_or_default();
+    for wanted in config.destinations() {
+        let Some(url) = wanted.url else {
+            // a scripted route reads a file of the server
+            refuse(&wanted.field)?;
+            continue;
+        };
+        let host = origin(url);
+        let known = allowed.iter().any(|own| {
+            host.is_some()
+                && own.url.and_then(origin) == host
+                && own.key == wanted.key
+                && wanted.headers.iter().all(|h| own.headers.contains(h))
+        });
+        if !known {
+            // The address may hold an expanded value, so it is not echoed.
+            bail!(
+                "{} in the repository's revera.yaml sends a key where this server's configuration does not; an administrator can allow it by using the same host, api_key_env and extra_headers there, for example in a model preset",
+                wanted.field
+            );
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn config(
@@ -407,34 +486,26 @@ pub(super) async fn config(
     env: &[(String, String)],
 ) -> Result<(PathBuf, crate::config::Config)> {
     let blob = crate::git::read_blob_with_env(ws, base, "revera.yaml", 1024 * 1024, env).await?;
+    let dashboard = server.dashboard.lock().await;
+    let server_text = std::fs::read_to_string(&server.config);
     match blob {
         Some(bytes) => {
-            let config = server
-                .dashboard
-                .lock()
-                .await
-                .parse(std::str::from_utf8(&bytes)?)?;
-            // Anyone who can push a branch can write this file, and the program
-            // would run as the server's user, next to the App key.
-            let program = &config.vera.executable;
-            if config.vera.enabled
-                && *program != crate::config::VeraConfig::default().executable
-                && server_vera(server).await.as_ref() != Some(program)
-            {
-                bail!(
-                    "vera.executable {program:?} in the repository's revera.yaml is not allowed on this server; remove it, or set it in the server's configuration"
-                );
-            }
+            let text = std::str::from_utf8(&bytes)?;
+            let config = dashboard.parse(text)?;
+            let own = match &server_text {
+                Ok(text) => Some((
+                    text.as_str(),
+                    dashboard
+                        .parse(text)
+                        .context("the server's own configuration is invalid")?,
+                )),
+                Err(_) => None,
+            };
+            let own = own.as_ref().map(|(text, config)| (*text, config));
+            check_repository_config(text, &config, own)?;
             Ok((PathBuf::from("revera.yaml"), config))
         }
-        None => Ok((
-            server.config.clone(),
-            server
-                .dashboard
-                .lock()
-                .await
-                .parse(&std::fs::read_to_string(&server.config)?)?,
-        )),
+        None => Ok((server.config.clone(), dashboard.parse(&server_text?)?)),
     }
 }
 
@@ -1035,7 +1106,7 @@ async fn execute(
     )
     .await?;
     git(&ws, &env, CLEAN_ARGS, log.clone()).await?;
-    let (config_path, cfg) = config(server, &ws, &base, &env).await?;
+    let (mut config_path, cfg) = config(server, &ws, &base, &env).await?;
     cfg.check_trust(true)?;
     // Register model credentials for the server-side log redactor, only after trust.
     for name in cfg.credential_env_names() {
@@ -1136,6 +1207,16 @@ async fn execute(
         }
         Kind::Index => {
             command.arg("index").arg("--repo").arg(&ws);
+            if config_path != server.config {
+                // The checked-out file can differ from the text checked above,
+                // since .gitattributes may convert it.
+                let text =
+                    crate::git::read_blob_with_env(&ws, &base, "revera.yaml", 1024 * 1024, &env)
+                        .await?
+                        .context("revera.yaml is gone")?;
+                config_path = execution.report.parent().unwrap().join(INDEX_CONFIG);
+                crate::fsutil::write_output(&server.settings.data_dir, &config_path, &text)?;
+            }
         }
         Kind::Remove => unreachable!(),
     }
@@ -1471,10 +1552,12 @@ async fn run_inner(server: &Server, job: &Job, cancel: watch::Receiver<bool>) ->
         );
     }
     tracing::info!("job finished: exit={exit}, cancelled={cancelled}");
-    let event = dir.join("event.json");
-    crate::fsutil::check_regular_target(&event)?;
-    if event.exists() {
-        std::fs::remove_file(event)?;
+    for name in ["event.json", INDEX_CONFIG] {
+        let file = dir.join(name);
+        crate::fsutil::check_regular_target(&file)?;
+        if file.exists() {
+            std::fs::remove_file(file)?;
+        }
     }
     drop(_playbook_cleanup);
     server.prune_jobs().await?;

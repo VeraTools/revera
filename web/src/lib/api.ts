@@ -160,7 +160,7 @@ export const api = {
   settings: () => request<Settings>('/api/settings'),
   serverSettings: () => request<ServerSettings>('/api/settings/server'),
   saveConfig: (yaml: string) => request<void>('/api/settings/config', 'PUT', { yaml }),
-  saveServer: (server: ServerSettingsUpdate) =>
+  saveServer: (server: Partial<ServerSettingsUpdate> & { previous_admins?: string[] }) =>
     request<void>('/api/settings/server', 'PUT', server),
   playbook: () => request<Playbook>('/api/playbook'),
   savePlaybookReviewer: (content: string) =>

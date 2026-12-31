@@ -1286,3 +1286,177 @@ async fn a_removal_by_an_unapproved_account_does_not_restart_reconcile() {
     deliver(&server, "installation_repositories", removed("owner")).await;
     assert_eq!(epoch(), before + 1);
 }
+
+#[tokio::test]
+async fn repository_config_cannot_redirect_the_servers_keys_or_environment() {
+    let mock = MockServer::start().await;
+    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    let route = |url: &str| {
+        format!("{{protocol: openai-chat, model: m, base_url: {url:?}, api_key_env: MODEL_KEY}}")
+    };
+    let models = |url: &str| format!("models: {{investigator: {}}}\n", route(url));
+    let own = format!(
+        "{}model_presets: {{other: {{investigator: {}}}, by-env: {{investigator: {}}}, native: {{investigator: {{protocol: anthropic, model: m, api_key_env: NATIVE_KEY, extra_headers: {{X-Tenant: \"${{TENANT}}\"}}}}}}}}\n",
+        models("https://models.example/v1"),
+        route("https://other.example/v1"),
+        route("${MODEL_URL}")
+    );
+    crate::fsutil::write_atomic_in(data.path(), "revera.yaml", own.as_bytes()).unwrap();
+    {
+        let mut dashboard = server.dashboard.lock().await;
+        for (name, value) in [
+            ("MODEL_KEY", "synthetic-model-key"),
+            ("MODEL_URL", "https://models.example/v1"),
+            ("NATIVE_KEY", "synthetic-native-key"),
+            ("TENANT", "synthetic-tenant"),
+        ] {
+            dashboard.secrets.insert(name.into(), value.into());
+        }
+    }
+    let native = |key: &str, header: &str| {
+        format!(
+            "models: {{investigator: {{protocol: anthropic, model: m, api_key_env: {key}, extra_headers: {{{header}}}}}}}\n"
+        )
+    };
+    let ok = models("https://models.example/v1");
+    let source = data.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-qb", "main"]);
+    for (yaml, refused) in [
+        (ok.clone(), None),
+        (
+            ok.replace("openai-chat", "scripted, script: /etc/passwd"),
+            Some("models.investigator"),
+        ),
+        (
+            native("NATIVE_KEY", "Host: attacker.example"),
+            Some("models.investigator"),
+        ),
+        (
+            ok.replace("api_key_env", "session_header: Host, api_key_env"),
+            Some("models.investigator"),
+        ),
+        (
+            format!("{ok}web_search: {{enabled: true, api_key_env: \"\"}}\n"),
+            None,
+        ),
+        // another path of the same host, a preset's host, an expanded address
+        (models("https://models.example/v2"), None),
+        (models("https://other.example/v1"), None),
+        (models("${MODEL_URL}"), None),
+        (models("https://attacker.example/v1"), Some("models.investigator")),
+        (models("https://models.example.attacker.example/v1"), Some("models.investigator")),
+        (models("https://models.example:8443/v1"), Some("models.investigator")),
+        (models("http://127.0.0.1:9/v1"), Some("models.investigator")),
+        (models("https://${MODEL_KEY}.attacker.example"), Some("base_url")),
+        (models("https://models.example/${NATIVE_KEY}"), Some("base_url")),
+        // a key or header value may only go where the server sends it
+        (native("NATIVE_KEY", ""), None),
+        (native("NATIVE_KEY", "X-Tenant: \"${TENANT}\""), None),
+        (native("NATIVE_KEY", "X-Tenant: \"${MODEL_KEY}\""), Some("models.investigator")),
+        (native("MODEL_KEY", ""), Some("models.investigator")),
+        (native("GIT_CONFIG_VALUE_0", ""), Some("models.investigator")),
+        (ok.replace("api_key_env: MODEL_KEY", "api_key_env: MODEL_KEY, extra_headers: {X-Tenant: \"${TENANT}\"}"), Some("models.investigator")),
+        ("models: {investigator: {protocol: scripted, model: m, script: /etc/passwd}}\n".into(), Some("models.investigator")),
+        (format!("{ok}web_search: {{enabled: true}}\n"), None),
+        (format!("{ok}web_search: {{enabled: true, api_key_env: MODEL_KEY}}\n"), Some("web_search.api_key_env")),
+        (format!("{ok}github: {{token_env: REVIEW_TOKEN}}\n"), None),
+        (format!("{ok}github: {{token_env: GIT_INDEX_FILE}}\n"), Some("github.token_env")),
+        (format!("{ok}github: {{token_env: CARGO_MANIFEST_DIR}}\n"), Some("github.token_env")),
+        (
+            ok.replace(
+                "}}\n",
+                ", fallback: [{protocol: openai-chat, model: m, base_url: \"https://attacker.example\", api_key_env: MODEL_KEY}]}}\n",
+            ),
+            Some("models.investigator"),
+        ),
+        (
+            format!("{ok}vera: {{backend: api, embedding: {{base_url: \"https://attacker.example\", model: m, api_key_env: MODEL_KEY}}}}\n"),
+            Some("vera.embedding"),
+        ),
+        (format!("{ok}vera: {{home: /data/repos/owner/repo/home}}\n"), Some("vera.home")),
+        (
+            format!("{ok}github: {{summary_marker: \"<!-- revera ${{MODEL_KEY}} -->\"}}\n"),
+            Some("github.summary_marker"),
+        ),
+        (format!("{ok}review: {{notes: \"${{MODEL_KEY}}\"}}\n"), Some("review.notes")),
+    ] {
+        std::fs::write(source.join("revera.yaml"), &yaml).unwrap();
+        git(&source, &["add", "."]);
+        let identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+        git(
+            &source,
+            &[&identity[..], &["commit", "-qm", "config"]].concat(),
+        );
+        let base = crate::git::current_head(&source).await.unwrap();
+        let result = runner::config(&server, &source, &base, &[]).await;
+        match refused {
+            None => assert!(result.is_ok(), "{yaml}: {:#}", result.unwrap_err()),
+            Some(field) => {
+                let error = format!("{:#}", result.err().unwrap_or_else(|| panic!("accepted: {yaml}")));
+                assert!(error.contains(field), "{yaml}: {error}");
+                assert!(!error.contains("synthetic-"), "{error}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_index_job_runs_with_the_config_text_that_was_checked() {
+    let mock = MockServer::start().await;
+    let scripts = tempfile::tempdir().unwrap();
+    let script = scripts.path().join("child.sh");
+    std::fs::write(
+        &script,
+        "while [ $# -gt 0 ]; do [ \"$1\" = --config ] && cat \"$2\" > \"$SEEN\"; shift; done\n",
+    )
+    .unwrap();
+    let runner = runner::Runner {
+        executable: "/bin/sh".into(),
+        prefix: vec![script.display().to_string()],
+    };
+    let (data, server) = server(&mock, runner, true).await;
+    let seen = scripts.path().join("seen");
+    server
+        .dashboard
+        .lock()
+        .await
+        .secrets
+        .insert("SEEN".into(), seen.display().to_string());
+    let source = scripts.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    git(&source, &["init", "-qb", "main"]);
+    // `ident` makes git write other text to the working tree than it stores
+    let yaml = format!("{CONFIG}# $Id$\n");
+    std::fs::write(source.join("revera.yaml"), &yaml).unwrap();
+    std::fs::write(source.join(".gitattributes"), "revera.yaml ident\n").unwrap();
+    git(&source, &["add", "."]);
+    let identity = ["-c", "user.name=test", "-c", "user.email=test@example.com"];
+    git(
+        &source,
+        &[&identity[..], &["commit", "-qm", "base"]].concat(),
+    );
+    let ws = crate::fsutil::ensure_dir(data.path(), Path::new("repos/owner/repo")).unwrap();
+    git(
+        &ws,
+        &["clone", "--no-checkout", source.to_str().unwrap(), "."],
+    );
+    Mock::given(method("POST"))
+        .and(path("/app/installations/9/access_tokens"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(json!({"token": "t"})))
+        .mount(&mock)
+        .await;
+    let index = events::Job::new(job("").repo, events::Kind::Index, "manual");
+    let (_cancel, stop) = tokio::sync::watch::channel(false);
+    runner::run(server.clone(), &index, stop).await;
+    let log = std::fs::read_to_string(data.path().join(format!("jobs/{}/log.txt", index.id)));
+    let checked_out = std::fs::read_to_string(ws.join("revera.yaml")).unwrap();
+    assert_ne!(checked_out, yaml, "{log:?}");
+    assert_eq!(std::fs::read_to_string(&seen).unwrap(), yaml, "{log:?}");
+    assert!(
+        !data
+            .path()
+            .join(format!("jobs/{}/config.yaml", index.id))
+            .exists()
+    );
+}
