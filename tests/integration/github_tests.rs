@@ -1747,7 +1747,7 @@ async fn inline_rejected_escapes_backtick_path_and_neutralizes_state_spoof() {
         .await
         .unwrap()
         .into_iter()
-        .find(|r| r.method == "PATCH")
+        .find(|r| r.method == "PATCH" && r.url.path().contains("/issues/comments/"))
         .expect("summary patch");
     let v: serde_json::Value = serde_json::from_slice(&patch_req.body).unwrap();
     let summary_body = v["body"].as_str().unwrap();
@@ -1855,7 +1855,7 @@ async fn last_summary_body(server: &MockServer) -> String {
         .unwrap()
         .into_iter()
         .rev()
-        .find(|r| r.method == "PATCH")
+        .find(|r| r.method == "PATCH" && r.url.path().contains("/issues/comments/"))
         .expect("summary patch");
     let v: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
     v["body"].as_str().unwrap().to_string()
@@ -2185,4 +2185,89 @@ async fn publication_stops_when_github_cannot_say_who_we_are() {
         let requests = server.received_requests().await.unwrap();
         assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
     }
+}
+
+// ---------- inline comments of resolved findings ----------
+
+/// Publish a run that resolved `f`, with `comments` on the pull request;
+/// returns the edits of inline comments as (path, body).
+async fn resolved_edits(
+    f: &Finding,
+    comments: serde_json::Value,
+    patch_status: u16,
+) -> Vec<(String, String)> {
+    let server = MockServer::start().await;
+    mount_head(&server).await;
+    mount_issue_comments(&server, json!([])).await;
+    mount_summary_writes(&server, 555).await;
+    Mock::given(method("GET"))
+        .and(path("/repos/acme/widgets/pulls/42/comments"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(comments))
+        .mount(&server)
+        .await;
+    Mock::given(method("PATCH"))
+        .and(path("/repos/acme/widgets/pulls/comments/100"))
+        .respond_with(ResponseTemplate::new(patch_status).set_body_json(json!({"id": 100})))
+        .mount(&server)
+        .await;
+    let mut st = ReviewState::default();
+    st.upsert(f, FindingState::Open);
+    st.mark_posted(&[f.id()]);
+    st.mark(&f.id(), FindingState::Resolved);
+    st.upsert(&finding("src/open.rs"), FindingState::Open);
+    let mut rep = report(vec![]);
+    run_publish(&fast_api(&server), &mut rep, &mut st)
+        .await
+        .unwrap();
+    assert_eq!(rep.status, RunStatus::Complete);
+    let patches: Vec<(String, String)> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| {
+            let v: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            let body = v["body"].as_str().unwrap().to_string();
+            (r.url.path().to_string(), body)
+        })
+        .collect();
+    assert!(patches[0].0.contains("/issues/comments/"), "summary first");
+    patches[1..].to_vec()
+}
+
+#[tokio::test]
+async fn a_resolved_finding_marks_only_our_comment_and_only_once() {
+    let f = finding("src/x.rs");
+    let body = revera::report::finding_body(&f);
+    let comment = |id: u64, author: &str, body: &str| json!({"id": id, "body": body, "user": {"login": author}});
+    let bot = "github-actions[bot]";
+    let open = revera::report::finding_body(&finding("src/open.rs"));
+    let comments = json!([
+        comment(100, bot, &body),
+        comment(101, "mallory", &body),
+        comment(102, bot, "unrelated"),
+        comment(103, bot, &open),
+    ]);
+    let edits = resolved_edits(&f, comments, 200).await;
+    assert_eq!(edits.len(), 1, "{edits:?}");
+    let (edited, text) = &edits[0];
+    assert!(edited.ends_with("/pulls/comments/100"));
+    assert!(text.starts_with("**Resolved** as of `aaaaaaa`.\n\n<details>"));
+    assert!(text.ends_with(&format!("</details>\n\n<!-- revera-id:{} -->", f.id())));
+    assert!(text.contains(&f.claim));
+
+    let again = json!([comment(100, bot, text)]);
+    assert!(resolved_edits(&f, again, 200).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_edit_does_not_fail_the_review_and_ends_the_edits() {
+    let f = finding("src/x.rs");
+    let comment = |id: u64| {
+        json!({"id": id, "body": revera::report::finding_body(&f),
+               "user": {"login": "github-actions[bot]"}})
+    };
+    let edits = resolved_edits(&f, json!([comment(100), comment(101)]), 403).await;
+    assert_eq!(edits.len(), 1, "{edits:?}");
 }

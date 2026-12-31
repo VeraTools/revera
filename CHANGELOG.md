@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- When a finding is resolved, Revera edits its inline comment to say so and folds the original text. The thread itself stays unresolved, and no new permission is needed.
+
 ## v0.18.3
 
 - Model presets can be set per repository: choose **Model preset** in **Repositories**, for one repository or several at once. A preset named in a comment or picked for a single review still wins. Before going back to an earlier version, set these to Default; older versions don't start with the setting. See [model presets](docs/server.md#model-presets).

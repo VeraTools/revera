@@ -638,13 +638,37 @@ impl GitHubApi {
         comment_id: u64,
         body: &str,
     ) -> Result<GhComment> {
+        self.update_comment(owner, repo, "issues", comment_id, body)
+            .await
+    }
+
+    /// Edit an inline review comment. Needs only pull request write access.
+    pub async fn update_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<GhComment> {
+        self.update_comment(owner, repo, "pulls", comment_id, body)
+            .await
+    }
+
+    async fn update_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        kind: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<GhComment> {
         let body = crate::redact::text(body);
         let v = self
             .send_idempotent(
                 self.http
                     .patch(format!(
-                        "{}/repos/{}/{}/issues/comments/{}",
-                        self.base, owner, repo, comment_id
+                        "{}/repos/{}/{}/{}/comments/{}",
+                        self.base, owner, repo, kind, comment_id
                     ))
                     .json(&json!({"body": body})),
             )

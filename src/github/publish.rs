@@ -234,6 +234,56 @@ fn open_section(state: &ReviewState) -> String {
     s
 }
 
+const RESOLVED_PREFIX: &str = "**Resolved** as of ";
+/// Comments edited per run; the rest wait for a later run.
+const MAX_RESOLVED_EDITS: usize = 20;
+/// GitHub's limit on a comment body, in characters.
+const MAX_COMMENT_CHARS: usize = 65_536;
+
+/// The inline comment of a resolved finding: a note, then the original text
+/// folded. The trailing marker keeps identifying it. `None` when it already
+/// says so or the result would not fit.
+fn resolved_body(body: &str, head: &str) -> Option<String> {
+    if body.starts_with(RESOLVED_PREFIX) {
+        return None;
+    }
+    let (original, marker) = body.trim_end().rsplit_once('\n')?;
+    let out = format!(
+        "{RESOLVED_PREFIX}`{}`.\n\n<details><summary>Original finding</summary>\n\n{}\n\n</details>\n\n{marker}",
+        head.get(..7).unwrap_or(head),
+        original.trim_end()
+    );
+    (chars(&out) <= MAX_COMMENT_CHARS).then_some(out)
+}
+
+/// Say on our inline comments that their finding is resolved. The summary
+/// already does, so a failed edit is only logged; the next run that lists
+/// the inline comments picks up what is left.
+async fn mark_resolved(
+    api: &GitHubApi,
+    ev: &PrEvent,
+    me: &Identity,
+    comments: &[GhComment],
+    state: &ReviewState,
+    head: &str,
+) {
+    let (owner, repo) = ev.owner_repo();
+    let edits = comments.iter().filter(|c| me.owns(c)).filter_map(|c| {
+        let f = state.find(&revera_id(&c.body)?)?;
+        let body = resolved_body(&c.body, head)?;
+        (f.status == FindingState::Resolved).then_some((c.id, body))
+    });
+    for (id, body) in edits.take(MAX_RESOLVED_EDITS) {
+        if let Err(e) = api.update_review_comment(owner, repo, id, &body).await {
+            tracing::warn!(
+                "could not mark an inline comment as resolved: {}",
+                crate::redact::diagnostic(&format!("{e:#}"))
+            );
+            return;
+        }
+    }
+}
+
 /// Lines that make a summary-only finding visible to reviewers: its summary
 /// entry or its open-index entry, matched as whole lines.
 fn visibility_lines(id: &str, findings: &[Finding], state: &ReviewState) -> Vec<String> {
@@ -643,6 +693,7 @@ pub async fn publish(
     };
     pubn.summary_comment_id = Some(comment.id);
     *state = staged;
+    mark_resolved(api, ev, &me, &existing_review_comments, state, &report.head).await;
 
     report.publication = pubn.clone();
     Ok(pubn)
