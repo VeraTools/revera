@@ -101,6 +101,9 @@ pub struct GitHubApi {
     token: String,
     http: reqwest::Client,
     pub retry: RetryPolicy,
+    /// Answer of `/user`, kept so that publication after a review cannot fail
+    /// on a question already answered before it.
+    viewer: tokio::sync::OnceCell<Option<String>>,
 }
 
 fn excerpt(s: &str) -> String {
@@ -212,6 +215,7 @@ impl GitHubApi {
             token: token.to_string(),
             http,
             retry: RetryPolicy::default(),
+            viewer: Default::default(),
         }
     }
 
@@ -237,6 +241,7 @@ impl GitHubApi {
             token: token.to_string(),
             http,
             retry: RetryPolicy::default(),
+            viewer: Default::default(),
         }
     }
 
@@ -566,27 +571,39 @@ impl GitHubApi {
     }
 
     /// Login of the authenticated identity; `None` when the token cannot
-    /// answer `/user` (e.g. the Actions installation token returning 403/404).
-    /// Logs a warning on unexpected transient failures.
-    pub async fn viewer_login(&self) -> Option<String> {
-        match self
-            .send_idempotent(self.http.get(format!("{}/user", self.base)))
-            .await
-        {
-            Ok(v) => v["login"].as_str().map(str::to_string),
-            Err(err) => {
-                if !err
-                    .downcast_ref::<GitHubHttpError>()
-                    .is_some_and(|e| matches!(e.status, 401 | 403 | 404))
-                {
-                    tracing::warn!(
-                        "GET /user failed unexpectedly; falling back to bot_login: {}",
-                        crate::redact::diagnostic(&format!("{err:#}"))
-                    );
-                }
-                None
-            }
+    /// answer `/user`, as for an installation token (GitHub Actions or an App).
+    /// Any other failure is an error: not knowing who we are is not the same
+    /// as being the bot, and our own earlier comments would look like someone
+    /// else's.
+    pub async fn viewer_login(&self) -> Result<Option<String>> {
+        // installation tokens never name a user, so an outage of `/user`
+        // must not stop them
+        if self.token.starts_with("ghs_") {
+            return Ok(None);
         }
+        let login = self
+            .viewer
+            .get_or_try_init(|| async {
+                match self
+                    .send_idempotent(self.http.get(format!("{}/user", self.base)))
+                    .await
+                {
+                    Ok(v) => v["login"]
+                        .as_str()
+                        .map(|login| Some(login.to_string()))
+                        .context("GET /user returned no login"),
+                    Err(err)
+                        if err.downcast_ref::<GitHubHttpError>().is_some_and(|e| {
+                            matches!(e.status, 401 | 403 | 404) && !e.is_transient()
+                        }) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(err) => Err(err.context("GET /user failed")),
+                }
+            })
+            .await?;
+        Ok(login.clone())
     }
 
     pub async fn create_issue_comment(
@@ -621,13 +638,37 @@ impl GitHubApi {
         comment_id: u64,
         body: &str,
     ) -> Result<GhComment> {
+        self.update_comment(owner, repo, "issues", comment_id, body)
+            .await
+    }
+
+    /// Edit an inline review comment. Needs only pull request write access.
+    pub async fn update_review_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<GhComment> {
+        self.update_comment(owner, repo, "pulls", comment_id, body)
+            .await
+    }
+
+    async fn update_comment(
+        &self,
+        owner: &str,
+        repo: &str,
+        kind: &str,
+        comment_id: u64,
+        body: &str,
+    ) -> Result<GhComment> {
         let body = crate::redact::text(body);
         let v = self
             .send_idempotent(
                 self.http
                     .patch(format!(
-                        "{}/repos/{}/{}/issues/comments/{}",
-                        self.base, owner, repo, comment_id
+                        "{}/repos/{}/{}/{}/comments/{}",
+                        self.base, owner, repo, kind, comment_id
                     ))
                     .json(&json!({"body": body})),
             )

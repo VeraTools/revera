@@ -56,8 +56,8 @@ pub struct AgentRun {
     pub transcript_len: usize,
     pub tool_calls: u32,
     pub stopped: StopReason,
-    /// The terminal call failed `check` and one bounded repair round was
-    /// attempted (its result, valid or not, is `final_call`).
+    /// The terminal call failed `check`, or conflicted with another one in the
+    /// same reply, and was sent back (the last result is `final_call`).
     pub repaired: bool,
 }
 
@@ -151,6 +151,58 @@ pub async fn run_agent(
     .await
 }
 
+/// Join differing submissions of one reply when they are lists of candidates
+/// or questions, which later steps check one by one. `None` for anything that
+/// must be a single decision, such as a verdict or a fix.
+fn merge_submissions(
+    terminal_tool: &ToolSpec,
+    submissions: &[&serde_json::Value],
+) -> Option<serde_json::Value> {
+    use serde_json::Value;
+    let list = match terminal_tool.name.as_str() {
+        "submit_findings" => "findings",
+        "submit_plan" => "questions",
+        "submit_worker_result" => "candidate_findings",
+        _ => return None,
+    };
+    let mut out = serde_json::Map::new();
+    let mut items: Vec<Value> = vec![];
+    for (i, args) in submissions.iter().enumerate() {
+        if submissions[..i].contains(args) {
+            continue;
+        }
+        match &args[list] {
+            Value::Array(a) => items.extend(a.iter().cloned()),
+            Value::Null if list == "candidate_findings" && args.get("_raw").is_none() => {}
+            // an unreadable submission counts as one malformed entry, so the
+            // terminal check rejects it and the run reports it as incomplete
+            _ => items.push(Value::Null),
+        }
+        for (key, value) in args.as_object().into_iter().flatten() {
+            if key == list || key == "_raw" {
+                continue;
+            }
+            match (out.get_mut(key), value) {
+                (None, v) => {
+                    out.insert(key.clone(), v.clone());
+                }
+                (Some(Value::Array(a)), Value::Array(b)) => a.extend(b.iter().cloned()),
+                (Some(Value::String(a)), Value::String(b)) if a != b => {
+                    if key != "result" {
+                        a.push('\n');
+                        a.push_str(b);
+                    } else if b == "blocked" {
+                        a.clone_from(b);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    out.insert(list.into(), Value::Array(items));
+    Some(Value::Object(out))
+}
+
 /// Capability note appended to every system prompt, derived from the tool
 /// specs actually sent so the prompt never claims tools the run lacks.
 /// Depends only on the tool set, so it keeps the cached prefix stable.
@@ -232,6 +284,7 @@ pub async fn run_agent_checked(
     let mut soft_timed_out = false;
     let mut hard_notice_grace = false;
     let mut mixed_edit_retried = false;
+    let mut conflict_retried = false;
     let wrap_up = |name: &str| {
         ChatMessage::user(format!(
             "Budget exhausted; call {name} now with what you have.{unfinished}"
@@ -510,13 +563,60 @@ pub async fn run_agent_checked(
                     repaired,
                 });
             }
+            // Several submissions that differ: taking the first would drop
+            // the findings of the others, or pick one of two verdicts.
+            let submissions: Vec<&serde_json::Value> = msg
+                .tool_calls
+                .iter()
+                .filter(|o| o.name == terminal_tool.name)
+                .map(|o| &o.arguments)
+                .collect();
+            let mut merged = c.clone();
+            if submissions.iter().any(|a| **a != c.arguments) {
+                if let Some(arguments) = merge_submissions(terminal_tool, &submissions) {
+                    merged.arguments = arguments;
+                } else if conflict_retried || !time_left() {
+                    tracing::warn!(
+                        "model called {} several times in one reply; none is accepted",
+                        terminal_tool.name
+                    );
+                    return Ok(AgentRun {
+                        final_call: None,
+                        transcript_len: messages.len(),
+                        tool_calls,
+                        stopped: StopReason::NoTerminalCall,
+                        repaired: repaired || conflict_retried,
+                    });
+                } else {
+                    conflict_retried = true;
+                    let note = serde_json::json!({"error": format!(
+                        "not accepted: `{0}` was called more than once in one reply with different arguments. Call `{0}` exactly once.",
+                        terminal_tool.name
+                    )})
+                    .to_string();
+                    for other in &msg.tool_calls {
+                        let note = if other.name == terminal_tool.name {
+                            note.clone()
+                        } else {
+                            r#"{"error":"not executed: resubmit the terminal call"}"#.to_string()
+                        };
+                        messages.push(ChatMessage::tool(
+                            other.id.clone(),
+                            other.name.clone(),
+                            note,
+                        ));
+                    }
+                    continue;
+                }
+            }
+            let c = &merged;
             let Some(m) = repair_msg(c, repaired) else {
                 return Ok(AgentRun {
-                    final_call: Some(c.clone()),
+                    final_call: Some(merged),
                     transcript_len: messages.len(),
                     tool_calls,
                     stopped: StopReason::Terminal,
-                    repaired,
+                    repaired: repaired || conflict_retried,
                 });
             };
             repaired = true;

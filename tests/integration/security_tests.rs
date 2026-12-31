@@ -826,4 +826,20 @@ async fn a_pull_request_cannot_hide_its_changes_with_attributes() {
         .await
         .unwrap();
     assert_eq!(hits, ["a.rs:1:planted"]);
+
+    // a review of a subdirectory searches there
+    if reads_base {
+        std::fs::create_dir(r.join("sub")).unwrap();
+        std::fs::write(r.join("sub/d.rs"), "planted\n").unwrap();
+        sh_git(r, &["add", "sub"]);
+        sh_git(r, &["commit", "-qm", "sub"]);
+        let head = sh_git(r, &["rev-parse", "HEAD"]);
+        let sub = r.join("sub");
+        for glob in [None, Some("*.rs")] {
+            let (hits, _) = git::grep_at(&sub, Some(&head), "planted", glob, &[], 10, |_| true)
+                .await
+                .unwrap();
+            assert_eq!(hits, ["d.rs:1:planted"]);
+        }
+    }
 }

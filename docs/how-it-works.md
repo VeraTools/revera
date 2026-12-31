@@ -272,6 +272,11 @@ finding that reappears is `reopened` and published again; still-valid,
 already-posted findings are left alone. New candidates are deduplicated
 against prior ids.
 
+When a finding is resolved, Revera edits its inline comment to say so and
+folds the original text. The thread itself stays unresolved: resolving it would
+need permission to write repository contents. A failed edit does not affect the
+review.
+
 ## Strategies
 
 Select `review.strategy`, `--strategy` in the CLI or the Action's `strategy`

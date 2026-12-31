@@ -700,24 +700,41 @@ async fn review(a: ReviewArgs) -> i32 {
             // state from another PR in a reused workspace is never inherited.
             let seeded_state = if let Some((_, api)) = &api {
                 let (owner, rname) = e.owner_repo();
-                match api.list_issue_comments(owner, rname, e.number).await {
-                    Ok(comments) => {
-                        let me =
-                            crate::github::publish::Identity::resolve(api, &cfg.github.bot_login)
-                                .await;
-                        crate::github::publish::find_managed(
-                            &comments,
-                            &cfg.github.summary_marker,
-                            None,
-                            &me,
-                        )
-                        .and_then(|c| {
-                            let mut s = crate::github::publish::decode_state(&c.body)?;
-                            s.summary_comment_id = Some(c.id);
-                            Some(s)
-                        })
-                        .unwrap_or_default()
+                use crate::github::publish::Identity;
+                let me = match Identity::resolve(api, &cfg.github.bot_login).await {
+                    Ok(me) => me,
+                    Err(err) => {
+                        let msg = crate::redact::diagnostic(&format!("{err:#}"));
+                        if publish == PublishMode::Comment {
+                            eprintln!(
+                                "error: could not determine which GitHub account the token belongs to: {msg}"
+                            );
+                            return 1;
+                        }
+                        // nothing is posted, so assuming the bot is safe
+                        tracing::warn!(
+                            "could not determine the GitHub account; assuming {}: {msg}",
+                            cfg.github.bot_login
+                        );
+                        Identity {
+                            viewer: None,
+                            bot_login: cfg.github.bot_login.clone(),
+                        }
                     }
+                };
+                match api.list_issue_comments(owner, rname, e.number).await {
+                    Ok(comments) => crate::github::publish::find_managed(
+                        &comments,
+                        &cfg.github.summary_marker,
+                        None,
+                        &me,
+                    )
+                    .and_then(|c| {
+                        let mut s = crate::github::publish::decode_state(&c.body)?;
+                        s.summary_comment_id = Some(c.id);
+                        Some(s)
+                    })
+                    .unwrap_or_default(),
                     Err(err) => {
                         let msg = crate::redact::diagnostic(&format!("{err:#}"));
                         if publish == PublishMode::Comment {
