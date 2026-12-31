@@ -417,6 +417,21 @@ pub async fn diff(repo: &Path, base: &str, head: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
+/// Tracked paths where Revera and Vera keep the index and its identity. An
+/// index that comes with the repository was not built here.
+pub async fn tracked_index_files(repo: &Path) -> Result<bool> {
+    let args = [
+        "ls-files",
+        "-z",
+        "--",
+        ":(top,icase).vera",
+        ":(top,icase).vera.resume",
+        ":(top,icase).revera/vera-cache.json",
+        ":(top,icase).revera/vera-pending-key",
+    ];
+    Ok(!git(repo, &args).await?.is_empty())
+}
+
 /// `git patch-id --stable` of an already-computed unified diff, piped
 /// concurrently inside `GIT_TIMEOUT` so stdin/stdout never deadlock.
 pub async fn patch_id_of_diff(repo: &Path, diff_text: &str) -> Result<String> {

@@ -898,6 +898,13 @@ impl VeraClient {
 
     async fn index_or_update(&self) -> Result<Value> {
         let index_dir = self.repo_root.join(".vera");
+        if crate::git::is_repo(&self.repo_root).await
+            && crate::git::tracked_index_files(&self.repo_root).await?
+        {
+            // its text could differ from the code it claims to describe
+            tracing::warn!("discarding a vera index that is committed to the repository");
+            self.discard_index(&index_dir)?;
+        }
         let mut indexed = std::fs::symlink_metadata(&index_dir).is_ok();
         if indexed && let Some(why) = self.cache_incompatibility() {
             if self.backend == "blink-code" {
@@ -1159,6 +1166,48 @@ mod tests {
         client.index_key = "new".into();
         client.ensure_index().await.unwrap();
         assert!(!root.join(".vera.resume/embeddings.db").exists());
+    }
+
+    #[tokio::test]
+    async fn an_index_committed_to_the_repository_is_not_used() {
+        for planted in [".vera/metadata.db", ".vera.resume/embeddings.db"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("repo");
+            for path in [".vera", ".vera.resume", ".revera"] {
+                std::fs::create_dir_all(root.join(path)).unwrap();
+            }
+            std::fs::write(root.join(planted), "planted").unwrap();
+            std::fs::write(root.join(".vera.resume/revera-index-key"), "same").unwrap();
+            // the key is no secret: it follows from the configuration
+            std::fs::write(
+                root.join(".revera/vera-cache.json"),
+                r#"{"vera_version":"3.1.0","backend":"api","embedding_model":"m","dim":null,"updated_at":"","index_key":"same"}"#,
+            )
+            .unwrap();
+            for args in [&["init", "-q"][..], &["add", "-f", planted]] {
+                let git = std::process::Command::new("git")
+                    .current_dir(&root)
+                    .env_remove("GIT_DIR")
+                    .env_remove("GIT_WORK_TREE")
+                    .env_remove("GIT_INDEX_FILE")
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(git.success());
+            }
+            let exe = dir.path().join("vera");
+            crate::fsutil::write_script(
+                &exe,
+                "#!/bin/sh\ncase $1 in\n  index) mkdir .vera; echo '{}';;\n  update) echo '{}';;\n  stats) echo '{\"chunk_count\":1}';;\nesac\n",
+            );
+            let mut client = super::VeraClient::disabled(&root);
+            client.exe = exe;
+            client.backend = "api".into();
+            client.index_key = "same".into();
+            client.ensure_index().await.unwrap();
+            assert!(root.join(".vera").is_dir());
+            assert!(!root.join(planted).exists(), "{planted}");
+        }
     }
 
     #[tokio::test]
