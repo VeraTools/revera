@@ -1195,7 +1195,7 @@ mod tests {
             // the key is no secret: it follows from the configuration
             std::fs::write(
                 root.join(".revera/vera-cache.json"),
-                r#"{"vera_version":"3.1.0","backend":"api","embedding_model":"m","dim":null,"updated_at":"","index_key":"same"}"#,
+                r#"{"vera_version":"3.2.0","backend":"api","embedding_model":"m","dim":null,"updated_at":"","index_key":"same"}"#,
             )
             .unwrap();
             let top = dir.path().join(top);

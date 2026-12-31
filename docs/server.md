@@ -914,6 +914,12 @@ Check the [existing-app permission step](#enable-mentions-on-an-existing-github-
 If your YAML sets `vera.version` explicitly, keep it aligned with the image's
 Vera release (the CLI does not enforce it during review).
 
+### From 0.18.4 to 0.19.0
+
+No change is required. The image ships Vera 3.2.0. If your YAML sets
+`vera.version` explicitly, update it to `"3.2.0"`. Repositories with C++, Lua or
+Luau files get one full index rebuild on their next review.
+
 ### From 0.18.3 to 0.18.4
 
 - If a repository has its own `revera.yaml`, check it against the
@@ -942,9 +948,7 @@ No change is required. A review in which every model call fails, for example
 because of a wrong API key, now fails instead of ending as `partial`, so its
 GitHub check turns red.
 
-The image ships Vera 3.1.0. If your YAML sets `vera.version` explicitly, update
-it to `"3.1.0"`. Repositories with `.rst` files get one full index rebuild on
-their next review.
+Repositories with `.rst` files get one full index rebuild on their next review.
 
 ### From 0.15.0 to 0.16.0
 
