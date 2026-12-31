@@ -230,6 +230,113 @@ async fn delegated_synthesis_not_checked_marks_partial_with_legacy_fallback() {
     }
 }
 
+/// Run the delegated strategy against fixed raw arguments per terminal tool;
+/// also returns every request body.
+async fn delegated_run(
+    questions: usize,
+    worker: String,
+    lead: Value,
+) -> (revera::report::RunReport, Vec<Value>) {
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(move |request: &Request| {
+            let v: Value = serde_json::from_slice(&request.body).unwrap();
+            let name = terminal_name(&v);
+            let arguments = match name {
+                "submit_plan" => json!({"questions": (0..questions)
+                    .map(|i| json!({"id": format!("q{i}"), "question": "Check behavior"}))
+                    .collect::<Vec<_>>()})
+                .to_string(),
+                "submit_worker_result" => worker.clone(),
+                "submit_findings" => lead.to_string(),
+                "submit_verdict" => {
+                    json!({"validation_status": "accepted", "rationale": "confirmed"}).to_string()
+                }
+                name => panic!("unexpected terminal {name}"),
+            };
+            ResponseTemplate::new(200).set_body_json(json!({"choices": [{"message": {
+                "role": "assistant",
+                "tool_calls": [{"id": "done", "type": "function",
+                    "function": {"name": name, "arguments": arguments}}]
+            }}]}))
+        })
+        .mount(&server)
+        .await;
+    let (_data, req) = fixture();
+    let mut cfg = config(&server.uri(), "delegated");
+    cfg.delegated.max_questions = 2;
+    let (report, _) = revera::pipeline::run(&cfg, &req).await.unwrap();
+    let requests = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| serde_json::from_slice(&r.body).unwrap())
+        .collect();
+    (report, requests)
+}
+
+#[tokio::test]
+async fn delegated_findings_the_lead_cannot_see_are_validated_once() {
+    let long = |key: &str, line: u32, claim: &str| {
+        let mut f = candidate(key, "medium", line);
+        f["claim"] = json!(format!("{claim} {}", "\u{1f980}".repeat(1600)));
+        f
+    };
+    // the first does not fit into the lead's view, so neither is shown; the
+    // lead reports the second itself, with a shorter claim it checked
+    let worker = json!({"result": "answered", "answer": "two defects", "candidate_findings": [
+        long("first", 1, "worker claim one"),
+        long("second", 3, "worker claim two"),
+    ]});
+    let mut checked = candidate("second", "medium", 3);
+    checked["claim"] = json!("lead claim");
+    let lead = json!({"findings": [checked], "coverage": "checked"});
+    let (report, requests) = delegated_run(1, worker.to_string(), lead).await;
+    assert_eq!(report.status, revera::report::RunStatus::Complete);
+    let mut claims: Vec<&str> = report
+        .findings
+        .iter()
+        .map(|f| f.claim.split(" \u{1f980}").next().unwrap())
+        .collect();
+    claims.sort();
+    assert_eq!(claims, ["lead claim", "worker claim one"]);
+    let of = |name: &str| -> Vec<String> {
+        requests
+            .iter()
+            .filter(|r| terminal_name(r) == name)
+            .map(|r| r["messages"].to_string())
+            .collect()
+    };
+    let synthesis = of("submit_findings");
+    assert_eq!(synthesis.len(), 1);
+    assert!(synthesis[0].contains("2 more did not fit here"));
+    assert!(!synthesis[0].contains("worker claim"));
+    assert_eq!(of("submit_verdict").len(), 2);
+}
+
+#[tokio::test]
+async fn delegated_unreadable_reports_and_dropped_questions_make_the_review_partial() {
+    let clean = json!({"findings": [], "coverage": "checked"});
+    let cut = r#"{"result": "answered", "answer": "a", "candidate_findings": [{"defect"#;
+    let (report, requests) = delegated_run(1, cut.into(), clean.clone()).await;
+    assert_eq!(report.status, revera::report::RunStatus::Partial);
+    assert_eq!(
+        report.coverage_gaps,
+        ["question q0: worker report was unreadable"]
+    );
+    // plan, worker, its one repair, synthesis
+    assert_eq!(requests.len(), 4);
+
+    let answered = json!({"result": "answered", "answer": "fine"});
+    let (report, _) = delegated_run(3, answered.to_string(), clean).await;
+    assert_eq!(report.status, revera::report::RunStatus::Partial);
+    assert_eq!(
+        report.reason.as_deref(),
+        Some("lead planned 3 questions; only the first 2 were kept")
+    );
+}
+
 #[tokio::test]
 async fn validator_checklist_is_user_only_and_dedup_removes_plan_and_state_entries() {
     let server = MockServer::start().await;

@@ -319,8 +319,15 @@ fn titles_similar(a: &str, b: &str) -> bool {
     a == b || a.intersection(&b).count() * 5 >= total * 3
 }
 
-/// Merge candidates: same file and (same defect_key OR overlapping line ranges
-/// with >=60% shared normalized title tokens). Keep highest severity, union
+/// Same file and (same defect_key OR overlapping line ranges with >=60% shared
+/// normalized title tokens).
+pub fn same_defect(a: &Finding, b: &Finding) -> bool {
+    a.file == b.file
+        && (a.defect_key == b.defect_key
+            || (lines_overlap(a, b) && titles_similar(&a.title, &b.title)))
+}
+
+/// Merge candidates that are the [`same_defect`]. Keep highest severity, union
 /// evidence, record all sources.
 pub fn collapse(candidates: Vec<Finding>) -> Vec<Finding> {
     let mut out: Vec<Finding> = Vec::new();
@@ -332,11 +339,7 @@ pub fn collapse(candidates: Vec<Finding>) -> Vec<Finding> {
             }
             s
         };
-        let dup = out.iter().position(|o| {
-            o.file == c.file
-                && (o.defect_key == c.defect_key
-                    || (lines_overlap(o, &c) && titles_similar(&o.title, &c.title)))
-        });
+        let dup = out.iter().position(|o| same_defect(o, &c));
         match dup {
             Some(i) => {
                 let o = &mut out[i];

@@ -5,7 +5,7 @@ use super::common::{
 use super::make_client;
 use crate::agent::run_agent_checked;
 use crate::config::Config;
-use crate::findings::Finding;
+use crate::findings::{Finding, same_defect};
 use crate::prompts;
 use crate::report::RunReport;
 use crate::state::ReviewState;
@@ -153,29 +153,33 @@ const SHOWN_FINDINGS_BYTES: usize = 6000;
 fn cap_questions(questions: &mut Vec<PlanQuestion>, max: usize) -> Option<String> {
     let planned = questions.len();
     questions.truncate(max);
-    (planned > max).then(|| {
-        format!("lead planned {planned} questions; only the first {max} were investigated")
-    })
+    (planned > max)
+        .then(|| format!("lead planned {planned} questions; only the first {max} were kept"))
 }
 
-/// The findings that fit whole into the lead's view of one worker, as JSON,
-/// and how many those are.
+/// The leading findings that fit whole into the lead's view of one worker, as
+/// JSON, and how many those are.
 fn shown_findings(findings: &[Finding]) -> (String, usize) {
-    let mut shown = 0;
-    let mut text = String::new();
-    while shown < findings.len() {
-        let next = serde_json::to_string_pretty(&findings[..=shown]).unwrap_or_default();
-        if shown > 0 && next.len() > SHOWN_FINDINGS_BYTES {
-            break;
+    let mut text = String::from("[]");
+    for shown in 1..=findings.len() {
+        let next = serde_json::to_string_pretty(&findings[..shown]).unwrap_or_default();
+        if next.len() > SHOWN_FINDINGS_BYTES {
+            return (text, shown - 1);
         }
-        text = crate::text::truncate_bytes(&next, SHOWN_FINDINGS_BYTES);
-        shown += 1;
+        text = next;
     }
-    (text, shown)
+    (text, findings.len())
+}
+
+/// Whether the arguments are only the adapter's wrapper around text it could
+/// not parse.
+fn unparsed(args: &serde_json::Value) -> bool {
+    args.as_object()
+        .is_some_and(|o| o.len() == 1 && o.contains_key("_raw"))
 }
 
 fn worker_terminal_check(args: &serde_json::Value) -> Result<(), String> {
-    if args.get("_raw").is_some() {
+    if unparsed(args) {
         return Err(
             "the arguments were not valid JSON, perhaps cut off; submit a shorter report".into(),
         );
@@ -454,7 +458,7 @@ async fn delegated_candidates(
                         let a = &call.arguments;
                         let result = a["result"].as_str().unwrap_or("answered").to_string();
                         let answer = a["answer"].as_str().unwrap_or("").to_string();
-                        let gaps: Vec<String> = a["gaps"]
+                        let mut gaps: Vec<String> = a["gaps"]
                             .as_array()
                             .map(|g| {
                                 g.iter()
@@ -462,9 +466,10 @@ async fn delegated_candidates(
                                     .collect()
                             })
                             .unwrap_or_default();
-                        if a.get("_raw").is_some() {
-                            // the adapter could not parse it, so nothing below is in it
-                            lane_partials.push(format!("worker {qid} report was cut off"));
+                        if unparsed(a) {
+                            // nothing read below is in it
+                            lane_partials.push(format!("worker {qid} report was not valid JSON"));
+                            gaps.push(format!("question {qid}: worker report was unreadable"));
                             lane_outcome = "ok:malformed";
                         }
                         let mut findings_problem = false;
@@ -619,7 +624,14 @@ async fn delegated_candidates(
                 "\nParsed candidate findings for {}:\n{structured}\n",
                 r.question_id
             ));
-            unseen.extend(r.findings[shown..].iter().cloned());
+            let hidden = &r.findings[shown..];
+            if !hidden.is_empty() {
+                worker_section.push_str(&format!(
+                    "({} more did not fit here and are validated without you.)\n",
+                    hidden.len()
+                ));
+                unseen.extend_from_slice(hidden);
+            }
         }
     }
     let synth_user = format!(
@@ -720,6 +732,9 @@ async fn delegated_candidates(
                     c.source = origin.unwrap_or_else(|| "delegated:lead".into());
                     c.sources = vec![c.source.clone()];
                 }
+                // the lead checked its own version of a defect; do not let an
+                // unchecked copy replace that claim when they are collapsed
+                unseen.retain(|u| !candidates.iter().any(|c| same_defect(c, u)));
                 candidates.append(&mut unseen);
             } else {
                 prep.partial_reasons
@@ -847,11 +862,21 @@ vera: {}
         let parsed: Vec<Finding> = serde_json::from_str(&text).unwrap();
         assert_eq!(parsed.len(), shown);
         assert_eq!(shown_findings(&findings[..1]).1, 1);
+        // one that does not fit is not shown in part, wherever a cut would fall
+        for pad in 0..4 {
+            let mut large = finding(1);
+            large.claim = "x".repeat(pad) + &"\u{1f980}".repeat(2000);
+            assert_eq!(shown_findings(&[large]), ("[]".to_string(), 0));
+        }
 
         // a report the adapter could not parse is sent back once
         let cut = serde_json::json!({"_raw": "{\"result\": \"answered\", \"candidate_fin"});
         assert!(worker_terminal_check(&cut).is_err());
         assert!(worker_terminal_check(&serde_json::json!({"result": "answered"})).is_ok());
+        // a readable report may have a field of that name
+        assert!(
+            worker_terminal_check(&serde_json::json!({"result": "answered", "_raw": null})).is_ok()
+        );
     }
 
     #[test]
