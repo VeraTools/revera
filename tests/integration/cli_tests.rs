@@ -938,26 +938,145 @@ async fn a_failed_run_keeps_earlier_findings_and_is_not_reused() {
     assert_eq!(report["ledger"]["requests"], 2);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_failed_event_review_posts_its_reason_and_keeps_the_stored_findings() {
-    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
-    let repo = two_commit_repo();
-    let w = tempfile::tempdir().unwrap();
+/// Write a PR event for the last commit of `repo`; returns its path and head.
+fn event_file(repo: &std::path::Path, dir: &std::path::Path) -> (std::path::PathBuf, String) {
     let sha = |rev: &str| {
         let out = Command::new("git")
-            .current_dir(repo.path())
+            .current_dir(repo)
             .args(["rev-parse", rev])
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     let (base, head) = (sha("HEAD~1"), sha("HEAD"));
-    let event = w.path().join("event.json");
+    let event = dir.join("event.json");
     let mut value: serde_json::Value =
         serde_json::from_str(include_str!("../fixtures/pr_event.json")).unwrap();
     value["pull_request"]["base"]["sha"] = serde_json::json!(base);
     value["pull_request"]["head"]["sha"] = serde_json::json!(head);
     std::fs::write(&event, value.to_string()).unwrap();
+    (event, head)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_user_lookup_outage_costs_no_review_and_no_history() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+    let mut state = revera::state::ReviewState::default();
+    let finding: revera::findings::Finding =
+        serde_json::from_value(div_finding()["findings"][0].clone()).unwrap();
+    state.upsert(&finding, revera::state::FindingState::Open);
+    state.mark_posted(&[finding.id()]);
+    let old = format!(
+        "<!-- revera-summary -->\nOld\n{}",
+        revera::github::publish::encode_state(&state)
+    );
+    // (token, summary author, answered `/user` requests, publish mode,
+    //  exit code, model requests, summary updates)
+    for (token, author, answers, publish, code, reviews, updates) in [
+        // down from the start: stop before paying for a review
+        ("ghp_t", "alice", 0, "comment", 1, 0, 0),
+        // down once the review is done: the first answer still holds
+        ("ghp_t", "alice", 1, "comment", 0, 2, 1),
+        // an installation token never needs `/user`
+        ("ghs_t", "github-actions[bot]", 0, "comment", 0, 2, 1),
+        // a dry run posts nothing and keeps the bot's history
+        ("ghp_t", "github-actions[bot]", 0, "dry-run", 0, 2, 0),
+    ] {
+        let repo = two_commit_repo();
+        let w = tempfile::tempdir().unwrap();
+        let (event, head) = event_file(repo.path(), w.path());
+        let server = MockServer::start().await;
+        if answers > 0 {
+            Mock::given(method("GET"))
+                .and(path("/user"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({"login": author})),
+                )
+                .up_to_n_times(answers)
+                .mount(&server)
+                .await;
+        }
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/pulls/42"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"head": {"sha": head}, "base": {"ref": "main"}}),
+                ),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!(
+                [{"id": 5, "body": old, "user": {"login": author}}]
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("PATCH"))
+            .and(path("/repos/acme/widgets/issues/comments/5"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"id": 5})))
+            .mount(&server)
+            .await;
+        // the recheck of the open finding, then the investigation
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(|request: &wiremock::Request| {
+                if String::from_utf8_lossy(&request.body).contains("submit_verdict") {
+                    chat_reply("submit_verdict", accepted_verdict())
+                } else {
+                    chat_reply(
+                        "submit_findings",
+                        serde_json::json!({"findings": [], "coverage": "x"}),
+                    )
+                }
+            })
+            .mount(&server)
+            .await;
+        let cfg = openai_cfg(&server.uri());
+        let res = Command::new(env!("CARGO_BIN_EXE_revera"))
+            .current_dir(repo.path())
+            .args(["review", "--publish", publish, "--event"])
+            .arg(&event)
+            .arg("--config")
+            .arg(cfg.path())
+            .arg("--out")
+            .arg(w.path().join("report.json"))
+            .env("GITHUB_API_URL", server.uri())
+            .env("GITHUB_TOKEN", token)
+            .env("REVERA_T_CALLS_KEY", "sk-calls-0123456789abcdef")
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        let case = format!("{token} {publish} {answers}: {stderr}");
+        assert_eq!(res.status.code(), Some(code), "{case}");
+        let requests = server.received_requests().await.unwrap();
+        let count = |m: &str| requests.iter().filter(|r| r.method.as_str() == m).count();
+        assert_eq!(count("POST"), reviews, "{case}");
+        assert_eq!(count("PATCH"), updates, "{case}");
+        if code == 1 {
+            assert!(stderr.contains("which GitHub account"), "{case}");
+            assert!(stderr.contains("GET /user failed"), "{case}");
+            assert!(!stderr.contains("could not read PR comments"), "{case}");
+        } else {
+            let kept = revera::state::ReviewState::load(repo.path())
+                .unwrap()
+                .unwrap();
+            assert!(kept.has_posted(&finding.id()), "{case}");
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_event_review_posts_its_reason_and_keeps_the_stored_findings() {
+    use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method, matchers::path};
+    let repo = two_commit_repo();
+    let w = tempfile::tempdir().unwrap();
+    let (event, head) = event_file(repo.path(), w.path());
 
     let mut state = revera::state::ReviewState::default();
     let finding: revera::findings::Finding =

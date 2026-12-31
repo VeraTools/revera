@@ -5,7 +5,7 @@ use super::common::{
 use super::make_client;
 use crate::agent::run_agent_checked;
 use crate::config::Config;
-use crate::findings::Finding;
+use crate::findings::{Finding, same_defect};
 use crate::prompts;
 use crate::report::RunReport;
 use crate::state::ReviewState;
@@ -146,7 +146,44 @@ async fn run_delegated_lane(
     Ok(run)
 }
 
+/// Bytes of one worker's parsed findings shown to the lead.
+const SHOWN_FINDINGS_BYTES: usize = 6000;
+
+/// Keep the first `max` questions; the reason to report when some are left out.
+fn cap_questions(questions: &mut Vec<PlanQuestion>, max: usize) -> Option<String> {
+    let planned = questions.len();
+    questions.truncate(max);
+    (planned > max)
+        .then(|| format!("lead planned {planned} questions; only the first {max} were kept"))
+}
+
+/// The leading findings that fit whole into the lead's view of one worker, as
+/// JSON, and how many those are.
+fn shown_findings(findings: &[Finding]) -> (String, usize) {
+    let mut text = String::from("[]");
+    for shown in 1..=findings.len() {
+        let next = serde_json::to_string_pretty(&findings[..shown]).unwrap_or_default();
+        if next.len() > SHOWN_FINDINGS_BYTES {
+            return (text, shown - 1);
+        }
+        text = next;
+    }
+    (text, findings.len())
+}
+
+/// Whether the arguments are only the adapter's wrapper around text it could
+/// not parse.
+fn unparsed(args: &serde_json::Value) -> bool {
+    args.as_object()
+        .is_some_and(|o| o.len() == 1 && o.contains_key("_raw"))
+}
+
 fn worker_terminal_check(args: &serde_json::Value) -> Result<(), String> {
+    if unparsed(args) {
+        return Err(
+            "the arguments were not valid JSON, perhaps cut off; submit a shorter report".into(),
+        );
+    }
     if let Some(cf) = args.get("candidate_findings")
         && !cf.is_null()
     {
@@ -306,7 +343,9 @@ async fn delegated_candidates(
             vec![]
         }
     };
-    questions.truncate(cfg.delegated.max_questions);
+    if let Some(reason) = cap_questions(&mut questions, cfg.delegated.max_questions) {
+        prep.partial_reasons.push(reason);
+    }
     if questions.is_empty() {
         // no questions -> degrade to baseline investigator
         prep.partial_reasons
@@ -419,7 +458,7 @@ async fn delegated_candidates(
                         let a = &call.arguments;
                         let result = a["result"].as_str().unwrap_or("answered").to_string();
                         let answer = a["answer"].as_str().unwrap_or("").to_string();
-                        let gaps: Vec<String> = a["gaps"]
+                        let mut gaps: Vec<String> = a["gaps"]
                             .as_array()
                             .map(|g| {
                                 g.iter()
@@ -427,6 +466,12 @@ async fn delegated_candidates(
                                     .collect()
                             })
                             .unwrap_or_default();
+                        if unparsed(a) {
+                            // nothing read below is in it
+                            lane_partials.push(format!("worker {qid} report was not valid JSON"));
+                            gaps.push(format!("question {qid}: worker report was unreadable"));
+                            lane_outcome = "ok:malformed";
+                        }
                         let mut findings_problem = false;
                         let mut findings = if let Some(cf) = a.get("candidate_findings")
                             && !cf.is_null()
@@ -565,18 +610,28 @@ async fn delegated_candidates(
         return Ok(reports.into_iter().flat_map(|r| r.findings).collect());
     }
     let mut worker_section = String::new();
+    // Findings the lead is not shown cannot be in its list; they go to
+    // validation as they are.
+    let mut unseen: Vec<Finding> = vec![];
     for r in &reports {
         worker_section.push_str(&format!(
             "\n### Worker report for {}\n\n{}\n",
             r.question_id, r.raw
         ));
         if !r.findings.is_empty() {
-            let structured = serde_json::to_string_pretty(&r.findings).unwrap_or_default();
+            let (structured, shown) = shown_findings(&r.findings);
             worker_section.push_str(&format!(
-                "\nParsed candidate findings for {}:\n{}\n",
-                r.question_id,
-                crate::text::truncate_bytes(&structured, 6000)
+                "\nParsed candidate findings for {}:\n{structured}\n",
+                r.question_id
             ));
+            let hidden = &r.findings[shown..];
+            if !hidden.is_empty() {
+                worker_section.push_str(&format!(
+                    "({} more did not fit here and are validated without you.)\n",
+                    hidden.len()
+                ));
+                unseen.extend_from_slice(hidden);
+            }
         }
     }
     let synth_user = format!(
@@ -677,6 +732,7 @@ async fn delegated_candidates(
                     c.source = origin.unwrap_or_else(|| "delegated:lead".into());
                     c.sources = vec![c.source.clone()];
                 }
+                add_unseen(&mut candidates, unseen);
             } else {
                 prep.partial_reasons
                     .push("lead synthesis ended without a submission".into());
@@ -697,6 +753,22 @@ async fn delegated_candidates(
     Ok(candidates)
 }
 
+/// Add findings the lead was not shown. For a defect the lead also reported,
+/// its checked claim stays, at the higher of the two severities, so a low
+/// rating cannot drop the finding before validation.
+fn add_unseen(candidates: &mut Vec<Finding>, unseen: Vec<Finding>) {
+    let from_lead = candidates.len();
+    for u in unseen {
+        match candidates[..from_lead]
+            .iter_mut()
+            .find(|c| same_defect(c, &u))
+        {
+            Some(c) => c.severity = c.severity.max(u.severity),
+            None => candidates.push(u),
+        }
+    }
+}
+
 fn select_worker_route<'a>(
     workers: &'a [crate::config::ModelRoute],
     investigator: &'a crate::config::ModelRoute,
@@ -715,11 +787,42 @@ mod tests {
     use super::*;
     use crate::config::Config;
     use crate::diff::DiffSet;
+    use crate::findings::Severity;
     use crate::provider::{LedgerEntry, LedgerHandle};
     use crate::tools::ToolBox;
     use crate::vera::VeraClient;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_low_lead_rating_does_not_hide_a_high_unseen_finding() {
+        let finding = |file: &str, severity: &str, claim: &str| -> Finding {
+            parse_findings_checked(&serde_json::json!({"findings": [{
+                "defect_key": "k", "severity": severity, "file": file, "start_line": 3,
+                "title": "t", "claim": claim, "trigger": "x", "impact": "y",
+                "introduced_by_change": true, "supporting_evidence": []
+            }]}))
+            .findings
+            .remove(0)
+        };
+        let mut candidates = vec![finding("a.rs", "low", "lead")];
+        let unseen = vec![
+            finding("a.rs", "high", "a longer worker claim"),
+            finding("b.rs", "medium", "worker"),
+        ];
+        add_unseen(&mut candidates, unseen);
+        let got: Vec<_> = candidates
+            .iter()
+            .map(|c| (c.file.as_str(), c.severity, c.claim.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a.rs", Severity::High, "lead"),
+                ("b.rs", Severity::Medium, "worker")
+            ]
+        );
+    }
 
     fn cfg() -> Config {
         serde_saphyr::from_str(
@@ -777,6 +880,46 @@ vera: {}
                 ]
             }))
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn questions_and_findings_that_do_not_fit_are_not_lost_silently() {
+        let mut questions: Vec<PlanQuestion> = (0..5).map(|i| q(&format!("q{i}"))).collect();
+        let reason = cap_questions(&mut questions, 4).unwrap();
+        assert_eq!(questions.len(), 4);
+        assert!(reason.contains("5 questions") && reason.contains("first 4"));
+        assert!(cap_questions(&mut questions, 4).is_none());
+
+        let finding = |n: usize| -> Finding {
+            serde_json::from_value(serde_json::json!({
+                "defect_key": format!("k{n}"), "severity": "high", "file": "a.rs",
+                "start_line": n, "title": "t", "claim": "c".repeat(1500), "trigger": "t",
+                "impact": "i", "introduced_by_change": true, "supporting_evidence": [],
+            }))
+            .unwrap()
+        };
+        let findings: Vec<Finding> = (1..=8).map(finding).collect();
+        let (text, shown) = shown_findings(&findings);
+        assert!((1..8).contains(&shown), "{shown}");
+        // what is shown is whole, and the rest is known
+        let parsed: Vec<Finding> = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed.len(), shown);
+        assert_eq!(shown_findings(&findings[..1]).1, 1);
+        // one that does not fit is not shown in part, wherever a cut would fall
+        for pad in 0..4 {
+            let mut large = finding(1);
+            large.claim = "x".repeat(pad) + &"\u{1f980}".repeat(2000);
+            assert_eq!(shown_findings(&[large]), ("[]".to_string(), 0));
+        }
+
+        // a report the adapter could not parse is sent back once
+        let cut = serde_json::json!({"_raw": "{\"result\": \"answered\", \"candidate_fin"});
+        assert!(worker_terminal_check(&cut).is_err());
+        assert!(worker_terminal_check(&serde_json::json!({"result": "answered"})).is_ok());
+        // a readable report may have a field of that name
+        assert!(
+            worker_terminal_check(&serde_json::json!({"result": "answered", "_raw": null})).is_ok()
         );
     }
 
