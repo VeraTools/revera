@@ -225,6 +225,25 @@ fn spans<'a>(f: &'a Finding, at: &'a ReadAt) -> impl Iterator<Item = (&'a str, &
     }))
 }
 
+/// Changes to one file between two commits; none when they cannot be compared.
+async fn hunks_between(repo: &Path, prev: &str, head: &str, path: &str) -> Vec<Hunk> {
+    let diff = crate::git::diff_trees(repo, prev, head, Some(path)).await;
+    let files = parse_unified(&diff.unwrap_or_default()).files;
+    files.into_iter().flat_map(|d| d.hunks).collect()
+}
+
+/// Move the flagged lines of `f`, read at `prev`, to where that code is at `head`.
+pub async fn follow_lines(repo: &Path, prev: &str, head: &str, f: &mut Finding) {
+    if prev == head {
+        return;
+    }
+    let hunks = hunks_between(repo, prev, head, &f.file).await;
+    f.start_line = line_now(&hunks, f.start_line);
+    f.end_line = f
+        .end_line
+        .map(|end| line_now(&hunks, end).max(f.start_line));
+}
+
 /// Where an old line is after the changes in `hunks`; for a removed line,
 /// where it was.
 fn line_now(hunks: &[Hunk], line: u32) -> u32 {
@@ -267,10 +286,8 @@ pub async fn cited_refs(repo: &Path, at: &ReadAt, head: &str, f: &Finding) -> Ve
             .filter(|c| holds(c, &now));
         if code.is_none() {
             // edited since: take the same place in the current file
-            let diff = crate::git::diff_trees(repo, prev, head, Some(path)).await;
-            let files = parse_unified(&diff.unwrap_or_default()).files;
-            let hunks = files.first().map_or(&[][..], |d| &d.hunks);
-            let (start, end) = (line_now(hunks, start), line_now(hunks, end.max(start)));
+            let hunks = hunks_between(repo, prev, head, path).await;
+            let (start, end) = (line_now(&hunks, start), line_now(&hunks, end.max(start)));
             code = code_ref(path, start, end, &now);
         }
         if let Some(c) = code
@@ -315,22 +332,36 @@ async fn blob_id(repo: &Path, rev: &str, path: &str) -> Option<String> {
         .ok()
 }
 
-/// Lines that replaced the ones `f` flags at `prev`, without surrounding
-/// whitespace.
+/// Lines that replaced the ones `f` flags at `prev` or were put between them,
+/// without surrounding whitespace.
 async fn replacements(repo: &Path, prev: &str, head: &str, f: &Finding) -> HashSet<String> {
     let flagged = f.start_line..=f.end_line.unwrap_or(f.start_line);
-    let diff = crate::git::diff_trees(repo, prev, head, Some(&f.file))
-        .await
-        .unwrap_or_default();
+    let is_flagged = |old: Option<u32>| old.is_some_and(|n| flagged.contains(&n));
     let mut out = HashSet::new();
-    for h in parse_unified(&diff).files.iter().flat_map(|d| &d.hunks) {
-        for edit in h.lines.split(|l| l.kind == DiffLineKind::Ctx) {
-            if edit.iter().any(|l| {
-                l.kind == DiffLineKind::Del && l.old_no.is_some_and(|n| flagged.contains(&n))
-            }) {
-                let added = edit.iter().filter(|l| l.kind == DiffLineKind::Add);
-                out.extend(added.map(|l| l.text.trim().to_string()));
+    for h in hunks_between(repo, prev, head, &f.file).await {
+        let (mut added, mut removed, mut hit) = (vec![], false, false);
+        let mut before = false;
+        for l in &h.lines {
+            match l.kind {
+                DiffLineKind::Add => added.push(l.text.trim().to_string()),
+                DiffLineKind::Del => {
+                    removed = true;
+                    hit |= is_flagged(l.old_no);
+                }
+                DiffLineKind::Ctx => {
+                    // lines put between two flagged ones edit that code too
+                    let inside = !removed && before && is_flagged(l.old_no);
+                    if hit || inside {
+                        out.extend(added.drain(..));
+                    }
+                    added.clear();
+                    (removed, hit) = (false, false);
+                    before = is_flagged(l.old_no);
+                }
             }
+        }
+        if hit {
+            out.extend(added);
         }
     }
     out

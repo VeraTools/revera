@@ -800,3 +800,42 @@ fn a_full_state_drops_closed_findings_before_withdrawn_ones() {
     assert!(state.findings.len() < 251);
     assert!(state.is_withdrawn(&withdrawn));
 }
+
+#[tokio::test]
+async fn a_confirmed_finding_moves_with_its_code() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+    let shifted = format!("{}{}", "top\n".repeat(12), numbered("a"));
+    pr.push(&[("a.rs", shifted.clone())]);
+    // confirmed, without saying where the code is now
+    pr.on_recheck("accepted", false);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().start_line, 32);
+
+    pr.reply(&fid, "fixed");
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    // unrelated code at the old line number changes
+    pr.push(&[("a.rs", shifted.replace("a line 8\n", "a line 8 edited\n"))]);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().status, FindingState::Open);
+}
+
+#[tokio::test]
+async fn a_guard_added_between_flagged_lines_is_a_fix_not_an_explanation() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    let mut f = finding("k", "high", "a.rs", 20);
+    f["end_line"] = json!(22);
+    pr.review(vec![f]).await;
+    pr.reply(&fid, "guarded now");
+    pr.on_recheck("rejected", true);
+    pr.model.lock().unwrap().recheck["confirming_code"] =
+        json!([{"path": "a.rs", "quote": "new guard"}]);
+    let fixed = numbered("a").replace("a line 21\n", "new guard\na line 21\n");
+    pr.push(&[("a.rs", fixed)]);
+    let (_, state) = pr.review(vec![]).await;
+    let f = state.find(&fid).unwrap();
+    assert!(f.status == FindingState::Resolved && f.withdrawn.is_none());
+}

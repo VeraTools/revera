@@ -724,6 +724,14 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
         }
         for (i, (prior_id, rc)) in prior_recheck_ids.iter().zip(&mut rechecks).enumerate() {
             let st = rc.validation_status.map(recheck_transition);
+            let old = &stored[i];
+            if st == Some(FindingState::Open)
+                && (rc.start_line, rc.end_line) == (old.start_line, old.end_line)
+            {
+                // confirmed, but not said where: the code may have moved
+                let read = state.read_at(prior_id);
+                crate::followup::follow_lines(&repo, &read.lines, &head_sha, rc).await;
+            }
             if let Some(verdict) = rc.validation_status {
                 let rationale = rc.rationale.as_deref().unwrap_or_default();
                 recheck_notes.push(crate::report::RecheckNote {
@@ -744,7 +752,6 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 continue;
             }
             if let Some(rejection) = recheck.rejected.get(&i) {
-                let old = &stored[i];
                 let read = state.read_at(prior_id);
                 let proof =
                     crate::followup::proven(&repo, &read.lines, &head_sha, old, &rejection.quotes)

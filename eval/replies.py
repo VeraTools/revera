@@ -259,12 +259,12 @@ def run_case(name, replies, config, binary):
         withdrawn = after.get("withdrawn") or {}
         ledger = report["ledger"]
         rechecks = report.get("rechecks", [])
-        rejected = any(r["verdict"] == "rejected" for r in rechecks)
+        verdicts = [r["verdict"] for r in rechecks if r["id"] == fid]
         return row | {
             # a recheck that never reached a verdict leaves the finding open,
             # which would look like a correct `keep`
             "outcome": "incomplete"
-            if report["status"] != "complete"
+            if report["status"] != "complete" or not verdicts
             else "withdrawn"
             if withdrawn
             else after.get("status", "missing"),
@@ -272,7 +272,7 @@ def run_case(name, replies, config, binary):
             "run_reason": report.get("reason"),
             "rechecks": rechecks,
             # tells a refused proof from a validator that disagreed
-            "unproven": rejected and after.get("status") == "open",
+            "unproven": "rejected" in verdicts and after.get("status") == "open",
             "prompt_tokens": ledger["prompt_tokens"],
             "completion_tokens": ledger["completion_tokens"],
         }
