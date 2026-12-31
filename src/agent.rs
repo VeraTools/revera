@@ -610,7 +610,7 @@ pub async fn run_agent_checked(
                 }
             }
             let c = &merged;
-            let Some(m) = repair_msg(c, repaired) else {
+            let Some(mut m) = repair_msg(c, repaired) else {
                 return Ok(AgentRun {
                     final_call: Some(merged),
                     transcript_len: messages.len(),
@@ -619,6 +619,9 @@ pub async fn run_agent_checked(
                     repaired: repaired || conflict_retried,
                 });
             };
+            if submissions.len() > 1 {
+                m.push_str(". Submit everything from this reply again, in one call");
+            }
             repaired = true;
             messages.push(ChatMessage::tool(
                 c.id.clone(),

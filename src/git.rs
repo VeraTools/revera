@@ -368,28 +368,15 @@ pub async fn merge_base(repo: &Path, base: &str, head: &str) -> Result<String> {
     )
 }
 
-/// The tree without files, which git knows in every repository.
-const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-
-/// A git command for commits that reads `.gitattributes` from `source`. In the
-/// checked-out head the pull request controls that file, and `-diff` there
-/// makes git treat text as binary. Git before 2.41 cannot do this and reads
-/// no attributes at all; there, paths are relative to the repository root.
-async fn git_cmd_with_attributes(repo: &Path, source: &str) -> Result<Command> {
-    let source = format!("--attr-source={source}");
-    let mut cmd = git_cmd(repo);
-    if git(repo, &[&source, "rev-parse", "--git-dir"])
-        .await
-        .is_ok()
-    {
-        cmd.arg(source);
-        return Ok(cmd);
-    }
+/// A git command that finds no `.gitattributes`. In the checked-out head the
+/// pull request controls that file, and `-diff` there makes git treat text as
+/// binary. For commands that read commits, not the working tree.
+async fn git_cmd_without_attributes(repo: &Path) -> Result<Command> {
     let dir = git(repo, &["rev-parse", "--absolute-git-dir"]).await?;
     let dir = Path::new(dir.trim_end_matches(['\n', '\r']));
+    let mut cmd = git_cmd(dir);
     // attributes come from the work tree, then from the index
-    cmd.current_dir(dir)
-        .env("GIT_DIR", dir)
+    cmd.env("GIT_DIR", dir)
         .env("GIT_WORK_TREE", dir)
         .env("GIT_INDEX_FILE", dir.join("revera-no-index"));
     Ok(cmd)
@@ -400,8 +387,7 @@ async fn git_cmd_with_attributes(repo: &Path, source: &str) -> Result<Command> {
 /// `.gitattributes` and submodule settings of the head do not apply.
 pub async fn diff(repo: &Path, base: &str, head: &str) -> Result<String> {
     let mb = merge_base(repo, base, head).await?;
-    let mut cmd = git_cmd_with_attributes(repo, &mb).await?;
-    cmd.args([
+    let args = [
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -415,8 +401,16 @@ pub async fn diff(repo: &Path, base: &str, head: &str) -> Result<String> {
         &mb,
         head,
         "--",
-    ]);
-    let (code, out, err) = run_bounded(cmd, "git diff").await?;
+    ];
+    let mut cmd = git_cmd(repo);
+    cmd.arg(format!("--attr-source={mb}")).args(args);
+    let (mut code, mut out, mut err) = run_bounded(cmd, "git diff").await?;
+    if code == Some(129) {
+        // a usage error: git before 2.41 cannot read attributes from a commit
+        let mut cmd = git_cmd_without_attributes(repo).await?;
+        cmd.args(args);
+        (code, out, err) = run_bounded(cmd, "git diff").await?;
+    }
     if code != Some(0) {
         bail!("git diff {mb} {head} failed: {err}");
     }
@@ -593,7 +587,7 @@ where
     }
     args.extend(exclude_pathspecs(exclude));
     let mut cmd = match rev {
-        Some(_) => git_cmd_with_attributes(repo, EMPTY_TREE).await?,
+        Some(_) => git_cmd_without_attributes(repo).await?,
         None => git_cmd(repo),
     };
     cmd.args(&args);

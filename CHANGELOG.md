@@ -6,7 +6,6 @@
 - When a model sends several answers in one reply, Revera no longer drops all but the first. Findings are joined; conflicting verdicts are asked for again.
 - Delegated reviews report worker results that were cut off and questions that were skipped, and check findings that did not fit the lead's prompt.
 - Revera stops before the review when GitHub cannot say which account the token belongs to, instead of posting a second summary.
-- Searching the reviewed commit works again when the CLI reviews a subdirectory of a repository (broken in v0.18.4).
 
 ## v0.18.4
 
