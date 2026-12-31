@@ -232,6 +232,7 @@ impl CarriedFinding {
             reopened: false,
             withdrawn: None,
             lines_at: None,
+            evidence_at: None,
         };
         Finding {
             source: "carried".into(),

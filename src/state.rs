@@ -58,10 +58,20 @@ pub struct StateFinding {
     /// see an ordinary resolved finding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withdrawn: Option<Withdrawal>,
-    /// The commit the line numbers belong to, when it is not `reviewed_head`:
-    /// the last verdict that confirmed the finding is older than that.
+    /// The commit the flagged line numbers were read at, when it is not
+    /// `reviewed_head`: no later verdict confirmed or moved them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lines_at: Option<String>,
+    /// The same for the evidence, which a recheck never moves.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_at: Option<String>,
+}
+
+/// The commits a finding's line numbers belong to.
+#[derive(Debug, Clone)]
+pub struct ReadAt {
+    pub lines: String,
+    pub evidence: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,6 +87,8 @@ pub struct CodeRef {
     pub path: String,
     pub lines: u32,
     pub hash: String,
+    /// Sum of the line hashes, to find the range without hashing every window.
+    pub sum: u64,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -101,6 +113,9 @@ pub struct ReviewState {
     #[serde(default)]
     pub findings: Vec<StateFinding>,
 }
+
+/// `Finding::source` of a finding rebuilt from this state.
+pub const PRIOR: &str = "prior";
 
 fn clip(s: &str) -> String {
     crate::text::truncate_bytes(s, MAX_TEXT)
@@ -144,6 +159,7 @@ impl StateFinding {
                 .collect(),
             withdrawn: None,
             lines_at: None,
+            evidence_at: None,
         }
     }
 
@@ -180,6 +196,7 @@ impl StateFinding {
                 code: w.code.clone(),
             }),
             lines_at: self.lines_at.clone(),
+            evidence_at: self.evidence_at.clone(),
         }
     }
 
@@ -239,9 +256,9 @@ impl StateFinding {
             validation_status: None,
             suggested_fix: None,
             validated_fix: None,
-            source: "prior".into(),
+            source: PRIOR.into(),
             rationale: None,
-            sources: vec!["prior".into()],
+            sources: vec![PRIOR.into()],
         }
     }
 }
@@ -359,15 +376,27 @@ impl ReviewState {
             && self.last_status == Some(RunStatus::Complete)
     }
 
-    /// Before `reviewed_head` moves to `head`: findings outside `confirmed`
-    /// keep the commit their line numbers were read at.
-    pub fn pin_lines(&mut self, head: &str, confirmed: &std::collections::HashSet<String>) {
+    /// Before `reviewed_head` moves to `head`: findings other than the `new`
+    /// ones keep the commits their line numbers were read at.
+    pub fn pin_lines(&mut self, head: &str, new: &std::collections::HashSet<String>) {
         for f in &mut self.findings {
-            if confirmed.contains(&f.id) {
-                f.lines_at = None;
-            } else if f.lines_at.is_none() && self.reviewed_head != head {
-                f.lines_at = Some(self.reviewed_head.clone());
+            let is_new = new.contains(&f.id);
+            for pin in [&mut f.lines_at, &mut f.evidence_at] {
+                if is_new || pin.as_deref() == Some(head) {
+                    *pin = None;
+                } else if pin.is_none() && self.reviewed_head != head {
+                    *pin = Some(self.reviewed_head.clone());
+                }
             }
+        }
+    }
+
+    pub fn read_at(&self, id: &str) -> ReadAt {
+        let f = self.find(id);
+        let or_head = |pin: Option<&String>| pin.unwrap_or(&self.reviewed_head).clone();
+        ReadAt {
+            lines: or_head(f.and_then(|f| f.lines_at.as_ref())),
+            evidence: or_head(f.and_then(|f| f.evidence_at.as_ref())),
         }
     }
 
@@ -475,15 +504,25 @@ impl ReviewState {
         self.find(id).is_some_and(|f| f.withdrawn.is_some())
     }
 
-    /// Apply a recheck verdict to an existing tracked finding, updating status
-    /// and any validator-corrected severity or line bounds while preserving
-    /// its posting history.
-    pub fn apply_recheck(&mut self, rc: &Finding, status: FindingState) {
-        self.apply_recheck_by_id(&rc.id(), rc, status);
+    /// Apply a recheck verdict, reached at `head`, to an existing tracked
+    /// finding, updating status and any validator-corrected severity or line
+    /// bounds while preserving its posting history.
+    pub fn apply_recheck(&mut self, rc: &Finding, status: FindingState, head: &str) {
+        self.apply_recheck_by_id(&rc.id(), rc, status, head);
     }
 
-    pub fn apply_recheck_by_id(&mut self, id: &str, rc: &Finding, status: FindingState) {
+    pub fn apply_recheck_by_id(
+        &mut self,
+        id: &str,
+        rc: &Finding,
+        status: FindingState,
+        head: &str,
+    ) {
         if let Some(f) = self.findings.iter_mut().find(|f| f.id == id) {
+            let moved = (f.start_line, f.end_line) != (rc.start_line, rc.end_line);
+            if moved || status == FindingState::Open {
+                f.lines_at = Some(head.to_string());
+            }
             f.status = status;
             f.severity = rc.severity;
             f.start_line = rc.start_line;
@@ -508,7 +547,11 @@ impl ReviewState {
             let reopened = e.status == FindingState::Resolved
                 && matches!(status, FindingState::Open | FindingState::Uncertain);
             let posted = e.posted && !was_closed;
+            // a recheck keeps the evidence, and so where it was read
+            let recheck = f.source == PRIOR;
             *e = StateFinding {
+                lines_at: e.lines_at.take().filter(|_| recheck),
+                evidence_at: e.evidence_at.take().filter(|_| recheck),
                 posted,
                 reopened: reopened || (e.reopened && !posted),
                 ..StateFinding::from_finding(f, status)

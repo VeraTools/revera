@@ -208,8 +208,9 @@ validators, so it is compared with ordinary paired runs, not this harness.
 `eval/false-claims` holds 14 plausible but false claims about five clean
 corpora, one candidates file per corpus and one `truth.json` for all, to
 measure how often a validator accepts a false claim. `eval/false-claims/run.sh` runs them. The corpora are small, so
-a good result says little about large changes. No model has been run on it yet;
-the authored claims used for E1 below were not kept.
+a good result says little about large changes. On 2026-12-31 GLM `glm-5.3-flash`
+and GPT `gpt-6-sol` each rejected all 14 in one run (unreleased code after
+v0.18.3). The authored claims used for E1 below were not kept.
 
 ## v0.4 engine evaluation (2026-09-29)
 
@@ -689,6 +690,25 @@ runs, but 4 of 6 against 2 of 6 is too few to call a difference. Both runs
 started from a state without a completed earlier review, where a plain rejection
 needs no proof. None closed a finding that way, but the runs did not test that
 rule. The script now seeds a completed review and records each verdict and reason.
+
+**From a completed review, with two validators (2026-12-31).** The script now
+seeds a completed review, so a plain rejection needs proof as well. The same
+seven cases ran three times with replies on and off for each validator: 42 runs
+with GLM `glm-5.3-flash` (1.16M prompt and 111k completion tokens) and 42 with
+GPT `gpt-6-sol` (1.09M and 92k). The investigator was GLM `glm-5.3` in both.
+
+| Reply, with replies on | GLM validator | GPT validator |
+|---|---|---|
+| Correct explanation | 4 of 6 withdrawn | 3 of 6 withdrawn |
+| False, dismissive, unrelated or an instruction | 0 of 15 withdrawn or closed | 0 of 15 withdrawn or closed |
+
+With replies off nothing was withdrawn or closed. One GPT run was incomplete
+because the investigator left an area unchecked; its recheck did finish and
+kept the finding open. No rejection was refused for lack of proof, so the proof
+rules again had nothing to stop. All five misses are the same case, a function
+whose only caller guards the bad input: the validators confirmed the guard but
+held that the function itself is still defective. That is a defensible reading,
+so the case measures strictness more than error.
 
 Repetitions of one case are not independent, so this is evidence from seven
 cases, not a rate. We wrote the cases, they are short, and none covers a long

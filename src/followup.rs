@@ -2,12 +2,12 @@
 //! wrote under them, the code a withdrawn finding depended on, and which code
 //! the last complete review already covered.
 
-use crate::diff::{DiffSet, parse_unified};
+use crate::diff::{DiffLineKind, DiffSet, parse_unified};
 use crate::findings::{Finding, Quote};
 use crate::github::api::GhComment;
 use crate::github::publish::{Identity, revera_id};
 use crate::report::RunStatus;
-use crate::state::{CodeRef, ReviewState, STATE_VERSION};
+use crate::state::{CodeRef, ReadAt, ReviewState, STATE_VERSION};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -45,7 +45,9 @@ impl Replies {
         for (id, root) in roots {
             let mut thread: Vec<&GhComment> = comments
                 .iter()
-                .filter(|c| c.in_reply_to == Some(root) && !c.author_is_bot && !me.owns(c))
+                .filter(|c| c.in_reply_to == Some(root) && !c.author_is_bot)
+                // with a personal token, Revera posts as someone who can also reply
+                .filter(|c| !me.owns(c) || revera_id(&c.body).is_none())
                 .filter(|c| !c.body.trim().is_empty())
                 .filter(|c| {
                     let by_author = pr_author.is_some_and(|a| {
@@ -92,16 +94,21 @@ impl Replies {
         self.unread || self.has(id)
     }
 
+    /// Read, and nobody replied.
     pub fn is_empty(&self) -> bool {
-        self.by_finding.is_empty()
+        !self.unread && self.by_finding.is_empty()
     }
 
     pub fn has(&self, id: &str) -> bool {
         self.by_finding.contains_key(id)
     }
 
-    /// Part of the review identity: a new reply must not reuse an old result.
+    /// Part of the review identity: a new reply must not reuse an old result,
+    /// nor may one reached without the replies outlast reading them.
     pub fn digest(&self) -> String {
+        if self.unread {
+            return "unread".into();
+        }
         let json = serde_json::to_vec(&self.by_finding).expect("a string map serializes");
         hex::encode(Sha256::digest(json))
     }
@@ -158,41 +165,72 @@ fn hash_lines(lines: &[String]) -> String {
     hex::encode(&Sha256::digest(lines.join("\n").as_bytes())[..8])
 }
 
+fn line_key(line: &str) -> u64 {
+    let digest = Sha256::digest(line.as_bytes());
+    u64::from_be_bytes(digest[..8].try_into().expect("a digest has 32 bytes"))
+}
+
+fn new_ref(path: &str, span: &[String]) -> CodeRef {
+    CodeRef {
+        path: path.to_string(),
+        lines: span.len() as u32,
+        hash: hash_lines(span),
+        sum: span.iter().fold(0, |s, l| s.wrapping_add(line_key(l))),
+    }
+}
+
 fn holds(code: &CodeRef, lines: &[String]) -> bool {
-    code.lines > 0
-        && lines
-            .windows(code.lines as usize)
-            .any(|w| hash_lines(w) == code.hash)
+    let len = code.lines as usize;
+    if len == 0 || len > lines.len() {
+        return false;
+    }
+    let keys: Vec<u64> = lines.iter().map(|l| line_key(l)).collect();
+    let mut sum = keys[..len].iter().fold(0u64, |s, k| s.wrapping_add(*k));
+    for at in 0..=lines.len() - len {
+        if at > 0 {
+            sum = sum
+                .wrapping_sub(keys[at - 1])
+                .wrapping_add(keys[at + len - 1]);
+        }
+        if sum == code.sum && hash_lines(&lines[at..at + len]) == code.hash {
+            return true;
+        }
+    }
+    false
 }
 
 fn code_ref(path: &str, start: u32, end: u32, lines: &[String]) -> Option<CodeRef> {
     let lo = start.saturating_sub(CODE_CONTEXT).max(1) as usize - 1;
     let hi = (end.max(start).saturating_add(CODE_CONTEXT) as usize).min(lines.len());
     let span = lines.get(lo..hi).filter(|s| !s.is_empty())?;
-    Some(CodeRef {
-        path: path.to_string(),
-        lines: span.len() as u32,
-        hash: hash_lines(span),
-    })
+    Some(new_ref(path, span))
 }
 
-/// The flagged lines, then the evidence: path, first and last line.
-fn spans(f: &Finding) -> impl Iterator<Item = (&str, u32, u32)> {
+/// The flagged lines, then the evidence: commit, path, first and last line.
+fn spans<'a>(f: &'a Finding, at: &'a ReadAt) -> impl Iterator<Item = (&'a str, &'a str, u32, u32)> {
     let flagged = (
+        at.lines.as_str(),
         f.file.as_str(),
         f.start_line,
         f.end_line.unwrap_or(f.start_line),
     );
     let evidence = f.supporting_evidence.iter();
-    std::iter::once(flagged).chain(evidence.map(|e| (e.path.as_str(), e.start_line, e.end_line)))
+    std::iter::once(flagged).chain(evidence.map(|e| {
+        (
+            at.evidence.as_str(),
+            e.path.as_str(),
+            e.start_line,
+            e.end_line,
+        )
+    }))
 }
 
 /// The code a stored finding cites, as content that can be found again after
-/// lines shift. Its line numbers belong to `prev`, so that revision is
-/// preferred while its text is still present at `head`.
-pub async fn cited_refs(repo: &Path, prev: &str, head: &str, f: &Finding) -> Vec<CodeRef> {
+/// lines shift. The commit its line numbers were read at is preferred while
+/// that text is still present at `head`.
+pub async fn cited_refs(repo: &Path, at: &ReadAt, head: &str, f: &Finding) -> Vec<CodeRef> {
     let mut out: Vec<CodeRef> = vec![];
-    for (path, start, end) in spans(f) {
+    for (prev, path, start, end) in spans(f, at) {
         let Some(now) = lines_at(repo, head, path).await else {
             continue;
         };
@@ -215,11 +253,18 @@ pub async fn cited_refs(repo: &Path, prev: &str, head: &str, f: &Finding) -> Vec
 }
 
 /// Whether code a stored finding cites is different at `head`. Also true when
-/// `prev` is no longer available to compare with.
-pub async fn cited_changed(repo: &Path, prev: &str, head: &str, f: &Finding) -> bool {
-    for (path, start, end) in spans(f) {
-        let Some(before) = lines_at(repo, prev, path).await else {
+/// the commit it was read at is no longer available to compare with.
+pub async fn cited_changed(repo: &Path, at: &ReadAt, head: &str, f: &Finding) -> bool {
+    for (prev, path, start, end) in spans(f, at) {
+        if !crate::git::has_commit(repo, prev).await {
             return true;
+        }
+        let Some(before) = lines_at(repo, prev, path).await else {
+            // absent, too large or not text: only the whole file can be compared
+            if blob_id(repo, prev, path).await != blob_id(repo, head, path).await {
+                return true;
+            }
+            continue;
         };
         let Some(code) = code_ref(path, start, end, &before) else {
             continue;
@@ -234,6 +279,42 @@ pub async fn cited_changed(repo: &Path, prev: &str, head: &str, f: &Finding) -> 
     false
 }
 
+async fn blob_id(repo: &Path, rev: &str, path: &str) -> Option<String> {
+    crate::git::rev_parse(repo, &format!("{rev}:{path}"))
+        .await
+        .ok()
+}
+
+/// Lines that replaced the ones `f` flags at `prev`, without surrounding
+/// whitespace.
+async fn replacements(repo: &Path, prev: &str, head: &str, f: &Finding) -> HashSet<String> {
+    let flagged = f.start_line..=f.end_line.unwrap_or(f.start_line);
+    let diff = crate::git::diff_trees(repo, prev, head, Some(&f.file))
+        .await
+        .unwrap_or_default();
+    let mut out = HashSet::new();
+    for h in parse_unified(&diff).files.iter().flat_map(|d| &d.hunks) {
+        for edit in h.lines.split(|l| l.kind == DiffLineKind::Ctx) {
+            if edit.iter().any(|l| {
+                l.kind == DiffLineKind::Del && l.old_no.is_some_and(|n| flagged.contains(&n))
+            }) {
+                let added = edit.iter().filter(|l| l.kind == DiffLineKind::Add);
+                out.extend(added.map(|l| l.text.trim().to_string()));
+            }
+        }
+    }
+    out
+}
+
+/// Quoted code that exists at the reviewed head.
+#[derive(Debug)]
+pub struct Proof {
+    pub code: Vec<CodeRef>,
+    /// It shows more than an edit of the flagged lines, so it can also prove
+    /// that the finding was wrong.
+    pub explains: bool,
+}
+
 /// The quoted code as references, or `None` unless every quote is present at
 /// `head` and they show more than the lines `f` flags at `prev`. Lines are
 /// compared without surrounding whitespace.
@@ -243,7 +324,7 @@ pub async fn proven(
     head: &str,
     f: &Finding,
     quotes: &[Quote],
-) -> Option<Vec<CodeRef>> {
+) -> Option<Proof> {
     let source = match lines_at(repo, prev, &f.file).await {
         Some(lines) => lines,
         None => lines_at(repo, head, &f.file).await.unwrap_or_default(),
@@ -256,7 +337,9 @@ pub async fn proven(
         .take(count)
         .map(|l| l.trim())
         .collect();
+    let edited = replacements(repo, prev, head, f).await;
     let mut beyond_flagged = false;
+    let mut explains = false;
     let mut out = vec![];
     for q in quotes {
         let want: Vec<&str> = q.quote.trim().lines().map(str::trim).collect();
@@ -264,22 +347,22 @@ pub async fn proven(
         if !want.iter().any(|l| l.chars().any(char::is_alphanumeric)) {
             return None;
         }
-        beyond_flagged |= q.path != f.file
-            || want
-                .iter()
-                .any(|l| l.chars().any(char::is_alphanumeric) && !flagged.contains(l));
+        let mut beyond = want
+            .iter()
+            .filter(|l| l.chars().any(char::is_alphanumeric) && !flagged.contains(*l))
+            .peekable();
+        beyond_flagged |= q.path != f.file || beyond.peek().is_some();
+        explains |= q.path != f.file || beyond.any(|l| !edited.contains(*l));
         let lines = lines_at(repo, head, &q.path).await?;
         let at = lines
             .windows(want.len())
             .position(|w| w.iter().map(|l| l.trim()).eq(want.iter().copied()))?;
-        let span = &lines[at..at + want.len()];
-        out.push(CodeRef {
-            path: q.path.clone(),
-            lines: span.len() as u32,
-            hash: hash_lines(span),
-        });
+        out.push(new_ref(&q.path, &lines[at..at + want.len()]));
     }
-    beyond_flagged.then_some(out)
+    beyond_flagged.then_some(Proof {
+        code: out,
+        explains,
+    })
 }
 
 /// A withdrawn finding stays withdrawn only while all the code it cited is
@@ -324,7 +407,8 @@ impl LastReview {
             return None;
         }
         let reviewed = crate::git::diff(repo, base, prev).await.ok()?;
-        let since = crate::git::diff(repo, prev, head).await.ok()?;
+        // a force push can also take back code that review saw
+        let since = crate::git::diff_trees(repo, prev, head, None).await.ok()?;
         Some(Self {
             reviewed: parse_unified(&reviewed),
             since: parse_unified(&since),
@@ -332,9 +416,12 @@ impl LastReview {
     }
 
     /// Neither the flagged lines nor any cited evidence changed since then,
-    /// in a file that review already covered.
+    /// in a file whose content that review already saw.
     pub fn covered(&self, f: &Finding) -> bool {
-        self.reviewed.files.iter().any(|d| d.new_path == f.file)
+        self.reviewed
+            .files
+            .iter()
+            .any(|d| d.new_path == f.file && !d.hunks.is_empty())
             && !self.touched(&f.file, f.start_line, f.end_line.unwrap_or(f.start_line))
             && !f
                 .supporting_evidence
@@ -429,6 +516,23 @@ mod tests {
     }
 
     #[test]
+    fn the_account_revera_posts_with_can_also_reply() {
+        let me = Identity {
+            viewer: Some("dev".into()),
+            bot_login: "revera[bot]".into(),
+        };
+        let marked = format!("x\n<!-- revera-id:{ID} -->");
+        let comments = vec![
+            comment(1, "dev", "OWNER", None, &marked),
+            comment(2, "dev", "OWNER", Some(1), "the caller checks this"),
+            comment(3, "dev", "OWNER", Some(1), &marked),
+        ];
+        let block = Replies::collect(&comments, &me, None).prompt_block(ID);
+        assert!(block.contains("the caller checks this"), "{block}");
+        assert_eq!(block.matches("<reply>").count(), 1);
+    }
+
+    #[test]
     fn replies_are_bounded_and_cannot_leave_their_block() {
         let mut comments = vec![root(1)];
         for i in 0..8 {
@@ -461,5 +565,35 @@ mod tests {
         edited[9] = "changed".into();
         assert!(!holds(&code, &edited));
         assert!(code_ref("a.rs", 99, 99, &lines).is_none());
+    }
+
+    #[test]
+    fn long_cited_blocks_are_found_quickly() {
+        let lines: Vec<String> = (0..60_000).map(|i| format!("line {i}")).collect();
+        let code = code_ref("a.rs", 20_000, 50_000, &lines).unwrap();
+        assert!(holds(&code, &lines));
+        let mut edited = lines;
+        edited[30_000] = "changed".into();
+        assert!(!holds(&code, &edited));
+    }
+
+    #[test]
+    fn a_file_shown_without_content_was_not_reviewed() {
+        let review = |diff: &str| LastReview {
+            reviewed: parse_unified(diff),
+            since: DiffSet::default(),
+        };
+        let f: Finding = serde_json::from_value(serde_json::json!({
+            "defect_key": "k", "severity": "medium", "file": "a.rs", "start_line": 1,
+            "title": "t", "claim": "c", "trigger": "t", "impact": "i",
+            "introduced_by_change": true, "supporting_evidence": [],
+        }))
+        .unwrap();
+        let text = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1 +1 @@\n-a\n+b\n";
+        assert!(review(text).covered(&f));
+        let binary =
+            "diff --git a/a.rs b/a.rs\nindex 1..2 100644\nBinary files a/a.rs and b/a.rs differ\n";
+        assert_eq!(parse_unified(binary).files.len(), 1);
+        assert!(!review(binary).covered(&f));
     }
 }

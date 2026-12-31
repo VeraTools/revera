@@ -1609,6 +1609,41 @@ async fn reopened_finding_is_reposted_when_commit_id_remapped_to_head() {
 }
 
 #[test]
+fn a_withdrawn_finding_outlasts_closed_ones_in_a_full_summary() {
+    let mut st = ReviewState::default();
+    // hashes do not compress, so only dropping entries makes this fit
+    let noise = |i: usize| -> String {
+        (0..40)
+            .map(|n| revera::findings::finding_id(&format!("{i}"), &format!("{n}")))
+            .collect()
+    };
+    let withdrawn = finding("src/withdrawn.rs");
+    st.upsert(&withdrawn, FindingState::Open);
+    st.withdraw(&withdrawn.id(), "the caller checks", vec![]);
+    for i in 0..205 {
+        let mut f = finding(&format!("src/{}.rs", noise(i)));
+        f.defect_key = noise(i + 10_000);
+        st.upsert(&f, FindingState::Open);
+        st.mark(&f.id(), FindingState::Resolved);
+    }
+    let ids: Vec<String> = st.findings.iter().map(|f| f.id.clone()).collect();
+    st.mark_posted(&ids);
+    let body = revera::github::publish::fit_summary_comment(
+        "<!-- revera-summary -->",
+        "## Revera review\n",
+        "",
+        None,
+        &st.public_projection(false),
+    )
+    .unwrap();
+    let decoded = decode_state(&body).unwrap();
+    assert!(decoded.findings.len() < 206, "nothing had to be dropped");
+    let kept = decoded.find(&withdrawn.id()).unwrap();
+    assert!(kept.withdrawn.is_some());
+    assert_eq!(kept.to_finding().id(), withdrawn.id());
+}
+
+#[test]
 fn fit_summary_comment_preserves_resolved_tombstone_and_enforces_hard_cap() {
     // 1. Long visible prose must not erase a posted-resolved tombstone.
     let f = finding("src/tombstone.rs");

@@ -264,14 +264,15 @@ as owner, member or collaborator are read: the newest five replies per finding,
 2,000 bytes each. They go to the validator's model provider as untrusted claims.
 If the code confirms the explanation, the finding is withdrawn with a reason.
 The validator must quote the confirming lines, and Revera checks that they
-exist and are not just the flagged lines. Otherwise the finding stays open,
+exist and are not just the flagged lines or an edit of them. Otherwise the finding stays open,
 also after "won't fix". A finding with replies is closed as fixed only when the
 code it cites changed or the validator quotes the fix. The same applies to every
 finding when GitHub does not return the replies. If the last review was
 incomplete, or the commit the finding was read at is gone, Revera cannot compare
 the code and accepts the validator's verdict that the defect is fixed. A withdrawn finding is
-rechecked on every later review, which costs one validator run, and opens again
-when the quoted or cited code changes and the explanation is not proven anew.
+rechecked on every later review, which costs one validator run, unless nothing
+changed and the earlier result is reused. It opens again when the quoted or cited
+code changes and the validator does not quote new proof.
 A reply does not start a review; the next push or
 requested review reads it, and a new reply prevents reuse of an earlier result.
 It is off by default because it has only had a

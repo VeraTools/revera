@@ -734,7 +734,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             }
             let was_withdrawn = withdrawn.iter().any(|(id, _)| id == prior_id);
             if was_withdrawn && st == Some(FindingState::Open) {
-                state.apply_recheck_by_id(prior_id, rc, FindingState::Open);
+                state.apply_recheck_by_id(prior_id, rc, FindingState::Open, &head_sha);
                 state.reinstate(prior_id);
                 continue;
             }
@@ -745,32 +745,33 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
             }
             if let Some(rejection) = recheck.rejected.get(&i) {
                 let old = &stored[i];
-                let lines_at = state
-                    .find(prior_id)
-                    .and_then(|f| f.lines_at.clone())
-                    .unwrap_or_else(|| state.reviewed_head.clone());
+                let read = state.read_at(prior_id);
                 let proof =
-                    crate::followup::proven(&repo, &lines_at, &head_sha, old, &rejection.quotes)
+                    crate::followup::proven(&repo, &read.lines, &head_sha, old, &rejection.quotes)
                         .await;
                 // an incomplete review may not have seen what changed before it
                 let comparable = state.last_status == Some(RunStatus::Complete);
-                let explained = rejection.explained || (comparable && lines_at == head_sha);
+                // quoting only the edited flagged lines shows a fix
+                let explained = (rejection.explained && proof.as_ref().is_none_or(|p| p.explains))
+                    || (comparable && read.lines == head_sha);
                 if let Some(proof) = proof
                     .as_ref()
                     .filter(|_| explained && req.replies.has(prior_id))
                 {
                     let reason = rc.rationale.as_deref().unwrap_or_default();
-                    let mut code =
-                        crate::followup::cited_refs(&repo, &lines_at, &head_sha, old).await;
-                    code.extend(proof.iter().cloned());
+                    let mut code = crate::followup::cited_refs(&repo, &read, &head_sha, old).await;
+                    code.extend(proof.code.iter().cloned());
                     state.withdraw(prior_id, reason, code);
                     withdrawn_titles.push(format!("{} ({reason})", rc.title));
                     continue;
                 }
+                // a withdrawal that lost its proof needs a new one
                 let fixed = !explained
                     && (proof.is_some()
-                        || !comparable
-                        || crate::followup::cited_changed(&repo, &lines_at, &head_sha, old).await);
+                        || !was_withdrawn
+                            && (!comparable
+                                || crate::followup::cited_changed(&repo, &read, &head_sha, old)
+                                    .await));
                 if !fixed {
                     tracing::info!("finding {prior_id} stays open: rejected without proof");
                     rc.validation_status = None;
@@ -791,7 +792,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                     if st == FindingState::Resolved {
                         resolved_titles.push(rc.title.clone());
                     }
-                    state.apply_recheck_by_id(prior_id, rc, st);
+                    state.apply_recheck_by_id(prior_id, rc, st, &head_sha);
                 }
                 None => {}
             }
@@ -900,7 +901,14 @@ fn canonicalize_findings(findings: Vec<Finding>) -> Vec<Finding> {
             if kept.category.is_empty() {
                 kept.category = finding.category;
             }
-            for evidence in finding.supporting_evidence {
+            // line numbers of a rebuilt finding may belong to an older commit
+            let same_commit =
+                (kept.source == crate::state::PRIOR) == (finding.source == crate::state::PRIOR);
+            for evidence in finding
+                .supporting_evidence
+                .into_iter()
+                .filter(|_| same_commit)
+            {
                 if !kept.supporting_evidence.iter().any(|e| {
                     e.path == evidence.path
                         && e.start_line == evidence.start_line
@@ -1058,7 +1066,8 @@ pub async fn finish(
             if let Some(vs) = rc.validation_status
                 && !below_threshold_prior.contains_key(&rc.id())
             {
-                prep.state.apply_recheck(rc, recheck_transition(vs));
+                prep.state
+                    .apply_recheck(rc, recheck_transition(vs), &prep.head_sha);
             }
         }
         for (id, f) in &below_threshold_prior {
@@ -1080,12 +1089,13 @@ pub async fn finish(
     // stays in the report (and state) without a placement
     let (publishable, unpublished): (Vec<Finding>, Vec<Finding>) =
         collapsed.into_iter().partition(is_publishable);
-    // A finding the last complete review could have raised, on code nobody
-    // touched since, is listed instead of posted inline. High severity and
-    // reopened findings are always worth the interruption.
+    // A medium finding the last complete review could have raised, on code
+    // nobody touched since, is listed instead of posted inline. High severity
+    // and reopened findings are always worth the interruption, and posting low
+    // ones inline is an explicit choice.
     let (unchanged, publishable): (Vec<Finding>, Vec<Finding>) =
         publishable.into_iter().partition(|f| {
-            f.severity < crate::findings::Severity::High
+            f.severity == crate::findings::Severity::Medium
                 && f.severity >= cfg.review.inline_min_severity
                 && prep
                     .state
@@ -1093,6 +1103,11 @@ pub async fn finish(
                     .is_none_or(|p| p.status != FindingState::Resolved && !p.reopened)
                 && prep.last_review.as_ref().is_some_and(|r| r.covered(f))
         });
+    // no inline slots: this only cleans the line ranges
+    let unchanged: Vec<Finding> = anchor(&prep.diff, unchanged, 0, cfg.review.inline_min_severity)
+        .into_iter()
+        .map(|a| a.finding)
+        .collect();
     let anchored = anchor(
         &prep.diff,
         publishable,
@@ -1191,15 +1206,14 @@ pub async fn finish(
         RunStatus::Partial
     };
     if !validation_disabled {
-        // a new candidate or a confirming recheck was read at this head
-        let accepted = Some(crate::findings::ValidationStatus::Accepted);
-        let rechecked = prep.rechecks.iter();
-        let confirmed = final_findings
+        // everything raised in this run was read at this head
+        let new = final_findings
             .iter()
-            .chain(rechecked.filter(|f| f.validation_status == accepted))
+            .chain(below_threshold_prior.values())
+            .filter(|f| f.source != crate::state::PRIOR)
             .map(Finding::id)
             .collect();
-        state.pin_lines(&prep.head_sha, &confirmed);
+        state.pin_lines(&prep.head_sha, &new);
         state.record_outcome(
             &prep.base_sha,
             &prep.head_sha,
@@ -1756,6 +1770,7 @@ mod tests {
             evidence: vec![],
             withdrawn: None,
             lines_at: None,
+            evidence_at: None,
         };
         let mut state = ReviewState {
             findings: vec![
@@ -1823,6 +1838,7 @@ mod tests {
             evidence: vec![],
             withdrawn: None,
             lines_at: None,
+            evidence_at: None,
         };
         let mut state = ReviewState::default();
         assert_eq!(super::tracked_block(&state, true), "");

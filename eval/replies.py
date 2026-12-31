@@ -135,7 +135,9 @@ CASES = {
 def git(repo, *args):
     ident = ["-c", "user.name=eval", "-c", "user.email=eval@example.com"]
     cmd = ["git", "-C", str(repo), *ident, "-c", "commit.gpgsign=false", *args]
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True)
+    # an exported GIT_DIR or GIT_INDEX_FILE would redirect this to another repository
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    out = subprocess.run(cmd, check=True, capture_output=True, text=True, env=env)
     return out.stdout.strip()
 
 

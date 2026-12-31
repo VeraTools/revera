@@ -372,24 +372,29 @@ pub async fn merge_base(repo: &Path, base: &str, head: &str) -> Result<String> {
 /// textconv drivers disabled. Never degrades to a two-dot diff.
 pub async fn diff(repo: &Path, base: &str, head: &str) -> Result<String> {
     let mb = merge_base(repo, base, head).await?;
-    git(
-        repo,
-        &[
-            "diff",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--no-relative",
-            "--unified=3",
-            "--end-of-options",
-            &mb,
-            head,
-            "--",
-        ],
-    )
-    .await
+    diff_trees(repo, &mb, head, None).await
+}
+
+/// What differs between two commits, whatever their history, in one file or
+/// in all of them. Not a pull request diff: see [`diff`].
+pub async fn diff_trees(repo: &Path, from: &str, to: &str, path: Option<&str>) -> Result<String> {
+    let mut args = vec![
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        "--no-relative",
+        "--unified=3",
+        "--end-of-options",
+        from,
+        to,
+        "--",
+    ];
+    let path = path.map(|p| format!(":(top,literal){p}"));
+    args.extend(path.as_deref());
+    git(repo, &args).await
 }
 
 /// `git patch-id --stable` of an already-computed unified diff, piped

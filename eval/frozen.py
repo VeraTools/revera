@@ -406,6 +406,9 @@ def main():
         state = os.path.join(repo, ".revera", "state.json")
         if os.path.lexists(state):
             os.remove(state)
+        # a report from an earlier run must not stand in for this one
+        if os.path.lexists(report_path):
+            os.remove(report_path)
         rc = subprocess.run(
             [
                 a.bin,
@@ -428,6 +431,7 @@ def main():
         ).returncode
         if not os.path.exists(report_path):
             rows.append({"arm": name, "status": "failed", "exit": rc})
+            print(json.dumps(rows[-1]))
             ok = False
             continue
         rep = json.load(open(report_path))

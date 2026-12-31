@@ -8,9 +8,10 @@ EVAL="$(dirname "$HERE")"
 OUT="$1"
 shift
 mkdir -p "$OUT"
-[ -d "$EVAL/corpus/clean-refactor" ] || bash "$EVAL/build-corpus.sh" >/dev/null
-[ -d "$EVAL/corpus/clean-signature" ] || bash "$EVAL/build-corpus-hard.sh" >/dev/null
-[ -d "$EVAL/corpus/clean-multi-py" ] || bash "$EVAL/build-corpus-multi.sh" >/dev/null
+have() { for c in "$@"; do [ -d "$EVAL/corpus/$c" ] || return 1; done; }
+have clean-refactor || bash "$EVAL/build-corpus.sh" >/dev/null
+have clean-signature clean-dead-helper || bash "$EVAL/build-corpus-hard.sh" >/dev/null
+have clean-multi-py clean-multi-rs || bash "$EVAL/build-corpus-multi.sh" >/dev/null
 pids=()
 for claims in "$HERE"/clean-*.json; do
     c="$(basename "$claims" .json)"
@@ -27,6 +28,9 @@ from pathlib import Path
 
 for path in sorted(Path(sys.argv[1]).glob("clean-*.jsonl")):
     for row in map(json.loads, path.read_text().splitlines()):
+        if "score" not in row:
+            print(f"{path.stem:18} {row['arm']:14} no report (exit {row['exit']})")
+            continue
         s = row["score"]
         print(f"{path.stem:18} {row['arm']:14} accepted {s['false_accepted']} "
               f"rejected {s['false_rejected']} uncertain {s['false_uncertain']} "

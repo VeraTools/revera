@@ -786,6 +786,11 @@ fn is_active(f: &StateFinding) -> bool {
     matches!(f.status, FindingState::Open | FindingState::Uncertain)
 }
 
+/// Later reviews check it again, so it needs its full identity.
+fn is_rechecked(f: &StateFinding) -> bool {
+    is_active(f) || f.withdrawn.is_some()
+}
+
 /// Compact `state` (and, if necessary, drop `fix_block` or resolved
 /// tombstones) until the suffix fits after `prefix_chars`. Active findings and
 /// their identities are never removed: an unfittable state is an error.
@@ -800,7 +805,7 @@ fn fit_suffix(
         return Ok(s);
     }
     // Strip non-identity metadata on closed tombstones first so reopen tracking stays intact.
-    for f in compact.findings.iter_mut().filter(|f| !is_active(f)) {
+    for f in compact.findings.iter_mut().filter(|f| !is_rechecked(f)) {
         f.title.clear();
         f.category.clear();
         f.defect_key.clear();
@@ -808,7 +813,7 @@ fn fit_suffix(
     if let Some(s) = encode_within(fix_block, meta, compact, budget) {
         return Ok(s);
     }
-    // Strip display fields on active findings; id, defect key (recheck
+    // Strip display fields on the other findings; id, defect key (recheck
     // identity), status, location and posted flags stay.
     for f in &mut compact.findings {
         f.title.clear();
@@ -823,8 +828,12 @@ fn fit_suffix(
     {
         return Ok(s);
     }
-    // Drop oldest resolved tombstones one by one.
-    while let Some(idx) = compact.findings.iter().position(|f| !is_active(f)) {
+    // Drop oldest resolved tombstones one by one, withdrawn findings last.
+    let next = |s: &ReviewState| {
+        let oldest = |keep: fn(&StateFinding) -> bool| s.findings.iter().position(|f| !keep(f));
+        oldest(is_rechecked).or_else(|| oldest(is_active))
+    };
+    while let Some(idx) = next(compact) {
         compact.findings.remove(idx);
         if let Some(s) = encode_within(None, meta, compact, budget) {
             return Ok(s);

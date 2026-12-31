@@ -597,3 +597,151 @@ async fn an_unrelated_edit_at_the_old_line_number_is_not_a_fix() {
         assert_eq!(state.find(&fid).unwrap().status, status);
     }
 }
+
+#[tokio::test]
+async fn a_withdrawal_that_lost_its_proof_is_not_closed_by_a_nearby_edit() {
+    let pr = withdrawn_pr().await;
+    let fid = id("k", "a.rs");
+    pr.push(&[
+        ("a.rs", numbered("a").replace("a line 19\n", "a edited\n")),
+        ("b.rs", numbered("b").replace("b line 5\n", "")),
+    ]);
+    pr.on_recheck("rejected", false);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().status, FindingState::Open);
+}
+
+#[tokio::test]
+async fn code_a_force_push_took_back_counts_as_changed() {
+    let pr = Pr::new(false).await;
+    pr.push(&[("b.rs", numbered("b").replace("b line 20\n", "guard\n"))]);
+    pr.review(vec![]).await;
+    git(pr.dir.path(), &["reset", "-q", "--hard", "HEAD~1"]);
+    pr.push(&[("c.rs", "c\n".into())]);
+    let mut linked = finding("linked", "medium", "a.rs", 30);
+    linked["supporting_evidence"] = json!([{"path": "b.rs", "start_line": 20, "end_line": 20}]);
+    let (r, _) = pr
+        .review(vec![linked, finding("late", "medium", "a.rs", 10)])
+        .await;
+    assert_eq!(inline_keys(&r), ["**[medium] title linked**"]);
+}
+
+#[tokio::test]
+async fn an_edit_of_the_flagged_line_is_a_fix_not_an_explanation() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+    pr.reply(&fid, "the caller checks this");
+    pr.on_recheck("rejected", true);
+    pr.model.lock().unwrap().recheck["confirming_code"] =
+        json!([{"path": "a.rs", "quote": "a line 20 checked"}]);
+    let edited = numbered("a").replace("a line 20\n", "a line 20 checked\n");
+    pr.push(&[("a.rs", edited)]);
+    let (_, state) = pr.review(vec![]).await;
+    let f = state.find(&fid).unwrap();
+    assert!(f.status == FindingState::Resolved && f.withdrawn.is_none());
+}
+
+#[tokio::test]
+async fn an_unreadable_cited_file_is_not_a_change() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    let blob = pr.dir.path().join("data.txt");
+    std::fs::write(&blob, b"caf\xe9\n").unwrap();
+    pr.push(&[]);
+    let mut f = finding("k", "high", "a.rs", 20);
+    f["supporting_evidence"] = json!([{"path": "data.txt", "start_line": 1, "end_line": 1}]);
+    let (_, state) = pr.review(vec![f]).await;
+    assert_eq!(state.find(&fid).unwrap().evidence.len(), 1);
+    pr.reply(&fid, "won't fix");
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    pr.push(&[("c.rs", "c\n".into())]);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().status, FindingState::Open);
+
+    std::fs::write(&blob, b"caf\xe9 fixed\n").unwrap();
+    pr.push(&[]);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().status, FindingState::Resolved);
+}
+
+#[tokio::test]
+async fn cited_lines_keep_their_commit_when_a_recheck_moves_the_flagged_ones() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    let mut f = finding("k", "high", "a.rs", 20);
+    f["supporting_evidence"] = json!([{"path": "b.rs", "start_line": 20, "end_line": 20}]);
+    pr.review(vec![f]).await;
+    let shifted = |name| format!("{}{}", "top\n".repeat(12), numbered(name));
+    pr.push(&[("a.rs", shifted("a")), ("b.rs", shifted("b"))]);
+    pr.on_recheck("accepted", false);
+    pr.model.lock().unwrap().recheck["start_line"] = json!(32);
+    let (_, state) = pr.review(vec![]).await;
+    assert_eq!(state.find(&fid).unwrap().start_line, 32);
+
+    pr.reply(&fid, "fixed");
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    // the evidence is at line 32 now; first an edit at its old number
+    let unrelated = shifted("b").replace("b line 8\n", "b line 8 edited\n");
+    let fixed = unrelated.replace("b line 20\n", "b line 20 fixed\n");
+    for (text, status) in [
+        (unrelated, FindingState::Open),
+        (fixed, FindingState::Resolved),
+    ] {
+        pr.push(&[("b.rs", text)]);
+        let (_, state) = pr.review(vec![]).await;
+        assert_eq!(state.find(&fid).unwrap().status, status);
+    }
+}
+
+#[tokio::test]
+async fn an_undecided_recheck_that_moves_the_lines_keeps_them_comparable() {
+    let mut pr = Pr::new(true).await;
+    let fid = id("k", "a.rs");
+    pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+    let shifted = format!("{}{}", "top\n".repeat(12), numbered("a"));
+    pr.push(&[("a.rs", shifted.clone())]);
+    pr.on_recheck("uncertain", false);
+    pr.model.lock().unwrap().recheck["start_line"] = json!(32);
+    pr.review(vec![]).await;
+    pr.reply(&fid, "fixed");
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    // line 32 of the first commit is unrelated code, now at line 44
+    pr.push(&[("a.rs", shifted.replace("a line 32\n", "a line 32 edited\n"))]);
+    let (_, state) = pr.review(vec![]).await;
+    assert_ne!(state.find(&fid).unwrap().status, FindingState::Resolved);
+}
+
+#[tokio::test]
+async fn a_result_without_the_replies_is_not_reused_once_they_are_read() {
+    let mut pr = Pr::new(true).await;
+    pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+    pr.replies = Replies::unread();
+    pr.on_recheck("rejected", false);
+    pr.model.lock().unwrap().recheck["confirming_code"] = json!([]);
+    pr.push(&[("c.rs", "c\n".into())]);
+    let (_, state) = pr.review(vec![]).await;
+    assert!(state.is_tracked_open(&id("k", "a.rs")));
+    pr.replies = Replies::default();
+    let (r, state) = pr.review(vec![]).await;
+    assert!(!r.stats.reused);
+    assert!(!state.is_tracked_open(&id("k", "a.rs")));
+}
+
+#[tokio::test]
+async fn late_placement_is_for_medium_findings_and_cleans_their_range() {
+    let mut pr = Pr::new(false).await;
+    pr.cfg.review.inline_min_severity = revera::findings::Severity::Low;
+    pr.review(vec![]).await;
+    pr.push(&[("c.rs", "c\n".into())]);
+    let mut late = finding("late", "medium", "a.rs", 10);
+    late["end_line"] = json!(400);
+    let (r, state) = pr
+        .review(vec![late, finding("small", "low", "a.rs", 12)])
+        .await;
+    assert_eq!(inline_keys(&r), ["**[low] title small**"]);
+    assert_eq!(state.find(&id("late", "a.rs")).unwrap().end_line, None);
+}
