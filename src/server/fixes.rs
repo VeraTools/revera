@@ -816,7 +816,7 @@ async fn authorize(
         return Ok(Permission::Granted);
     }
     if origin == "dashboard" {
-        if !server.dashboard.lock().await.preferences.admin(actor) {
+        if !server.dashboard.lock().await.preferences.admin_login(actor) {
             return Ok(Permission::Denied("administrator access required"));
         }
         return Ok(Permission::Granted);
@@ -2583,7 +2583,7 @@ async fn publish_authorized(
         PublishAuthority::Admin(actor) => (actor, false),
         PublishAuthority::AutomaticDraft => ("revera", true),
     };
-    if !automatic && !s.dashboard.lock().await.preferences.admin(actor) {
+    if !automatic && !s.dashboard.lock().await.preferences.admin_login(actor) {
         return Err(forbidden("administrator access required"));
     }
     if mode == Delivery::Patch {

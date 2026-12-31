@@ -1637,6 +1637,10 @@ async fn config(State(server): State<Arc<Server>>, Json(input): Json<Yaml>) -> A
 #[serde(default, deny_unknown_fields)]
 struct ServerSettingsInput {
     admins: Option<Vec<String>>,
+    /// The list `admins` was edited from. It is refused when that is outdated,
+    /// so an old form cannot bring back a login that was given up in a rename.
+    previous_admins: Option<Vec<String>>,
+    admin_accounts: std::collections::BTreeMap<String, u64>,
     allowed_owners: Option<Vec<String>>,
     owner_accounts: std::collections::BTreeMap<String, u64>,
     revoked_owners: Vec<String>,
@@ -1715,6 +1719,17 @@ async fn server_settings(
     // clients send only Review/Access fields so concurrent external, fix, and
     // per-repository settings cannot be silently clobbered on save.
     let previous = dashboard.preferences.clone();
+    if payload
+        .admins
+        .as_ref()
+        .is_some_and(|admins| *admins != previous.admins)
+        && payload.previous_admins.as_ref() != Some(&previous.admins)
+    {
+        return Err(Error(
+            StatusCode::CONFLICT,
+            "the administrators changed since this page loaded; reload it and try again".into(),
+        ));
+    }
     let default_trigger = payload.default_trigger.unwrap_or_else(|| {
         if payload.default_enabled == Some(false) {
             dashboard::Trigger::Off
@@ -1726,6 +1741,7 @@ async fn server_settings(
     });
     let mut input = Preferences {
         admins: payload.admins.unwrap_or_else(|| previous.admins.clone()),
+        admin_accounts: previous.admin_accounts.clone(),
         allowed_owners: payload
             .allowed_owners
             .unwrap_or_else(|| previous.allowed_owners.clone()),
@@ -1749,6 +1765,15 @@ async fn server_settings(
             .unwrap_or_else(|| previous.external.clone()),
         fixes: payload.fixes.unwrap_or_else(|| previous.fixes.clone()),
     };
+    // an administrator added again later may be another account
+    let admins: Vec<_> = input
+        .admins
+        .iter()
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    input
+        .admin_accounts
+        .retain(|login, _| admins.contains(login));
     let removed: Vec<_> = previous
         .allowed_owners
         .iter()
@@ -2236,8 +2261,10 @@ async fn events(
             };
             let dashboard = server.dashboard.lock().await;
             if session.exp <= crate::timeutil::now_unix()
-                || session.epoch < auth::min_session_epoch(&server, &session.user.login)
-                || !dashboard.preferences.admin(&session.user.login)
+                || session.epoch < auth::min_session_epoch(&server, &session.user)
+                || !dashboard
+                    .preferences
+                    .admin(&session.user.login, session.user.id)
             {
                 return None;
             }

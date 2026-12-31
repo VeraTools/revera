@@ -28,6 +28,9 @@ pub(super) type Refresh =
 #[derive(Clone, Serialize, Deserialize)]
 pub struct User {
     pub login: String,
+    /// 0 in sessions from versions that did not record it.
+    #[serde(default)]
+    pub id: u64,
     pub avatar_url: String,
 }
 
@@ -70,15 +73,24 @@ fn save_session_epochs(data: &Path, epochs: &HashMap<String, SessionEpoch>) -> a
     )
 }
 
-pub fn min_session_epoch(server: &Server, login: &str) -> u64 {
+pub fn min_session_epoch(server: &Server, user: &User) -> u64 {
     let now = crate::timeutil::now_unix();
-    server
+    let epochs = server
         .session_epochs
         .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&login.to_ascii_lowercase())
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    epoch_keys(user)
+        .filter_map(|key| epochs.get(&key))
         .filter(|entry| entry.until > now)
-        .map_or(0, |entry| entry.epoch)
+        .map(|entry| entry.epoch)
+        .max()
+        .unwrap_or(0)
+}
+
+/// Signing out covers the login and the account, whose login may have changed.
+fn epoch_keys(user: &User) -> impl Iterator<Item = String> {
+    let account = (user.id != 0).then(|| format!("id:{}", user.id));
+    std::iter::once(user.login.to_ascii_lowercase()).chain(account)
 }
 
 pub fn key(data: &Path) -> anyhow::Result<[u8; 32]> {
@@ -148,13 +160,13 @@ pub async fn session(server: &Server, headers: &HeaderMap) -> Option<Session> {
     if session.kind != "session" || session.exp <= crate::timeutil::now_unix() {
         return None;
     }
-    if session.epoch < min_session_epoch(server, &session.user.login) {
+    if session.epoch < min_session_epoch(server, &session.user) {
         return None;
     }
     let dashboard = server.dashboard.lock().await;
     dashboard
         .preferences
-        .admin(&session.user.login)
+        .admin(&session.user.login, session.user.id)
         .then_some(session)
 }
 
@@ -282,9 +294,11 @@ pub async fn callback(
             .request(reqwest::Method::GET, "/user", &token, None)
             .await?;
         let user: User = serde_json::from_value(value)?;
+        anyhow::ensure!(user.id != 0, "GitHub returned no account ID");
         // This lock makes first-admin bootstrap a single atomic decision.
         server.dashboard.lock().await.authorize(
             &user.login,
+            user.id,
             bootstrap(&server, &headers),
             &server.settings.data_dir,
         )?;
@@ -301,7 +315,7 @@ pub async fn callback(
             return StatusCode::FORBIDDEN.into_response();
         }
     };
-    let epoch = min_session_epoch(&server, &user.login);
+    let epoch = min_session_epoch(&server, &user);
     let session = Session {
         user,
         csrf: uuid::Uuid::new_v4().simple().to_string(),
@@ -380,7 +394,6 @@ pub async fn logout(
     State(server): State<Arc<Server>>,
     axum::Extension(session): axum::Extension<Session>,
 ) -> Response {
-    let key = session.user.login.to_ascii_lowercase();
     // Writers are serialized so the snapshot below cannot lose a concurrent
     // logout; readers keep the epoch lock free while the file is written and
     // see the new epoch once it is durable. The blocking task keeps
@@ -395,19 +408,26 @@ pub async fn logout(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         next.retain(|_, entry| entry.until > now);
-        let current = next.get(&key).copied();
-        next.insert(
-            key,
-            SessionEpoch {
-                epoch: current
-                    .map_or(0, |e| e.epoch)
-                    .max(session.epoch)
-                    .saturating_add(1),
-                until: current
-                    .map_or(0, |e| e.until)
-                    .max(now.saturating_add(SESSION_TTL_SECS)),
-            },
-        );
+        // The account may have older sessions under another login, whose epoch
+        // counted separately.
+        let highest = next.values().map(|e| e.epoch).max().unwrap_or(0);
+        for key in epoch_keys(&session.user) {
+            let current = next.get(&key).copied();
+            let floor = if key.starts_with("id:") { highest } else { 0 };
+            next.insert(
+                key,
+                SessionEpoch {
+                    epoch: current
+                        .map_or(0, |e| e.epoch)
+                        .max(session.epoch)
+                        .max(floor)
+                        .saturating_add(1),
+                    until: current
+                        .map_or(0, |e| e.until)
+                        .max(now.saturating_add(SESSION_TTL_SECS)),
+                },
+            );
+        }
         save_session_epochs(&server.settings.data_dir, &next)?;
         *server
             .session_epochs

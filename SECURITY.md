@@ -14,6 +14,10 @@ rather than public issues. Expect an acknowledgement within a week.
   Configuration chooses providers, models and the *names* of credential
   environment variables. Credential values are read from the environment
   and are never logged, written to reports or included in review fingerprints.
+  On the self-hosted server, a repository's own `revera.yaml` chooses review
+  settings only within the server's
+  [limits](docs/server.md#per-repository-configuration): it cannot choose
+  programs or use the server's keys where the server does not.
 - Pull request content is untrusted. Models see it, but can only request
   read-only tools scoped to the checked-out head tree; they have no shell or
   write tools and no direct arbitrary network access. Revera makes configured

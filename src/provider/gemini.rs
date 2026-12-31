@@ -34,7 +34,7 @@ impl GeminiAdapter {
         let base = route
             .base_url
             .as_deref()
-            .unwrap_or("https://generativelanguage.googleapis.com")
+            .unwrap_or(crate::config::GEMINI_URL)
             .to_string();
         Self {
             route,

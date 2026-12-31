@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.18.4
+
+Security release. Anyone who runs the self-hosted server should upgrade. The Action and the CLI get the second and third fix.
+
+- Server: a repository's own `revera.yaml` can no longer choose the program that runs as Vera, use the server's keys with another provider, read server files, or insert server environment values into prompts and comments. **Behaviour change:** a repository that uses its own provider needs the same host and `api_key_env` in the server's configuration, and `${VAR}` works only where the server's configuration uses it. See [per-repository configuration](docs/server.md#per-repository-configuration).
+- A pull request can no longer hide its changes from the review with `.gitattributes` or `.gitmodules`. These settings now come from the base branch, or are ignored with git older than 2.41.
+- A Vera index that is committed to the repository is rebuilt instead of trusted.
+- Server: administrators are tied to their GitHub account when they next sign in, so a login that is given up in a rename no longer carries access. Signing out ends every session of the account, also after a rename. Remove administrators who renamed their account before this upgrade, then add the new login.
+- Server: accounts that are not approved can no longer keep the repository list from updating.
+
 ## v0.18.3
 
 - Model presets can be set per repository: choose **Model preset** in **Repositories**, for one repository or several at once. A preset named in a comment or picked for a single review still wins. Before going back to an earlier version, set these to Default; older versions don't start with the setting. See [model presets](docs/server.md#model-presets).

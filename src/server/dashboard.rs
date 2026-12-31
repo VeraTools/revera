@@ -44,6 +44,12 @@ impl Mode {
 #[serde(from = "PreferencesFile")]
 pub struct Preferences {
     pub admins: Vec<String>,
+    /// GitHub account IDs of administrators, by lowercase login, from their
+    /// first sign-in: GitHub gives a released login to whoever registers it.
+    /// Kept in `admin-accounts.json`, since older versions reject unknown
+    /// fields in `settings.json` and could not start after a rollback.
+    #[serde(skip)]
+    pub admin_accounts: BTreeMap<String, u64>,
     pub allowed_owners: Vec<String>,
     /// Login aliases pinned to GitHub account IDs. Keep old aliases to prevent
     /// a newly registered account taking over a previously approved login.
@@ -132,6 +138,7 @@ impl From<PreferencesFile> for Preferences {
     fn from(file: PreferencesFile) -> Self {
         Self {
             admins: file.admins,
+            admin_accounts: BTreeMap::new(),
             allowed_owners: file.allowed_owners,
             owner_accounts: file.owner_accounts,
             revoked_owners: file.revoked_owners,
@@ -161,6 +168,7 @@ impl Default for Preferences {
     fn default() -> Self {
         Self {
             admins: vec![],
+            admin_accounts: BTreeMap::new(),
             allowed_owners: vec![],
             owner_accounts: BTreeMap::new(),
             revoked_owners: vec![],
@@ -258,7 +266,17 @@ impl Preferences {
             || value["repos"]
                 .as_object()
                 .is_some_and(|repos| repos.values().any(|repo| repo.get("enabled").is_some()));
-        let preferences = serde_json::from_value(value)?;
+        let mut preferences: Self = serde_json::from_value(value)?;
+        preferences.admin_accounts = read_json(data, ADMIN_ACCOUNTS)?;
+        // left over from an interrupted write, or an earlier version's edits
+        let admins: BTreeSet<_> = preferences
+            .admins
+            .iter()
+            .map(|a| a.to_ascii_lowercase())
+            .collect();
+        preferences
+            .admin_accounts
+            .retain(|login, _| admins.contains(login));
         if legacy {
             write_preferences(data, &preferences)?;
         }
@@ -285,8 +303,40 @@ impl Preferences {
             })
             && pr["state"].as_str() != Some("closed")
     }
-    pub fn admin(&self, login: &str) -> bool {
+    /// Whether this GitHub account is an administrator. Once its ID is known,
+    /// the login alone gives no access.
+    pub fn admin(&self, login: &str, id: u64) -> bool {
+        self.admins
+            .iter()
+            .any(|a| match self.admin_accounts.get(&a.to_ascii_lowercase()) {
+                Some(pinned) => *pinned == id,
+                None => a.eq_ignore_ascii_case(login),
+            })
+    }
+    /// For a login taken from a session, whose account was checked already.
+    pub fn admin_login(&self, login: &str) -> bool {
         self.admins.iter().any(|a| a.eq_ignore_ascii_case(login))
+    }
+    /// Record the account of an administrator who signs in, and its new login
+    /// after a rename. `None` when nothing changes.
+    fn with_admin_account(&self, login: &str, id: u64) -> Option<Self> {
+        let key = login.to_ascii_lowercase();
+        // A login pinned to another administrator stays theirs until they sign
+        // in under their new one.
+        if id == 0 || self.admin_accounts.contains_key(&key) {
+            return None;
+        }
+        let mut next = self.clone();
+        next.admin_accounts.retain(|_, pinned| *pinned != id);
+        next.admins.retain(|a| {
+            a.eq_ignore_ascii_case(login)
+                || self.admin_accounts.get(&a.to_ascii_lowercase()) != Some(&id)
+        });
+        if !next.admin_login(login) {
+            next.admins.push(login.to_owned());
+        }
+        next.admin_accounts.insert(key, id);
+        Some(next)
     }
 }
 
@@ -753,8 +803,12 @@ impl Dashboard {
             })
             .collect()
     }
-    pub fn authorize(&mut self, login: &str, bootstrap: bool, data: &Path) -> Result<()> {
-        if self.preferences.admin(login) {
+    pub fn authorize(&mut self, login: &str, id: u64, bootstrap: bool, data: &Path) -> Result<()> {
+        if self.preferences.admin(login, id) {
+            if let Some(preferences) = self.preferences.with_admin_account(login, id) {
+                write_preferences(data, &preferences)?;
+                self.preferences = preferences;
+            }
             return Ok(());
         }
         if self.bootstrap_used || !self.preferences.admins.is_empty() || !bootstrap {
@@ -762,6 +816,9 @@ impl Dashboard {
         }
         let mut preferences = self.preferences.clone();
         preferences.admins.push(login.into());
+        if let Some(pinned) = preferences.with_admin_account(login, id) {
+            preferences = pinned;
+        }
         // Write settings.json before bootstrap-admin so a disk failure cannot
         // mark bootstrap consumed while leaving the admin list empty. Roll back
         // settings.json if the marker write fails so memory and disk stay in sync.
@@ -809,12 +866,33 @@ pub fn write_inventory(
     crate::fsutil::write_atomic_in(data, "inventory.json", &serde_json::to_vec_pretty(&value)?)
 }
 
+const ADMIN_ACCOUNTS: &str = "admin-accounts.json";
+
 pub fn write_preferences(data: &Path, preferences: &Preferences) -> Result<()> {
+    let write = |accounts: &BTreeMap<String, u64>| {
+        let json = serde_json::to_vec_pretty(accounts)?;
+        crate::fsutil::write_atomic_in(data, ADMIN_ACCOUNTS, &json)
+    };
+    // Between the two files a crash must not leave an administrator without
+    // the account ID, so the old and new IDs are both there meanwhile. Loading
+    // ignores the ones without an administrator.
+    let saved: BTreeMap<String, u64> = read_json(data, ADMIN_ACCOUNTS)?;
+    let mut both = saved.clone();
+    both.extend(preferences.admin_accounts.clone());
+    if both != saved {
+        write(&both)?;
+    }
     crate::fsutil::write_atomic_in(
         data,
         "settings.json",
         &serde_json::to_vec_pretty(preferences)?,
-    )
+    )?;
+    if both != preferences.admin_accounts
+        && let Err(error) = write(&preferences.admin_accounts)
+    {
+        tracing::warn!("{ADMIN_ACCOUNTS} keeps outdated entries: {error:#}");
+    }
+    Ok(())
 }
 
 pub fn is_reserved_env_name(name: &str) -> bool {

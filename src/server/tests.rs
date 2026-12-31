@@ -1021,12 +1021,13 @@ async fn administrator(server: &Server) -> (String, String) {
         .dashboard
         .lock()
         .await
-        .authorize("admin", true, &server.settings.data_dir)
+        .authorize("admin", 0, true, &server.settings.data_dir)
         .unwrap();
     let csrf = uuid::Uuid::new_v4().simple().to_string();
     let session = auth::Session {
         user: auth::User {
             login: "admin".into(),
+            id: 0,
             avatar_url: "https://example.com/avatar".into(),
         },
         csrf: csrf.clone(),
@@ -1774,18 +1775,32 @@ async fn bootstrap_admin_requires_setup_cookie_and_is_consumed_once() {
     assert!(auth::bootstrap(&server, &headers));
     assert!(!auth::bootstrap(&server, &axum::http::HeaderMap::new()));
     let mut dashboard = server.dashboard.lock().await;
-    assert!(dashboard.authorize("intruder", false, data.path()).is_err());
+    assert!(
+        dashboard
+            .authorize("intruder", 2, false, data.path())
+            .is_err()
+    );
     dashboard
         .authorize(
             "first-admin",
+            1,
             auth::bootstrap(&server, &headers),
             data.path(),
         )
         .unwrap();
     assert_eq!(dashboard.preferences.admins, ["first-admin"]);
-    assert!(dashboard.authorize("intruder", true, data.path()).is_err());
+    assert_eq!(dashboard.preferences.admin_accounts["first-admin"], 1);
+    assert!(
+        dashboard
+            .authorize("intruder", 2, true, data.path())
+            .is_err()
+    );
     dashboard.preferences.admins.clear();
-    assert!(dashboard.authorize("intruder", true, data.path()).is_err());
+    assert!(
+        dashboard
+            .authorize("intruder", 2, true, data.path())
+            .is_err()
+    );
     task.abort();
 }
 
@@ -1822,7 +1837,7 @@ async fn oauth_sign_in_rejects_non_admin_and_discards_user_token() {
     Mock::given(method("GET"))
         .and(path("/user"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "login": "intruder", "avatar_url": "https://example.com/avatar"
+            "login": "intruder", "id": 1, "avatar_url": "https://example.com/avatar"
         })))
         .expect(1)
         .mount(&mock)
@@ -1881,7 +1896,7 @@ async fn oauth_sign_in_does_not_wait_for_a_running_reconcile() {
     Mock::given(method("GET"))
         .and(path("/user"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "login": "admin", "avatar_url": "https://example.com/avatar"
+            "login": "admin", "id": 1, "avatar_url": "https://example.com/avatar"
         })))
         .mount(&mock)
         .await;
@@ -1938,7 +1953,7 @@ async fn first_sign_ins_share_one_refresh_and_go_to_the_install_page() {
     Mock::given(method("GET"))
         .and(path("/user"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
-            "login": "admin", "avatar_url": "https://example.com/avatar"
+            "login": "admin", "id": 1, "avatar_url": "https://example.com/avatar"
         })))
         .mount(&mock)
         .await;
@@ -2919,6 +2934,7 @@ async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_no
             &auth::Session {
                 user: auth::User {
                     login: "Second".into(),
+                    id: 0,
                     avatar_url: String::new(),
                 },
                 csrf: second_csrf.clone(),
@@ -2946,14 +2962,15 @@ async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_no
     let persisted = auth::load_session_epochs(data.path()).unwrap();
     assert_eq!(persisted["admin"].epoch, 1);
     assert_eq!(persisted["second"].epoch, 1);
-    assert_eq!(auth::min_session_epoch(&server, "admin"), 1);
-    assert_eq!(auth::min_session_epoch(&server, "second"), 1);
+    assert_eq!(auth::min_session_epoch(&server, &user("admin", 0)), 1);
+    assert_eq!(auth::min_session_epoch(&server, &user("second", 0)), 1);
 
     // A write that cannot complete must leave the live revocation map as it was.
     let (fresh, fresh_csrf) = {
         let session = auth::Session {
             user: auth::User {
                 login: "admin".into(),
+                id: 0,
                 avatar_url: String::new(),
             },
             csrf: "fresh-csrf".into(),
@@ -2973,7 +2990,7 @@ async fn concurrent_logouts_persist_every_revocation_and_failed_writes_change_no
     std::fs::remove_file(data.path().join("session-epochs.json")).unwrap();
     std::fs::create_dir(data.path().join("session-epochs.json")).unwrap();
     assert_eq!(logout(fresh, fresh_csrf).await, 500);
-    assert_eq!(auth::min_session_epoch(&server, "admin"), 1);
+    assert_eq!(auth::min_session_epoch(&server, &user("admin", 0)), 1);
     task.abort();
 }
 
@@ -3155,3 +3172,182 @@ mod pulls_tests;
 
 #[path = "playbook_tests.rs"]
 mod playbook_tests;
+
+fn user(login: &str, id: u64) -> auth::User {
+    auth::User {
+        login: login.into(),
+        id,
+        avatar_url: String::new(),
+    }
+}
+
+/// Sign in through GitHub as `login` with this account id; the callback status.
+async fn sign_in(mock: &MockServer, server: &Arc<Server>, login: &str, id: u64) -> u16 {
+    mock.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/login/oauth/access_token"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"access_token": "t"})))
+        .mount(mock)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/user"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "login": login, "id": id, "avatar_url": "https://example.com/avatar"
+        })))
+        .mount(mock)
+        .await;
+    let (url, task) = http(server.clone()).await;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let start = client.get(format!("{url}/auth/login")).send();
+    let start = start.await.unwrap();
+    let cookie = start.headers()["set-cookie"].to_str().unwrap();
+    let cookie = cookie.split(';').next().unwrap();
+    let state: Value =
+        auth::verify(&server.session_key, cookie.split_once('=').unwrap().1).unwrap();
+    let nonce = state["nonce"].as_str().unwrap();
+    let response = client
+        .get(format!("{url}/auth/callback?code=abc&state={nonce}"))
+        .header("Cookie", cookie)
+        .send()
+        .await
+        .unwrap();
+    task.abort();
+    response.status().as_u16()
+}
+
+#[tokio::test]
+async fn administrator_access_follows_the_account_not_the_login() {
+    let mock = MockServer::start().await;
+    let (data, server) = server(&mock, runner::Runner::current().unwrap(), true).await;
+    {
+        let mut dashboard = server.dashboard.lock().await;
+        dashboard.preferences.admins = vec!["Alice".into()];
+        dashboard.installations = 1;
+    }
+    assert_eq!(sign_in(&mock, &server, "alice", 1).await, 303);
+    // alice renames her account, and someone else registers the old login
+    assert_eq!(sign_in(&mock, &server, "alice", 2).await, 403);
+    assert_eq!(sign_in(&mock, &server, "alice-new", 1).await, 303);
+    assert_eq!(sign_in(&mock, &server, "mallory", 3).await, 403);
+    assert_eq!(sign_in(&mock, &server, "alice", 2).await, 403);
+    // also after a restart
+    let saved = dashboard::Dashboard::load(data.path(), &reconcile::Seen::default())
+        .unwrap()
+        .preferences;
+    // versions before this one reject fields they do not know
+    let settings = std::fs::read_to_string(data.path().join("settings.json")).unwrap();
+    assert!(!settings.contains("admin_accounts"));
+    assert!(saved.admin("alice-new", 1) && !saved.admin("alice", 2));
+    // the new login is what approvals check
+    assert_eq!(saved.admins, ["alice-new"]);
+
+    // an open session of the wrong account ends too
+    let session = |id: u64, epoch: u64| {
+        let session = auth::Session {
+            user: auth::User {
+                login: "alice".into(),
+                id,
+                avatar_url: String::new(),
+            },
+            csrf: "c".into(),
+            exp: crate::timeutil::now_unix() + 3600,
+            kind: "session".into(),
+            epoch,
+        };
+        let cookie = auth::sign(&server.session_key, &session);
+        let mut headers = axum::http::HeaderMap::new();
+        let value = format!("{}={cookie}", auth::SESSION);
+        headers.insert("Cookie", value.parse().unwrap());
+        headers
+    };
+    assert!(auth::session(&server, &session(1, 0)).await.is_some());
+    assert!(auth::session(&server, &session(2, 0)).await.is_none());
+
+    // signing out under the new login ends sessions from before the rename
+    let (url, task) = http(server.clone()).await;
+    let renamed = auth::Session {
+        user: user("alice-new", 1),
+        csrf: "c".into(),
+        exp: crate::timeutil::now_unix() + 3600,
+        kind: "session".into(),
+        epoch: 0,
+    };
+    let cookie = format!(
+        "{}={}",
+        auth::SESSION,
+        auth::sign(&server.session_key, &renamed)
+    );
+    let post = |path: &str, body: Value| {
+        reqwest::Client::new()
+            .put(format!("{url}{path}"))
+            .header("Cookie", &cookie)
+            .header("X-Revera-CSRF", "c")
+            .json(&body)
+            .send()
+    };
+    // a form opened before the rename cannot bring the old login back
+    let stale = json!({"admins": ["alice", "bob"], "previous_admins": ["alice"]});
+    let response = post("/api/settings/server", stale).await.unwrap();
+    assert_eq!(response.status(), 409);
+    let legacy = json!({"admins": ["alice"], "review_drafts": true});
+    let response = post("/api/settings/server", legacy).await.unwrap();
+    assert_eq!(response.status(), 409);
+    let fresh = json!({"admins": ["alice-new", "bob"], "previous_admins": ["alice-new"]});
+    let response = post("/api/settings/server", fresh).await.unwrap();
+    assert_eq!(response.status(), 200);
+    // even one with a higher epoch than the new login ever had
+    server.session_epochs.lock().unwrap().insert(
+        "alice".into(),
+        auth::SessionEpoch {
+            epoch: 3,
+            until: i64::MAX,
+        },
+    );
+    assert!(auth::session(&server, &session(1, 3)).await.is_some());
+    let response = reqwest::Client::new()
+        .post(format!("{url}/api/logout"))
+        .header("Cookie", &cookie)
+        .header("X-Revera-CSRF", "c")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    assert!(auth::session(&server, &session(1, 3)).await.is_none());
+    task.abort();
+}
+
+#[tokio::test]
+async fn an_interrupted_administrator_change_keeps_the_account_ids() {
+    let data = tempfile::tempdir().unwrap();
+    std::fs::create_dir(data.path().join("jobs")).unwrap();
+    let load = || {
+        dashboard::Dashboard::load(data.path(), &reconcile::Seen::default())
+            .unwrap()
+            .preferences
+    };
+    let mut preferences = dashboard::Preferences {
+        admins: vec!["alice".into()],
+        ..Default::default()
+    };
+    preferences.admin_accounts.insert("alice".into(), 1);
+    dashboard::write_preferences(data.path(), &preferences).unwrap();
+    let settings = data.path().join("settings.json");
+    let before = std::fs::read(&settings).unwrap();
+    // both IDs are on disk while settings.json has one login or the other
+    let ids = data.path().join("admin-accounts.json");
+    std::fs::write(&ids, r#"{"alice": 1, "alice-new": 1}"#).unwrap();
+    assert!(load().admin("alice-new", 1) && !load().admin("alice", 2));
+    preferences.admins = vec!["alice-new".into()];
+    std::fs::write(&settings, serde_json::to_vec(&preferences).unwrap()).unwrap();
+    assert!(load().admin("alice-new", 1) && !load().admin("alice-new", 2));
+    // a failed settings write leaves the old state usable
+    std::fs::remove_file(&settings).unwrap();
+    std::fs::create_dir(&settings).unwrap();
+    assert!(dashboard::write_preferences(data.path(), &preferences).is_err());
+    std::fs::remove_dir(&settings).unwrap();
+    std::fs::write(&settings, before).unwrap();
+    assert!(load().admin("alice", 1) && !load().admin("alice", 2));
+}

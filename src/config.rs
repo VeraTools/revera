@@ -1185,6 +1185,57 @@ fn expand_json_strings(
     Ok(())
 }
 
+pub(crate) const ANTHROPIC_URL: &str = "https://api.anthropic.com";
+pub(crate) const GEMINI_URL: &str = "https://generativelanguage.googleapis.com";
+
+pub(crate) struct Destination<'a> {
+    pub field: String,
+    /// `None` for a scripted route.
+    pub url: Option<&'a str>,
+    pub key: &'a str,
+    pub headers: Vec<(String, &'a str)>,
+}
+
+/// The `${VAR}` uses of a config text: every `base_url` that has one, and the
+/// first other field that does. `extra_headers` are left to
+/// [`Config::destinations`], since their expanded values are recorded.
+pub(crate) fn interpolations(text: &str) -> Result<(Vec<String>, Option<String>)> {
+    fn walk(
+        value: &serde_json::Value,
+        path: &str,
+        urls: &mut Vec<String>,
+        other: &mut Option<String>,
+    ) {
+        match value {
+            serde_json::Value::String(s) if s.contains("${") => {
+                if path.ends_with(".base_url") {
+                    urls.push(s.clone());
+                } else {
+                    other.get_or_insert_with(|| path.to_owned());
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    walk(item, &format!("{path}[{i}]"), urls, other);
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for (key, item) in map {
+                    if key != "extra_headers" {
+                        let dot = if path.is_empty() { "" } else { "." };
+                        walk(item, &format!("{path}{dot}{key}"), urls, other);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let raw: serde_json::Value = serde_saphyr::from_str(text).context("invalid config")?;
+    let (mut urls, mut other) = (vec![], None);
+    walk(&raw, "", &mut urls, &mut other);
+    Ok((urls, other))
+}
+
 /// True when a custom HTTP header name typically carries credential material.
 pub fn is_sensitive_header_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -1506,6 +1557,52 @@ impl Config {
         };
         self.models = models.clone();
         Ok(())
+    }
+
+    /// Every destination this config sends a key to: the config path, the
+    /// address, the key's variable and the headers, which can route a request too.
+    pub(crate) fn destinations(&self) -> Vec<Destination<'_>> {
+        let mut all = vec![];
+        for (name, primary) in self.all_named_routes() {
+            for route in primary.routes() {
+                all.push(Destination {
+                    field: name.clone(),
+                    url: match route.protocol {
+                        Protocol::Scripted => None,
+                        Protocol::Anthropic => route.base_url.as_deref().or(Some(ANTHROPIC_URL)),
+                        Protocol::Gemini => route.base_url.as_deref().or(Some(GEMINI_URL)),
+                        _ => route.base_url.as_deref(),
+                    },
+                    key: route.api_key_env.as_deref().unwrap_or_default(),
+                    headers: route
+                        .extra_headers
+                        .iter()
+                        .map(|(k, v)| (k.to_ascii_lowercase(), v.as_str()))
+                        .chain(
+                            route
+                                .session_header
+                                .iter()
+                                .filter(|h| !h.eq_ignore_ascii_case("x-opencode-session"))
+                                .map(|h| (h.to_ascii_lowercase(), "session")),
+                        )
+                        .collect(),
+                });
+            }
+        }
+        for (field, endpoint) in [
+            ("vera.embedding", &self.vera.embedding),
+            ("vera.reranker", &self.vera.reranker),
+        ] {
+            if let Some(endpoint) = endpoint {
+                all.push(Destination {
+                    field: field.into(),
+                    url: Some(&endpoint.base_url),
+                    key: &endpoint.api_key_env,
+                    headers: vec![],
+                });
+            }
+        }
+        all
     }
 
     /// Every configured credential environment variable name (including
