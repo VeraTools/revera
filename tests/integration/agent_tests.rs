@@ -1135,3 +1135,54 @@ async fn tool_batch_keeps_finished_results_and_marks_only_the_overdue_call() {
     }));
     assert_eq!(last.1, vec!["submit_findings".to_string()]);
 }
+
+#[tokio::test]
+async fn several_different_submissions_in_one_reply_are_not_reduced_to_the_first() {
+    let finding = |n: u32| json!({"findings": [{"title": format!("f{n}")}], "coverage": ""});
+    let twice = || {
+        let mut msg = assistant_calls(vec![
+            ("submit_findings", finding(1)),
+            ("submit_findings", finding(2)),
+        ]);
+        msg.tool_calls[1].id = "second".into();
+        msg
+    };
+    let both = json!({"findings": [{"title": "f1"}, {"title": "f2"}], "coverage": ""});
+    let budget = AgentBudget {
+        max_tool_calls: 5,
+        max_seconds: 60,
+    };
+    // asked once to submit a single call
+    let stub = Stub {
+        replies: Mutex::new(VecDeque::from([
+            twice(),
+            assistant_calls(vec![("submit_findings", both.clone())]),
+        ])),
+    };
+    let r = run_agent(&stub, "s", "u", &toolbox(), &terminal(), &budget)
+        .await
+        .unwrap();
+    assert_eq!(r.final_call.unwrap().arguments, both);
+    // a second time, none of them is taken
+    let stub = Stub {
+        replies: Mutex::new(VecDeque::from([twice(), twice()])),
+    };
+    let r = run_agent(&stub, "s", "u", &toolbox(), &terminal(), &budget)
+        .await
+        .unwrap();
+    assert!(r.final_call.is_none());
+    assert_eq!(r.stopped, StopReason::NoTerminalCall);
+    // the same submission twice is one submission
+    let mut same = assistant_calls(vec![
+        ("submit_findings", finding(1)),
+        ("submit_findings", finding(1)),
+    ]);
+    same.tool_calls[1].id = "second".into();
+    let stub = Stub {
+        replies: Mutex::new(VecDeque::from([same])),
+    };
+    let r = run_agent(&stub, "s", "u", &toolbox(), &terminal(), &budget)
+        .await
+        .unwrap();
+    assert_eq!(r.final_call.unwrap().arguments, finding(1));
+}
