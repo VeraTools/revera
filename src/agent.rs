@@ -510,6 +510,45 @@ pub async fn run_agent_checked(
                     repaired,
                 });
             }
+            // Several submissions that differ: taking the first would drop
+            // the findings of the others, or pick one of two verdicts.
+            let conflicting = msg
+                .tool_calls
+                .iter()
+                .any(|o| o.name == terminal_tool.name && o.arguments != c.arguments);
+            if conflicting {
+                if repaired || total.saturating_sub(start.elapsed()) < REPAIR_MIN_LEFT {
+                    tracing::warn!(
+                        "model called {} several times in one reply; none is accepted",
+                        terminal_tool.name
+                    );
+                    return Ok(AgentRun {
+                        final_call: None,
+                        transcript_len: messages.len(),
+                        tool_calls,
+                        stopped: if budget_notice_sent {
+                            budget_stop
+                        } else {
+                            StopReason::NoTerminalCall
+                        },
+                        repaired,
+                    });
+                }
+                repaired = true;
+                let note = serde_json::json!({"error": format!(
+                    "not accepted: `{0}` was called more than once in one reply. Call `{0}` once, with everything in that one call; this is the last attempt.",
+                    terminal_tool.name
+                )})
+                .to_string();
+                for other in &msg.tool_calls {
+                    messages.push(ChatMessage::tool(
+                        other.id.clone(),
+                        other.name.clone(),
+                        note.clone(),
+                    ));
+                }
+                continue;
+            }
             let Some(m) = repair_msg(c, repaired) else {
                 return Ok(AgentRun {
                     final_call: Some(c.clone()),
