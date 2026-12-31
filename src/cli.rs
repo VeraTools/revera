@@ -700,16 +700,30 @@ async fn review(a: ReviewArgs) -> i32 {
             // state from another PR in a reused workspace is never inherited.
             let seeded_state = if let Some((_, api)) = &api {
                 let (owner, rname) = e.owner_repo();
-                let listed = match api.list_issue_comments(owner, rname, e.number).await {
-                    Ok(comments) => {
-                        crate::github::publish::Identity::resolve(api, &cfg.github.bot_login)
-                            .await
-                            .map(|me| (comments, me))
+                use crate::github::publish::Identity;
+                let me = match Identity::resolve(api, &cfg.github.bot_login).await {
+                    Ok(me) => me,
+                    Err(err) => {
+                        let msg = crate::redact::diagnostic(&format!("{err:#}"));
+                        if publish == PublishMode::Comment {
+                            eprintln!(
+                                "error: could not determine which GitHub account the token belongs to: {msg}"
+                            );
+                            return 1;
+                        }
+                        // nothing is posted, so assuming the bot is safe
+                        tracing::warn!(
+                            "could not determine the GitHub account; assuming {}: {msg}",
+                            cfg.github.bot_login
+                        );
+                        Identity {
+                            viewer: None,
+                            bot_login: cfg.github.bot_login.clone(),
+                        }
                     }
-                    Err(err) => Err(err),
                 };
-                match listed {
-                    Ok((comments, me)) => crate::github::publish::find_managed(
+                match api.list_issue_comments(owner, rname, e.number).await {
+                    Ok(comments) => crate::github::publish::find_managed(
                         &comments,
                         &cfg.github.summary_marker,
                         None,

@@ -2153,29 +2153,36 @@ async fn reopened_comment_posted_before_a_failed_summary_is_not_duplicated() {
 
 #[tokio::test]
 async fn publication_stops_when_github_cannot_say_who_we_are() {
-    let server = MockServer::start().await;
-    mount_head(&server).await;
-    Mock::given(method("GET"))
-        .and(path("/user"))
-        .respond_with(ResponseTemplate::new(500))
-        .mount(&server)
-        .await;
-    // our summary, written with a personal token
-    let stored = revera::github::publish::encode_state(&ReviewState::default());
-    let summary = format!("<!-- revera-summary -->\nOld\n{stored}");
-    Mock::given(method("GET"))
-        .and(path("/repos/acme/widgets/issues/42/comments"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!([
-            {"id": 5, "body": summary, "user": {"login": "alice"}}
-        ])))
-        .mount(&server)
-        .await;
-    let api = GitHubApi::with_base(&server.uri(), "t");
-    let result = run_publish(&api, &mut report(vec![]), &mut ReviewState::default()).await;
-    assert!(
-        result.is_err(),
-        "a second summary would be posted as the bot"
-    );
-    let writes = server.received_requests().await.unwrap();
-    assert!(writes.iter().all(|r| r.method.as_str() == "GET"));
+    let limited = json!({"message": "API rate limit exceeded for user ID 1."});
+    for response in [
+        ResponseTemplate::new(500),
+        // a rate limit says nothing about the token, unlike a plain 403
+        ResponseTemplate::new(403).set_body_json(limited),
+        ResponseTemplate::new(200).set_body_json(json!({})),
+    ] {
+        let server = MockServer::start().await;
+        mount_head(&server).await;
+        Mock::given(method("GET"))
+            .and(path("/user"))
+            .respond_with(response)
+            .expect(1..)
+            .mount(&server)
+            .await;
+        // our summary, written with a personal token
+        let stored = revera::github::publish::encode_state(&ReviewState::default());
+        let summary = format!("<!-- revera-summary -->\nOld\n{stored}");
+        Mock::given(method("GET"))
+            .and(path("/repos/acme/widgets/issues/42/comments"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!([
+                {"id": 5, "body": summary, "user": {"login": "alice"}}
+            ])))
+            .mount(&server)
+            .await;
+        let api = fast_api(&server);
+        let result = run_publish(&api, &mut report(vec![]), &mut ReviewState::default()).await;
+        let err = format!("{:#}", result.expect_err("would post a second summary"));
+        assert!(err.contains("GET /user"), "{err}");
+        let requests = server.received_requests().await.unwrap();
+        assert!(requests.iter().all(|r| r.method.as_str() == "GET"));
+    }
 }

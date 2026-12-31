@@ -101,6 +101,9 @@ pub struct GitHubApi {
     token: String,
     http: reqwest::Client,
     pub retry: RetryPolicy,
+    /// Answer of `/user`, kept so that publication after a review cannot fail
+    /// on a question already answered before it.
+    viewer: tokio::sync::OnceCell<Option<String>>,
 }
 
 fn excerpt(s: &str) -> String {
@@ -212,6 +215,7 @@ impl GitHubApi {
             token: token.to_string(),
             http,
             retry: RetryPolicy::default(),
+            viewer: Default::default(),
         }
     }
 
@@ -237,6 +241,7 @@ impl GitHubApi {
             token: token.to_string(),
             http,
             retry: RetryPolicy::default(),
+            viewer: Default::default(),
         }
     }
 
@@ -566,26 +571,39 @@ impl GitHubApi {
     }
 
     /// Login of the authenticated identity; `None` when the token cannot
-    /// answer `/user` (e.g. the Actions installation token returning 403/404).
-    /// Any other failure is an error.
+    /// answer `/user`, as for an installation token (GitHub Actions or an App).
+    /// Any other failure is an error: not knowing who we are is not the same
+    /// as being the bot, and our own earlier comments would look like someone
+    /// else's.
     pub async fn viewer_login(&self) -> Result<Option<String>> {
-        match self
-            .send_idempotent(self.http.get(format!("{}/user", self.base)))
-            .await
-        {
-            Ok(v) => Ok(v["login"].as_str().map(str::to_string)),
-            // a token that cannot name itself, such as an installation token
-            Err(err)
-                if err
-                    .downcast_ref::<GitHubHttpError>()
-                    .is_some_and(|e| matches!(e.status, 401 | 403 | 404)) =>
-            {
-                Ok(None)
-            }
-            // Not knowing who we are is not the same as being the bot: our
-            // own earlier comments would look like someone else's.
-            Err(err) => Err(err.context("GET /user failed")),
+        // installation tokens never name a user, so an outage of `/user`
+        // must not stop them
+        if self.token.starts_with("ghs_") {
+            return Ok(None);
         }
+        let login = self
+            .viewer
+            .get_or_try_init(|| async {
+                match self
+                    .send_idempotent(self.http.get(format!("{}/user", self.base)))
+                    .await
+                {
+                    Ok(v) => v["login"]
+                        .as_str()
+                        .map(|login| Some(login.to_string()))
+                        .context("GET /user returned no login"),
+                    Err(err)
+                        if err.downcast_ref::<GitHubHttpError>().is_some_and(|e| {
+                            matches!(e.status, 401 | 403 | 404) && !e.is_transient()
+                        }) =>
+                    {
+                        Ok(None)
+                    }
+                    Err(err) => Err(err.context("GET /user failed")),
+                }
+            })
+            .await?;
+        Ok(login.clone())
     }
 
     pub async fn create_issue_comment(
