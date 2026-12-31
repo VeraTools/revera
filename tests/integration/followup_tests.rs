@@ -28,6 +28,8 @@ struct Model {
     /// Null: the provider refuses the request.
     recheck: Value,
     recheck_bodies: Vec<String>,
+    /// Verdict on new candidates; null accepts them.
+    verdict: Value,
 }
 
 struct Pr {
@@ -75,8 +77,12 @@ impl Pr {
                     }
                     ("submit_verdict", m.recheck.clone())
                 } else if body.contains("submit_verdict") {
-                    let v = json!({"validation_status": "accepted", "rationale": "confirmed"});
-                    ("submit_verdict", v)
+                    let accept = json!({"validation_status": "accepted", "rationale": "confirmed"});
+                    let set = !m.verdict.is_null();
+                    (
+                        "submit_verdict",
+                        if set { m.verdict.clone() } else { accept },
+                    )
                 } else if body.contains("submit_groups") {
                     ("submit_groups", json!({"groups": []}))
                 } else {
@@ -978,4 +984,59 @@ async fn code_that_did_not_change_is_not_a_quoted_fix() {
         };
         assert_eq!((f.status, f.withdrawn.is_some()), expected);
     }
+}
+
+#[tokio::test]
+async fn old_code_does_not_settle_a_withdrawal_that_lost_its_proof() {
+    let fid = id("k", "a.rs");
+    for replied in [true, false] {
+        let mut pr = withdrawn_pr().await;
+        if !replied {
+            pr.replies = Replies::default();
+        }
+        // the proof goes and a line next to the flagged one changes
+        pr.push(&[
+            ("a.rs", numbered("a").replace("a line 19\n", "a edited\n")),
+            ("b.rs", numbered("b").replace("b line 5\n", "")),
+        ]);
+        pr.on_recheck("rejected", false);
+        pr.model.lock().unwrap().recheck["confirming_code"] =
+            json!([{"path": "b.rs", "quote": "b line 7"}]);
+        let (_, state) = pr.review(vec![]).await;
+        let f = state.find(&fid).unwrap();
+        let expected = if replied {
+            (FindingState::Resolved, true)
+        } else {
+            (FindingState::Open, false)
+        };
+        assert_eq!((f.status, f.withdrawn.is_some()), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_unproven_rediscovery_does_not_drop_a_finding() {
+    let fid = id("k", "a.rs");
+    for status in ["uncertain", "rejected"] {
+        let pr = withdrawn_pr().await;
+        pr.push(&[("b.rs", numbered("b").replace("b line 5\n", ""))]);
+        pr.on_recheck("uncertain", false);
+        pr.model.lock().unwrap().verdict =
+            json!({"validation_status": status, "rationale": "not sure"});
+        pr.review(vec![finding("k", "high", "a.rs", 20)]).await;
+        let stored = ReviewState::load(pr.dir.path()).unwrap().unwrap();
+        assert!(stored.is_tracked_open(&fid), "{status}");
+    }
+}
+
+#[tokio::test]
+async fn a_short_time_share_is_a_budget_skip() {
+    let mut pr = withdrawn_pr().await;
+    pr.push(&[("c.rs", "c\n".into())]);
+    // a quarter of what is left is less than one second
+    pr.cfg.budget.run_max_seconds = 4;
+    let (r, state) = pr.review(vec![]).await;
+    let md = &r.plan.summary_markdown;
+    assert!(md.contains("1 withdrawn finding not rechecked"), "{md}");
+    assert_eq!(r.status, revera::report::RunStatus::Complete, "{md}");
+    assert!(state.is_withdrawn(&id("k", "a.rs")));
 }

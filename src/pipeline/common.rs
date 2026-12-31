@@ -757,10 +757,8 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 "recheck",
             )
             .await;
-            let share_used = kept
-                && (ledger.request_count() >= limits.budget.run_max_requests
-                    || Instant::now() >= until);
-            if share_used {
+            if kept {
+                // everything without a verdict that did not fail ran into the share
                 let unsettled = batch.iter().filter(|f| f.validation_status.is_none());
                 let skipped = unsettled.count() - recheck.failed;
                 if skipped > 0 {
@@ -770,7 +768,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                     ));
                 }
             }
-            if let Some(r) = clean.filter(|_| !share_used || recheck.failed > 0) {
+            if let Some(r) = clean.filter(|_| !kept || recheck.failed > 0) {
                 partial_reasons.push(r.replace("validations", "rechecks"));
             }
             let offset = if kept { due } else { 0 };
@@ -821,7 +819,7 @@ pub async fn prepare(cfg: &Config, req: &ReviewRequest, strategy_name: &str) -> 
                 // that was there before cannot be one
                 let explained = (rejection.explained && proof.as_ref().is_none_or(|p| p.explains))
                     || (comparable && read.lines == head_sha)
-                    || (quotes_old_code && !changed);
+                    || (quotes_old_code && (was_withdrawn || !changed));
                 if let Some(proof) = proof
                     .as_ref()
                     .filter(|_| explained && req.replies.has(prior_id))
@@ -1241,10 +1239,11 @@ pub async fn finish(
         }
     }
     for id in &prep.unsettled {
-        // the investigator may have raised it again meanwhile
+        // the investigator may have raised it again meanwhile, but only a
+        // confirmed finding is settled by that
         if state
             .find(id)
-            .is_some_and(|f| f.status == FindingState::Resolved)
+            .is_some_and(|f| f.status != FindingState::Open)
         {
             state.reinstate(id);
         }
